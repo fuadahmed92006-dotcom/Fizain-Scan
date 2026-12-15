@@ -559,6 +559,8 @@ function scoreQuadCandidate(
   sR: Uint8Array,
   sG: Uint8Array,
   sB: Uint8Array,
+  sLum: Uint8Array,
+  chromaArr: Uint8Array,
   w: number,
   h: number,
   mode: 'nid' | 'document'
@@ -572,6 +574,10 @@ function scoreQuadCandidate(
   let totalEdgeSamples = 0;
   let sideSupports = 0;
   let contrastJumps = 0;
+
+  let rimSamples = 0;
+  let rimNeutralWhite = 0;
+  let rimTintedPlastic = 0;
 
   for (let e = 0; e < 4; e++) {
     const a = quad[e];
@@ -616,6 +622,14 @@ function scoreQuadCandidate(
           (Math.abs(sR[ii] - sR[oi]) + Math.abs(sG[ii] - sG[oi]) + Math.abs(sB[ii] - sB[oi])) *
           0.3333;
         if (delta >= 10) contrastJumps++;
+
+        // Inspect perimeter band inside edge (around 4px-7px inward) for plastic sleeve tint vs white paper
+        rimSamples++;
+        if (chromaArr[ii] <= 28 && sLum[ii] >= 122) {
+          rimNeutralWhite++;
+        } else if (chromaArr[ii] >= 25 && sLum[ii] >= 65) {
+          rimTintedPlastic++;
+        }
       }
     }
     if (edgeHits >= 4) sideSupports++;
@@ -626,9 +640,60 @@ function scoreQuadCandidate(
   const minScoreRectFill = mode === 'nid' ? 0.7 : 0.62;
   if (rectFill < minScoreRectFill) return -1;
 
-  const edgeSupportScore = (supportedSamples / Math.max(1, totalEdgeSamples)) * 52;
-  const contrastScore = (contrastJumps / Math.max(1, totalEdgeSamples)) * 18;
-  const rectScore = Math.min(1, rectFill / 0.88) * 16;
+  // Sample interior 11x11 bilinear grid inside candidate quad for white surface purity & printed text/ink density
+  let interiorSamples = 0;
+  let interiorNeutralWhite = 0;
+  let interiorTextInk = 0;
+  let interiorTinted = 0;
+  const gridN = 11;
+  for (let gy = 0; gy < gridN; gy++) {
+    const v = 0.1 + (0.8 * gy) / (gridN - 1);
+    const leftX = quad[0].x + (quad[3].x - quad[0].x) * v;
+    const leftY = quad[0].y + (quad[3].y - quad[0].y) * v;
+    const rightX = quad[1].x + (quad[2].x - quad[1].x) * v;
+    const rightY = quad[1].y + (quad[2].y - quad[1].y) * v;
+
+    for (let gx = 0; gx < gridN; gx++) {
+      const u = 0.1 + (0.8 * gx) / (gridN - 1);
+      const px = Math.max(1, Math.min(w - 2, Math.round((leftX + (rightX - leftX) * u) * (w - 1))));
+      const py = Math.max(1, Math.min(h - 2, Math.round((leftY + (rightY - leftY) * u) * (h - 1))));
+      const idx = py * w + px;
+      const lum = sLum[idx];
+      const chr = chromaArr[idx];
+      const grad = gradVec[idx];
+
+      interiorSamples++;
+      if (chr <= 28 && lum >= 120) {
+        interiorNeutralWhite++;
+      } else if (chr >= 30 && lum >= 68) {
+        interiorTinted++;
+      }
+
+      if (grad >= 16 || (lum < 118 && chr < 44)) {
+        interiorTextInk++;
+      }
+    }
+  }
+
+  const whiteRatio = interiorNeutralWhite / Math.max(1, interiorSamples);
+  const textInkRatio = interiorTextInk / Math.max(1, interiorSamples);
+  const tintedRatio = interiorTinted / Math.max(1, interiorSamples);
+  const rimWhiteRatio = rimNeutralWhite / Math.max(1, rimSamples);
+  const rimPlasticRatio = rimTintedPlastic / Math.max(1, rimSamples);
+
+  // Hard reject blank tinted plastic pouches, keyboards, or glossy surfaces with zero paper/text content
+  if (tintedRatio > 0.56 && textInkRatio < 0.05 && whiteRatio < 0.25) return -1;
+  if (rimPlasticRatio >= 0.45 && rimWhiteRatio < 0.3 && whiteRatio < 0.65) return -1;
+
+  const edgeSupportScore = (supportedSamples / Math.max(1, totalEdgeSamples)) * 46;
+  const contrastScore = (contrastJumps / Math.max(1, totalEdgeSamples)) * 16;
+  const rectScore = Math.min(1, rectFill / 0.88) * 14;
+
+  // Strongly favor white/neutral document surface packed with readable text/graphics
+  const whitePaperScore = Math.min(1, whiteRatio / 0.55) * 20;
+  const textInkScore = Math.min(1, textInkRatio / 0.14) * 16;
+  const cleanRimBonus =
+    rimWhiteRatio >= 0.48 && textInkRatio >= 0.04 ? 10 : rimPlasticRatio >= 0.35 ? -28 : 0;
 
   // Aspect ratio alignment check (supports all document shapes: A4, Letter, Receipts, Folded halves, Notebooks)
   const sz = quadPixelSize(quad, w, h);
@@ -651,7 +716,16 @@ function scoreQuadCandidate(
   // Slight preference against false full-frame borders (>90% area)
   const giantPenalty = area > 0.9 ? -14 : 0;
 
-  return edgeSupportScore + contrastScore + rectScore + aspectScore + giantPenalty;
+  return (
+    edgeSupportScore +
+    contrastScore +
+    rectScore +
+    whitePaperScore +
+    textInkScore +
+    cleanRimBonus +
+    aspectScore +
+    giantPenalty
+  );
 }
 
 export interface PerspectiveAssessment {
@@ -913,14 +987,14 @@ export function detectDocumentQuad(
   }
   collect(surfMask);
 
-  // Strategy 2: Neutral white/light document/card on contrasting/warm surface
+  // Strategy 2: Strictly neutral white/light document/card (rejects green/blue/colored plastic lamination sleeves)
   if (!isLightOrWhiteDesk || avgBorderScore < 138) {
     const strictMask = new Uint8Array(n);
-    const strictScoreThresh = Math.max(76, Math.min(200, otsu - 8));
+    const strictScoreThresh = Math.max(78, Math.min(200, otsu - 6));
     for (let i = 0; i < n; i++) {
-      const maxAllowedChroma = sLum[i] > 160 ? 68 : 54;
+      const maxAllowedChroma = sLum[i] > 155 ? 36 : 30;
       strictMask[i] =
-        whiteScore[i] >= strictScoreThresh && sLum[i] >= 100 && chromaArr[i] <= maxAllowedChroma
+        whiteScore[i] >= strictScoreThresh && sLum[i] >= 112 && chromaArr[i] <= maxAllowedChroma
           ? 1
           : 0;
     }
@@ -1030,11 +1104,40 @@ export function detectDocumentQuad(
     collect(chromaMask);
   }
 
-  // Pick the highest-scoring candidate backed by actual physical edges, rectangularity & expected ratio
+  // Strategy 6: Pure Neutral White + Enclosed Text/Ink Mask
+  // Locks directly onto white printed cards/documents even inside wide green/clear polythene sleeves!
+  const whiteTextBase = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (chromaArr[i] <= 29 && sLum[i] >= 118 && whiteScore[i] >= 78) {
+      whiteTextBase[i] = 1;
+    }
+  }
+  const whiteTextMask = new Uint8Array(whiteTextBase);
+  for (let y = 3; y < h - 3; y++) {
+    const row = y * w;
+    for (let x = 3; x < w - 3; x++) {
+      const i = row + x;
+      if (whiteTextBase[i]) continue;
+      // Include dark text, barcodes, stamps & inner borders nested next to neutral white paper pixels
+      if (sLum[i] < 145 && chromaArr[i] < 46) {
+        if (
+          whiteTextBase[i - 3] ||
+          whiteTextBase[i + 3] ||
+          whiteTextBase[i - 3 * w] ||
+          whiteTextBase[i + 3 * w]
+        ) {
+          whiteTextMask[i] = 1;
+        }
+      }
+    }
+  }
+  collect(whiteTextMask);
+
+  // Pick the highest-scoring candidate backed by actual physical edges, rectangularity, white area & text
   let bestQuad: QuadPoints | null = null;
-  let bestScore = 34; // Strict minimum threshold prevents empty tables from falsely triggering corners
+  let bestScore = 36; // Strict minimum threshold prevents empty tables/plastic from falsely triggering corners
   for (const cand of allCandidates) {
-    const s = scoreQuadCandidate(cand, gradVec, sR, sG, sB, w, h, mode);
+    const s = scoreQuadCandidate(cand, gradVec, sR, sG, sB, sLum, chromaArr, w, h, mode);
     if (s > bestScore) {
       bestScore = s;
       bestQuad = cand.quad;
@@ -1109,9 +1212,9 @@ export function snapQuadToDocumentEdges(
   const snapped = snapQuadToPeakEdges(seedQuad, gradVec, w, h);
   const trimmed = trimLaminationPlasticRim(snapped, gradVec, sR, sG, sB, sLum, w, h, mode);
 
-  // Guard against overly aggressive jump away from user/live quad
+  // Guard against overly aggressive jump away from user/live quad while allowing full plastic pouch trim
   for (let i = 0; i < 4; i++) {
-    if (Math.hypot(trimmed[i].x - seedQuad[i].x, trimmed[i].y - seedQuad[i].y) > 0.14) {
+    if (Math.hypot(trimmed[i].x - seedQuad[i].x, trimmed[i].y - seedQuad[i].y) > 0.26) {
       return seedQuad;
     }
   }
@@ -1119,8 +1222,8 @@ export function snapQuadToDocumentEdges(
 }
 
 /**
- * Strips transparent/glossy lamination plastic pouches or sealed sleeve flaps
- * protruding outside the opaque physical ID card or paper sheet edges.
+ * Strips transparent, frosted, or green/tinted lamination plastic pouches and polythene sleeves
+ * protruding outside the opaque white physical ID card or paper sheet edges.
  */
 function trimLaminationPlasticRim(
   quad: QuadPoints,
@@ -1156,8 +1259,11 @@ function trimLaminationPlasticRim(
 
     const perpSpanPx = Math.hypot((oppMidX - midX) * w, (oppMidY - midY) * h);
     const maxInwardPx = Math.max(
-      4,
-      Math.min(28, Math.round(perpSpanPx * (mode === 'nid' ? 0.12 : 0.085)))
+      6,
+      Math.min(
+        Math.round(Math.max(w, h) * 0.34),
+        Math.round(perpSpanPx * (mode === 'nid' ? 0.34 : 0.24))
+      )
     );
 
     const mx = midX - cx;
@@ -1264,14 +1370,22 @@ function trimLaminationPlasticRim(
       const insideLum = medianOf(insideLums);
       const insideSat = medianOf(insideSats);
 
-      // Clear lamination sleeve OR frosted/cloudy white plastic rim signature:
+      // Clear/translucent sleeve OR frosted/cloudy polythene rim OR green/tinted lamination sleeve into neutral white card
+      const isTintedPlasticToWhiteCard =
+        midSat >= 24 &&
+        insideSat <= 28 &&
+        insideLum >= 122 &&
+        (medInnerJump >= 9 || insideLum - midLum >= 8);
+
       const isTranslucentRim =
         (medDeskDiff <= 28 && medLumDiff <= 30 && medInnerJump >= 9) ||
         (medDeskDiff <= 18 && coverage >= 0.52 && meanGrad >= 14) ||
-        (midLum >= 165 && midSat <= 32 && medInnerJump >= 11 && (insideSat >= 22 || insideLum < 120));
+        (midLum >= 165 && midSat <= 32 && medInnerJump >= 11 && (insideSat >= 22 || insideLum < 120)) ||
+        isTintedPlasticToWhiteCard;
 
-      if (coverage >= 0.48 && meanGrad >= 13 && isTranslucentRim) {
-        const score = coverage * 40 + meanGrad + medInnerJump * 0.7 - medDeskDiff * 0.3;
+      if (coverage >= 0.4 && meanGrad >= 12 && isTranslucentRim) {
+        const plasticBonus = isTintedPlasticToWhiteCard ? 24 : 0;
+        const score = coverage * 40 + meanGrad + medInnerJump * 0.7 - medDeskDiff * 0.3 + plasticBonus;
         if (score > bestInwardScore) {
           bestInwardScore = score;
           // Preserve crisp black border if it sits right at d

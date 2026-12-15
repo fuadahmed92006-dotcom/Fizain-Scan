@@ -46,6 +46,7 @@ interface AiLiveStatus {
   angleOk: boolean;
   placementOk: boolean;
   poseReady: boolean;
+  hasAvoidedPlastic: boolean;
   guidance: string;
   at: number;
 }
@@ -125,6 +126,8 @@ export function CameraScanner({
     mode === 'nid' ? 'Place NID flat inside camera view' : 'Place document flat inside camera view'
   );
   const [visibleObjects, setVisibleObjects] = useState<string[]>([]);
+  const [avoidObjects, setAvoidObjects] = useState<string[]>([]);
+  const [targetSummary, setTargetSummary] = useState<string>('');
   const [liveSeenText, setLiveSeenText] = useState<string>('');
   const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 1000, h: 1000 });
   const [videoDims, setVideoDims] = useState<{ w: number; h: number } | null>(null);
@@ -271,6 +274,8 @@ export function CameraScanner({
         mode === 'nid' ? 'Place NID flat inside camera view' : 'Place document flat inside camera view'
       );
       setVisibleObjects([]);
+      setAvoidObjects([]);
+      setTargetSummary('');
       setLiveSeenText('');
       setManualPending(null);
       setVideoDims(null);
@@ -630,27 +635,33 @@ export function CameraScanner({
 
       const localQuad = detectDocumentQuad(rgba, pw, ph, scanMode);
       const freshAi =
-        aiCornersRef.current && now - aiCornersRef.current.at < 1200
+        aiCornersRef.current && now - aiCornersRef.current.at < 1400
           ? aiCornersRef.current.quad
           : null;
 
       let detected: QuadPoints | null = null;
       if (localQuad && freshAi) {
         const diverge = maxCornerMove(localQuad, freshAi);
-        // Trust Gemini's human-like eye whenever local Sobel grabs outer plastic sleeves or table patterns
-        const aiWeight =
-          diverge > 0.085
-            ? 0.92
-            : scanMode === 'nid' || diverge > 0.04
-              ? 0.78
-              : 0.45;
-        detected = lerpQuad(localQuad, freshAi, aiWeight);
+        // If local CV drifts onto outer plastic sleeves/politin or keyboards, trust Gemini 100% with zero pull outward
+        detected = diverge > 0.04 ? freshAi : lerpQuad(localQuad, freshAi, 0.72);
+      } else if (freshAi) {
+        detected = freshAi;
+      } else if (
+        localQuad &&
+        freshAiStatus?.hasAvoidedPlastic &&
+        aiCornersRef.current &&
+        quadArea(localQuad) > quadArea(aiCornersRef.current.quad) * 1.18
+      ) {
+        // Prevent transient oversized local plastic/table quads when AI just flagged plastic in the scene
+        detected = aiCornersRef.current.quad;
       } else {
-        detected = freshAi ?? localQuad;
+        detected = localQuad;
       }
 
       if (!getAuthToken || geminiStateRef.current === 'unavailable' || geminiStateRef.current === 'off') {
-        setVisibleObjects(detected ? [scanMode === 'nid' ? 'ID Card' : 'Paper Document'] : ['Desk Surface']);
+        setVisibleObjects(detected ? [scanMode === 'nid' ? 'ID Card (White Text Area)' : 'Paper Document'] : ['Desk Surface']);
+        setAvoidObjects([]);
+        setTargetSummary(detected ? (scanMode === 'nid' ? 'White ID Card' : 'White Printed Sheet') : '');
       }
 
       if (detected) {
@@ -702,10 +713,14 @@ export function CameraScanner({
         const aiConfirmed = Boolean(freshAiStatus?.isDocument);
         const lockedElapsed = now - quadFirstSeenAtRef.current;
 
-        // Immediately capture as soon as all 4 corners lock cleanly & sharp
+        // Immediately capture as soon as all 4 corners lock cleanly & sharp (never bypass AI if plastic was flagged)
         const readyToSnap = usingStrictAi
           ? (aiConfirmed && clearTicksRef.current >= 1 && lockedElapsed >= 70) ||
-            (Boolean(localQuad) && lockedElapsed >= 240 && clearTicksRef.current >= 2 && sharpness >= 14.5)
+            (!freshAiStatus?.hasAvoidedPlastic &&
+              Boolean(localQuad) &&
+              lockedElapsed >= 260 &&
+              clearTicksRef.current >= 2 &&
+              sharpness >= 14.8)
           : Boolean(localQuad) && clearTicksRef.current >= 1 && lockedElapsed >= 80 && sharpness >= 14.2;
 
         if (autoCapture) {
@@ -809,23 +824,33 @@ export function CameraScanner({
             const placementOk = data.placementOk !== undefined ? Boolean(data.placementOk) : isDoc;
             const poseReady = data.poseReady !== undefined ? Boolean(data.poseReady) : isDoc && angleOk && placementOk;
 
+            const objs = Array.isArray(data.visibleObjects)
+              ? data.visibleObjects.map((s) => s.trim()).filter(Boolean)
+              : [];
+            const avoids = Array.isArray(data.avoidObjects)
+              ? data.avoidObjects.map((s) => s.trim()).filter(Boolean)
+              : [];
+            const hasAvoidedPlastic = avoids.some((item) =>
+              /(plastic|poly|politin|laminat|sleeve|pouch|wrapper|cover|glare)/i.test(item)
+            );
+
             aiStatusRef.current = {
               isDocument: isDoc,
               angleOk,
               placementOk,
               poseReady,
+              hasAvoidedPlastic,
               guidance: (data.guidance || '').trim(),
               at: Date.now(),
             };
 
-            const objs = Array.isArray(data.visibleObjects)
-              ? data.visibleObjects.map((s) => s.trim()).filter(Boolean)
-              : [];
             if (objs.length > 0) {
               setVisibleObjects(objs);
             } else if (data.objectType?.trim()) {
               setVisibleObjects([data.objectType.trim()]);
             }
+            setAvoidObjects(avoids);
+            setTargetSummary(data.targetSummary?.trim() || '');
 
             if (data.objectType) {
               liveMetaRef.current.objectType = data.objectType;
@@ -1050,13 +1075,18 @@ export function CameraScanner({
         {targetGuideEl}
       </div>
 
-      {/* Horizontal-mode compact HUD label at top-left of viewfinder */}
+      {/* Horizontal-mode compact Scene Intelligence HUD at top-left of viewfinder */}
       {isLandscapeViewport && cameraActive && (
-        <div className="pointer-events-none absolute left-3 top-2.5 z-20 rounded-md bg-black/60 backdrop-blur-sm border border-white/15 px-2.5 py-1 text-white max-w-[60%]">
-          <p className="text-xs font-semibold truncate">{label}</p>
-          <p className="text-[11px] text-slate-300 truncate">
-            {visibleObjects.length > 0 ? visibleObjects.join(', ') : 'Detecting paper corners...'}
+        <div className="pointer-events-none absolute left-3 top-2.5 z-20 rounded-md bg-black/70 backdrop-blur-sm border border-white/15 px-2.5 py-1.5 text-white max-w-[56%] space-y-0.5">
+          <p className="text-xs font-semibold truncate">{targetSummary || label}</p>
+          <p className="text-[11px] text-sky-200 truncate">
+            {visibleObjects.length > 0 ? `Seeing: ${visibleObjects.join(', ')}` : 'Detecting white text area...'}
           </p>
+          {avoidObjects.length > 0 && (
+            <p className="text-[11px] text-amber-300 truncate">
+              Avoiding: {avoidObjects.join(', ')}
+            </p>
+          )}
         </div>
       )}
 
@@ -1065,7 +1095,7 @@ export function CameraScanner({
         <div
           className={`pointer-events-none absolute z-20 rounded-lg bg-black/75 backdrop-blur-sm border border-white/15 px-3 py-2 text-white ${
             isLandscapeViewport
-              ? 'right-3 top-2.5 max-w-[44%]'
+              ? 'right-3 top-2.5 max-w-[40%]'
               : 'left-3 right-3 top-3 max-w-lg mx-auto'
           }`}
         >
@@ -1078,16 +1108,31 @@ export function CameraScanner({
         </div>
       )}
 
-      {/* Live Angle & Placement Subtitle */}
+      {/* Live Scene Objects, Avoidances & Perspective Subtitle Stack */}
       {cameraActive && (
-        <div className="pointer-events-none absolute inset-x-4 bottom-2.5 z-20 flex justify-center">
+        <div className="pointer-events-none absolute inset-x-3 bottom-2.5 z-20 flex flex-col items-center gap-1.5">
+          {!isLandscapeViewport && (visibleObjects.length > 0 || avoidObjects.length > 0) && (
+            <div className="max-w-md w-full rounded-md bg-black/75 backdrop-blur-sm border border-white/15 px-2.5 py-1.5 text-left space-y-0.5">
+              {visibleObjects.length > 0 && (
+                <p className="text-[11px] text-sky-200 leading-snug truncate">
+                  <span className="font-semibold text-white">Seeing:</span> {visibleObjects.join(', ')}
+                </p>
+              )}
+              {avoidObjects.length > 0 && (
+                <p className="text-[11px] text-amber-300 leading-snug truncate">
+                  <span className="font-semibold">Avoiding:</span> {avoidObjects.join(', ')}
+                </p>
+              )}
+            </div>
+          )}
+
           <p
             className={`px-3 py-1 rounded-md text-xs font-medium text-center shadow-sm backdrop-blur-sm transition-colors ${
               alignState === 'locked'
                 ? 'bg-emerald-950/85 text-emerald-200 border border-emerald-500/45'
                 : alignState === 'blurry'
                   ? 'bg-amber-950/85 text-amber-200 border border-amber-500/45'
-                  : 'bg-black/70 text-slate-100 border border-white/20'
+                  : 'bg-black/75 text-slate-100 border border-white/20'
             }`}
           >
             {capturing ? 'Capturing...' : subtitleText}
@@ -1265,7 +1310,7 @@ export function CameraScanner({
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-white truncate">{label}</p>
                 <p className="text-xs text-slate-300 truncate">
-                  {visibleObjects.length > 0 ? visibleObjects.join(', ') : 'Detecting 4 corners...'}
+                  {targetSummary || (visibleObjects.length > 0 ? visibleObjects.join(', ') : 'Looking for white text area...')}
                 </p>
               </div>
             </div>

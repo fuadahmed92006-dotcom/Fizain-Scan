@@ -341,7 +341,7 @@ async function startServer() {
     }
 
     const rawMode = (req.body as Record<string, unknown>).mode;
-    const mode = rawMode === 'nid' ? 'nid' : 'document';
+    const mode = rawMode === 'nid' ? 'nid' : rawMode === 'passport' ? 'passport' : 'document';
 
     try {
       const ai = getGeminiClient();
@@ -357,50 +357,77 @@ async function startServer() {
             },
             {
               text:
-                `Look at this camera frame WITH HUMAN VISUAL PRECISION (mode: ${mode === 'nid' ? 'NID / ID Card' : 'Any Paper Document'}). ` +
-                `Understand the scene just like a human would:\n` +
-                `• Distinguish the true physical ${mode === 'nid' ? 'inner opaque printed ID card' : 'paper document sheet (white or colored paper, handwritten page, printed sheet, receipt, folded document, notebook, certificate, or form)'} from EVERYTHING around it (white table, wooden desk, cloth, hand/fingers holding an edge, cast shadows, glare, or keyboard).\n` +
-                `• CRITICAL FOR LAMINATION / PLASTIC SLEEVES: If the ${mode === 'nid' ? 'ID card' : 'document'} is inside a clear, cloudy, frosted, or glossy lamination plastic pouch/sleeve, DO NOT place corners on the outer plastic flap! Trace ONLY the 4 true corners of the INNER OPAQUE ${mode === 'nid' ? 'printed ID card' : 'paper sheet'} inside the plastic.\n` +
-                `1) visibleObjects: 1-4 simple object names (e.g. ["ID Card", "Plastic Sleeve", "Desk"] or ["Paper Document", "Table"]).\n` +
-                `2) objectType: Primary object name (1-3 words).\n` +
-                `3) STRICT isDocument: ${
+                `Analyze this live camera frame with a sharp, careful HUMAN VISUAL BRAIN (active scan mode: ${
                   mode === 'nid'
-                    ? 'true ONLY IF a physical ID/NID/driver/smart card is genuinely visible; false for plain notebooks, blank white paper, tables, hands, or screens.'
-                    : 'true ONLY IF ANY real document/paper/page/receipt/notebook/form/certificate (including white-on-white or folded sheets) is genuinely visible; false for empty tables, desks, keyboards, walls, or hands.'
-                }\n` +
-                `4) orientationDegrees: Exact clockwise rotation (0, 90, 180, or 270) needed so the document/card text & portrait face read upright right-side-up (0 = already upright, 90 = turn CW 90°, 180 = upside-down, 270 = turn CCW 90°).\n` +
-                `5) angleOk: true when camera angle is reasonably flat above the subject.\n` +
-                `6) placementOk: true when all 4 corners of the opaque card/paper are visible inside the frame.\n` +
-                `7) poseReady: true ONLY IF isDocument && angleOk && placementOk.\n` +
-                `8) guidance: Short 2-5 word camera angle & placement subtitle.\n` +
-                `9) corners: Exact 4 corners [TL, TR, BR, BL] normalized 0..1000 hugging ONLY the physical ${mode === 'nid' ? 'inner opaque printed ID card' : '4 true paper corners'} (strictly EXCLUDE clear/frosted lamination plastic borders, sealed plastic rims, fingers, shadows, and desk background). Return [] if isDocument=false.\n` +
-                `10) liveText: Whenever ANY text is visible on a document/card/page in ANY language or script (Latin, Bengali, Arabic, Devanagari, Urdu, CJK, Cyrillic, etc.), IMMEDIATELY transcribe all clearly readable visible lines/words verbatim in their original script (do NOT translate or alter), even while the camera is still positioning; return empty string only when no text is visible. Also extract detectedName if a Name field is visible.`,
+                    ? 'NID / National ID / Smart Card'
+                    : mode === 'passport'
+                      ? 'Passport Studio Portrait'
+                      : 'Paper Document / Text Sheet'
+                }). Think step-by-step like a real human inspector before placing any corners:\n\n` +
+                `STEP 1 — SEE EVERY OBJECT IN THE SCENE:\n` +
+                `• Scan the entire image top-to-bottom and list ALL distinct objects in visibleObjects (e.g., ["White NID Card Back", "Green Plastic Lamination Pouch", "Black Keyboard", "Wooden Desk", "Barcode", "Hand"]).\n\n` +
+                `STEP 2 — STRICTLY IDENTIFY WHAT TO AVOID (avoidObjects — NEVER WRAP THESE INSIDE CORNERS):\n` +
+                `• PLASTIC & POLYTHENE ("POLITIN") OBJECTS: Clear lamination plastic pouches, green/blue/yellow/cloudy/frosted lamination sheets, sealed plastic borders sticking out around an ID card, polythene bags/covers, glossy cellophane, plastic sleeves, binder pockets, tape, or shiny plastic glare.\n` +
+                `• ELECTRONICS & DESK CLUTTER: Keyboards, black/silver keycaps, laptops, monitors, mice, phones, cables, pens, coins, rulers.\n` +
+                `• SURFACES & FURNITURE: Wooden desks, white/gray/glass tables (do NOT mistake a blank white tabletop for white paper), marble/tiles, cloth, bedsheets, walls, floors.\n` +
+                `• HANDS & SHADOWS: Fingers, thumbs holding corners, cast phone/hand shadows.\n` +
+                `• CRITICAL PLASTIC RULE: When a white ID card or document is sealed inside a green, colored, cloudy, or clear lamination plastic pouch or polythene cover, the outer rectangle is PLASTIC — NOT the card! Look THROUGH the plastic rim and lock ONLY onto the INNER OPAQUE WHITE PRINTED CARD / PAPER edge!\n\n` +
+                `STEP 3 — FIND THE TRUE WHITE TEXT-BEARING TARGET (targetSummary & corners):\n` +
+                `• Look specifically for the WHITE or light-neutral opaque paper/card area that actually contains printed or handwritten TEXT, numbers, lines, boxes, portrait photo, national emblem, signature, or barcode.\n` +
+                `• If the white card/paper has a thin printed black inner border frame, hug the tight outer edge of that white printed card/paper (preserving its thin black printed frame) and EXCLUDE 100% of any green/clear/cloudy plastic border extending outside it!\n` +
+                `• MODE ACCEPTANCE RULES (STRICT isDocument & guidance):\n` +
+                `  - NID MODE: ACCEPT official Government National IDs, Smart NIDs, Voter IDs, Driver's Licenses, Aadhaar/PAN/Emirates/Resident ID cards (front or back showing official header/emblem, portrait, ID number, address, or barcode/MRZ). REJECT (isDocument=false) A4 letters, handwritten notes, receipts, blank sheets, desks, keyboards, hands, or plastic covers alone.\n` +
+                `  - DOCUMENT MODE: ACCEPT all genuine printed or handwritten physical documents — letters, declarations, applications, contracts, receipts, invoices, exam papers, bills, certificates, notebook/book pages, or printed sheets lying flat (locking STRICTLY onto the inner white printed paper borders without outer desk, screen frame, or gray cast shadow). REJECT (isDocument=false) empty desks, blank paper, bare keyboards/laptops, hands alone, or walls.\n` +
+                `  - PASSPORT MODE: ACCEPT a clear real human head-and-shoulders portrait with unobstructed face/eyes ready for passport framing; REJECT (isDocument=false) empty walls, paper documents without a person, keyboards, or extreme blur.\n\n` +
+                `STEP 4 — IMMEDIATE WARP READINESS & MULTILINGUAL LIVE TEXT:\n` +
+                `• orientationDegrees: Exact clockwise rotation (0, 90, 180, or 270) needed so the subject text & face read upright right-side-up.\n` +
+                `• angleOk: true when camera angle is reasonably flat overhead.\n` +
+                `• placementOk: true when ALL 4 corners of the INNER WHITE PRINTED CARD/PAPER (ignoring any overhanging plastic sleeve!) fit inside the frame.\n` +
+                `• poseReady: true IMMEDIATELY when isDocument && angleOk && placementOk.\n` +
+                `• guidance: Concise 2-5 word actionable guidance (e.g., "Locked white card · Ready", "Avoid plastic — hold steady", "Not an ID card", "Move slightly back", "Hold flat above card").\n` +
+                `• corners: Exact 4 corners [TL, TR, BR, BL] normalized 0..1000 hugging ONLY the inner white printed card/paper rectangle (0% plastic/polythene/desk/keyboard inside corners). Return [] if isDocument=false.\n` +
+                `• liveText: Immediately transcribe all clearly readable visible text verbatim in its EXACT original language and script (Bengali, Arabic, Hindi/Devanagari, English, Urdu, CJK, Cyrillic, etc.) without translating or changing anything. Also set detectedName if a Name field is visible.`,
             },
           ],
         },
         config: {
+          systemInstruction:
+            'You are an ultra-accurate human-like visual document intelligence brain. You understand accepted vs rejected subjects in every scan mode (NID card, Document sheet, Passport portrait), strictly exclude all lamination plastic pouches, polythene ("politin") sleeves, keyboards, desks, hands, and shadows, and lock 4 tight perspective corners exclusively onto the white opaque card or paper area containing printed/handwritten text.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
             properties: {
-              objectType: { type: Type.STRING, description: 'Simple primary object name' },
               visibleObjects: {
                 type: Type.ARRAY,
-                description: 'Simple 1-2 word names of visible objects',
+                description: 'All distinct objects seen in the camera frame (document, plastic sleeve, keyboard, desk, hand, barcode, etc.)',
                 items: { type: Type.STRING },
               },
-              isDocument: { type: Type.BOOLEAN, description: 'Strict match for NID card or document in current mode' },
+              avoidObjects: {
+                type: Type.ARRAY,
+                description: 'Objects in frame being strictly avoided/excluded from corners (e.g. Green Plastic Sleeve, Polythene, Keyboard, Wooden Desk)',
+                items: { type: Type.STRING },
+              },
+              sceneReasoning: {
+                type: Type.STRING,
+                description: 'Brief human-eye explanation separating outer plastic/politin/desk clutter from the inner white text-bearing area and confirming mode fit',
+              },
+              targetSummary: {
+                type: Type.STRING,
+                description: 'Short label of the exact locked target area (e.g. White NID Card with Bengali Text)',
+              },
+              objectType: { type: Type.STRING, description: 'Simple primary target object name' },
+              isDocument: { type: Type.BOOLEAN, description: 'True ONLY if an accepted subject for the active scan mode with real content is clearly visible' },
               orientationDegrees: { type: Type.INTEGER, description: 'Clockwise rotation (0, 90, 180, or 270) needed so subject reads upright' },
               angleOk: { type: Type.BOOLEAN, description: 'True when camera angle is flat above the subject' },
-              placementOk: { type: Type.BOOLEAN, description: 'True when all 4 corners fit cleanly in frame' },
-              poseReady: { type: Type.BOOLEAN, description: 'True when strict match, angle, placement, and clarity are ready' },
+              placementOk: { type: Type.BOOLEAN, description: 'True when all 4 corners of the inner white text area fit cleanly in frame' },
+              poseReady: { type: Type.BOOLEAN, description: 'True immediately when isDocument && angleOk && placementOk' },
               guidance: { type: Type.STRING, description: 'Short subtitle on camera angle and placement' },
               liveText: { type: Type.STRING, description: 'Immediate verbatim visible text in any language/script' },
               detectedName: { type: Type.STRING, description: 'Name found in Name field, or empty string' },
               corners: {
                 type: Type.ARRAY,
-                description: '4 corners [TL, TR, BR, BL] normalized 0-1000, or empty array if not visible',
+                description: '4 corners [TL, TR, BR, BL] normalized 0-1000 hugging ONLY the inner white printed text area, avoiding all plastic/politin/desk',
                 items: {
                   type: Type.OBJECT,
                   properties: {
@@ -411,7 +438,22 @@ async function startServer() {
                 },
               },
             },
-            required: ['objectType', 'visibleObjects', 'isDocument', 'orientationDegrees', 'angleOk', 'placementOk', 'poseReady', 'guidance', 'liveText', 'detectedName', 'corners'],
+            required: [
+              'visibleObjects',
+              'avoidObjects',
+              'sceneReasoning',
+              'targetSummary',
+              'objectType',
+              'isDocument',
+              'orientationDegrees',
+              'angleOk',
+              'placementOk',
+              'poseReady',
+              'guidance',
+              'liveText',
+              'detectedName',
+              'corners',
+            ],
           },
         },
       });
@@ -419,6 +461,8 @@ async function startServer() {
       const parsed = JSON.parse((response.text ?? '{}').trim()) as {
         objectType?: string;
         visibleObjects?: unknown[];
+        avoidObjects?: unknown[];
+        targetSummary?: string;
         isDocument?: boolean;
         orientationDegrees?: number;
         angleOk?: boolean;
@@ -441,8 +485,15 @@ async function startServer() {
       const visibleObjects = Array.isArray(parsed.visibleObjects)
         ? parsed.visibleObjects
             .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-            .map((item) => item.trim().slice(0, 28))
-            .slice(0, 5)
+            .map((item) => item.trim().slice(0, 32))
+            .slice(0, 8)
+        : [];
+
+      const avoidObjects = Array.isArray(parsed.avoidObjects)
+        ? parsed.avoidObjects
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .map((item) => item.trim().slice(0, 32))
+            .slice(0, 6)
         : [];
 
       const rawOrient = Number(parsed.orientationDegrees ?? 0);
@@ -451,6 +502,8 @@ async function startServer() {
       res.json({
         objectType: typeof parsed.objectType === 'string' && parsed.objectType ? parsed.objectType.slice(0, 60) : 'Scanning...',
         visibleObjects,
+        avoidObjects,
+        targetSummary: typeof parsed.targetSummary === 'string' ? parsed.targetSummary.trim().slice(0, 80) : '',
         isDocument: Boolean(parsed.isDocument),
         orientationDegrees,
         angleOk: parsed.angleOk !== undefined ? Boolean(parsed.angleOk) : Boolean(parsed.poseReady),
@@ -460,6 +513,104 @@ async function startServer() {
         liveText: typeof parsed.liveText === 'string' ? parsed.liveText.slice(0, 2000) : '',
         detectedName: typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '',
         corners,
+      });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.post('/api/scan/verify-document', verifyBearerToken, async (req, res) => {
+    const validated = validateImagePayload(req.body);
+    if ('error' in validated) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    try {
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: validated.mimeType,
+                data: validated.imageBase64,
+              },
+            },
+            {
+              text:
+                'Inspect this generated white document page critically like a human print operator:\n' +
+                '1) Check EVERY margin and white background region: are there random gray/black glitch dots, edge blotches, leftover shaded gray rectangular paper shadows/vignettes, or dark desk/plastic remnants?\n' +
+                '2) Check ALL text lines, headings, dates, signatures, seals, and tables: is everything dark, crisp, upright (0°), and easily legible, or are headings faint/washed-out or tilted?\n' +
+                '3) Set cleanContentBox coordinates (ymin, xmin, ymax, xmax from 0..1000) tightly enclosing ONLY the genuine text, signature, stamps, tables, and clean inner content while EXCLUDING any outer gray shadow rectangle, edge blotches, or noisy perimeter glitches (set 0,0,1000,1000 only if the entire page is spotless).\n' +
+                '4) Set isClear=false if ANY glitch speckles, gray shadow box, edge blotches, faint washed-out text, or wrong orientation exist, and pick fixStrategy accordingly ("denoise_and_trim" if crop/cleanup removes the noise, "reprocess_gentle" if headings look faded/washed-out, "retake_recommended" only if severely unreadable, else "none").',
+            },
+          ],
+        },
+        config: {
+          systemInstruction:
+            'You are a strict print-shop visual quality inspector auditing a newly generated scanned document page. Detect ANY visual flaws: random gray/black glitch speckles, leftover shaded gray rectangular paper frames, dark edge blotches/smudges, faint eroded/washed-out headings, wrong rotation, or blurry unreadable text, and pinpoint the clean content bounds to repair immediately.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              isClear: { type: Type.BOOLEAN, description: 'True ONLY if background is clean #ffffff with zero glitch blotches/gray frames and sharp upright ink' },
+              issues: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: 'Detected flaw tags from: glitch_speckles, gray_shadow_box, edge_artifacts, blurry_or_faint_text, wrong_orientation, clipped_content',
+              },
+              ymin: { type: Type.INTEGER, description: 'Top edge of clean content 0-1000' },
+              xmin: { type: Type.INTEGER, description: 'Left edge of clean content 0-1000' },
+              ymax: { type: Type.INTEGER, description: 'Bottom edge of clean content 0-1000' },
+              xmax: { type: Type.INTEGER, description: 'Right edge of clean content 0-1000' },
+              orientationDegrees: { type: Type.INTEGER, description: '0, 90, 180, or 270 clockwise correction needed' },
+              fixStrategy: { type: Type.STRING, description: 'none, denoise_and_trim, reprocess_gentle, or retake_recommended' },
+              summary: { type: Type.STRING, description: 'Short 3-7 word inspection note' },
+            },
+            required: ['isClear', 'issues', 'ymin', 'xmin', 'ymax', 'xmax', 'orientationDegrees', 'fixStrategy', 'summary'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        isClear?: boolean;
+        issues?: unknown[];
+        ymin?: number;
+        xmin?: number;
+        ymax?: number;
+        xmax?: number;
+        orientationDegrees?: number;
+        fixStrategy?: string;
+        summary?: string;
+      };
+
+      const ymin = Math.max(0, Math.min(900, Number(parsed.ymin ?? 0)));
+      const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? 0)));
+      const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 1000)));
+      const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 1000)));
+      const rawOrient = Number(parsed.orientationDegrees ?? 0);
+      const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+      const issues = Array.isArray(parsed.issues)
+        ? parsed.issues.filter((i): i is string => typeof i === 'string').slice(0, 6)
+        : [];
+      const fixStrategy =
+        parsed.fixStrategy === 'denoise_and_trim' ||
+        parsed.fixStrategy === 'reprocess_gentle' ||
+        parsed.fixStrategy === 'retake_recommended'
+          ? parsed.fixStrategy
+          : 'none';
+
+      res.json({
+        isClear: Boolean(parsed.isClear) && issues.length === 0,
+        issues,
+        cleanContentBox: { ymin, xmin, ymax, xmax },
+        orientationDegrees,
+        fixStrategy,
+        summary: typeof parsed.summary === 'string' && parsed.summary.trim() ? parsed.summary.trim().slice(0, 80) : 'Page inspected cleanly.',
       });
     } catch (err) {
       const formatted = formatGeminiError(err);

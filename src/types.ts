@@ -102,6 +102,8 @@ export interface DocumentExtractResponse {
 export interface LiveVisionResponse {
   objectType: string;
   visibleObjects?: string[];
+  avoidObjects?: string[];
+  targetSummary?: string;
   isDocument: boolean;
   angleOk?: boolean;
   placementOk?: boolean;
@@ -112,3 +114,13 @@ export interface LiveVisionResponse {
   detectedName: string;
   corners: Array<{ x: number; y: number }> | null; // 4 corners [TL, TR, BR, BL] normalized 0..1000
 }
+
+export interface DocumentVerifyResponse {
+  isClear: boolean;
+  issues: string[];
+  cleanContentBox: BoundingBox;
+  orientationDegrees: 0 | 90 | 180 | 270;
+  fixStrategy: 'none' | 'denoise_and_trim' | 'reprocess_gentle' | 'retake_recommended';
+  summary: string;
+}
+

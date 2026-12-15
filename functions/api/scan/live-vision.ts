@@ -49,7 +49,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     return jsonResponse({ error: 'Invalid image.' }, 400);
   }
 
-  const mode = body.mode === 'nid' ? 'nid' : 'document';
+  const mode = body.mode === 'nid' ? 'nid' : body.mode === 'passport' ? 'passport' : 'document';
 
   const geminiRes = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${encodeURIComponent(apiKey)}`,
@@ -57,25 +57,51 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        systemInstruction: {
+          parts: [
+            {
+              text:
+                'You are an ultra-accurate human-like visual document intelligence brain. You understand accepted vs rejected subjects in every scan mode (NID card, Document sheet, Passport portrait), strictly exclude all lamination plastic pouches, polythene ("politin") sleeves, keyboards, desks, hands, and shadows, and lock 4 tight perspective corners exclusively onto the white opaque card or paper area containing printed/handwritten text.',
+            },
+          ],
+        },
         contents: [
           {
             parts: [
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  `You are a strict live scanner vision brain inspecting this camera frame (mode: ${mode === 'nid' ? 'NID / National ID Card' : 'Paper Document'}). ` +
-                  `Separate the physical ${mode === 'nid' ? 'inner opaque ID card edge' : 'inner paper sheet edge'} accurately from ANY surface underneath (white table, wood desk, patterned cloth, shadows, or glare) AND strictly ignore any transparent/glossy lamination plastic pouch, clear sleeve rim, or sealed plastic border sticking out around it. ` +
-                  `Return JSON with: ` +
-                  `visibleObjects (array of 1-5 simple 1-2 word object names visible, e.g. ["ID Card", "White Table"] or ["Paper Sheet", "Hand"]), ` +
-                  `objectType (simple 1-3 word primary object label), ` +
-                  `isDocument (${mode === 'nid' ? 'true ONLY IF an actual physical ID/NID card is clearly visible; false for plain paper, tables, hands, screens' : 'true ONLY IF an actual physical paper document/page/receipt is clearly visible; false for empty white/dark tables, walls, hands, keyboards'}), ` +
-                  `orientationDegrees (exact clockwise rotation 0, 90, 180, or 270 needed so text & face read upright right-side-up), ` +
-                  `angleOk (true ONLY IF camera is held flat above the subject), ` +
-                  `placementOk (true ONLY IF all 4 corners fit inside the frame cleanly), ` +
-                  `poseReady (true ONLY IF isDocument && angleOk && placementOk and details look sharp), ` +
-                  `guidance (short 2-5 word camera angle & placement subtitle, e.g. "Angle accurate · Placed properly", "Hold camera flat above", "Fit all 4 corners inside", "${mode === 'nid' ? 'Show NID card in view' : 'Place a document in view'}"), ` +
-                  `liveText (whenever ANY text is visible in ANY language/script — Latin, Bengali, Arabic, Devanagari, Urdu, CJK, Cyrillic, etc. — immediately transcribe clearly visible lines/words verbatim in their exact original language without translating or altering, else ""), detectedName (person name from Name field or ""), ` +
-                  `corners (4 tight edges [TL, TR, BR, BL] in 0..1000 hugging ONLY the inner physical card/paper boundary — strictly EXCLUDE clear lamination plastic sleeves, glossy pouches, shadows, and desk surface, only when isDocument is true, else []).`,
+                  `Analyze this live camera frame with a sharp, careful HUMAN VISUAL BRAIN (active scan mode: ${
+                    mode === 'nid'
+                      ? 'NID / National ID / Smart Card'
+                      : mode === 'passport'
+                        ? 'Passport Studio Portrait'
+                        : 'Paper Document / Text Sheet'
+                  }). Think step-by-step like a real human inspector before placing any corners:\n\n` +
+                  `1) visibleObjects: Array of ALL distinct objects seen in the frame (e.g., ["White NID Card Back", "Green Plastic Lamination Pouch", "Black Keyboard", "Wooden Desk", "Barcode", "Hand"]).\n` +
+                  `2) avoidObjects: Array of objects in the scene to STRICTLY AVOID and NEVER include inside the 4 warp corners:\n` +
+                  `   - ALL PLASTIC & POLYTHENE ("POLITIN") OBJECTS: Clear lamination plastic pouches, green/blue/yellow/cloudy/frosted lamination sleeves, sealed plastic rims sticking out around a card, polythene bags/covers, cellophane wrap, binder pockets, tape, shiny plastic glare.\n` +
+                  `   - ELECTRONICS & CLUTTER: Keyboards, keycaps, laptops, monitors, mice, phones, cables, pens, coins.\n` +
+                  `   - SURFACES & BODY PARTS: Wooden desks, white/gray/glass tables (do NOT mistake a blank white table for white paper), marble, tiles, cloth, fingers, thumbs, cast shadows.\n` +
+                  `   - CRITICAL RULE: When a white ID card or document is sealed inside a green, colored, cloudy, or clear lamination plastic pouch or polythene cover, the outer border is PLASTIC! Look INSIDE the plastic rim and snap corners ONLY onto the INNER OPAQUE WHITE PRINTED CARD / PAPER edge.\n` +
+                  `3) sceneReasoning: Brief human-eye explanation distinguishing the inner white text-bearing card/paper from any surrounding plastic/politin/keyboard/desk and confirming active mode fit.\n` +
+                  `4) targetSummary: Short label of the locked white text area (e.g. "White NID Back with Bengali Text").\n` +
+                  `5) objectType: Simple 1-3 word primary target label.\n` +
+                  `6) isDocument: ${
+                    mode === 'nid'
+                      ? 'ACCEPT official Government ID/NID/Smart/Voter/Driver/Resident cards with real header, portrait, ID number, address, or barcode/MRZ; REJECT (false) A4 letters, handwritten notes, receipts, blank sheets, desks, keyboards, hands, or plastic alone.'
+                      : mode === 'passport'
+                        ? 'ACCEPT a clear human head-and-shoulders portrait with unobstructed face/eyes ready for passport framing; REJECT (false) empty walls, paper documents without a person, keyboards, or extreme blur.'
+                        : 'ACCEPT any real printed or handwritten document (letters, declarations, forms, contracts, receipts, invoices, exam papers, certificates, bills, notebook pages, or printed sheets lying flat — locking strictly onto the inner white printed paper edges without desk/bezel/shadow); REJECT (false) blank unprinted paper, empty desks, keyboards, hands alone, or walls.'
+                  }\n` +
+                  `7) orientationDegrees: Exact clockwise rotation (0, 90, 180, or 270) needed so text & face read upright right-side-up.\n` +
+                  `8) angleOk: true when camera angle is flat above the subject.\n` +
+                  `9) placementOk: true when all 4 corners of the INNER WHITE PRINTED CARD/PAPER (ignoring overhanging plastic/politin!) fit cleanly inside the frame.\n` +
+                  `10) poseReady: true IMMEDIATELY when isDocument && angleOk && placementOk.\n` +
+                  `11) guidance: Short 2-5 word camera subtitle.\n` +
+                  `12) liveText: Immediately transcribe all clearly readable visible text verbatim in its EXACT original language and script (Bengali, Arabic, Hindi/Devanagari, English, Urdu, CJK, Cyrillic, etc.) without translating or altering.\n` +
+                  `13) detectedName: Person name from Name field in any language, or "".\n` +
+                  `14) corners: Exact 4 corners [TL, TR, BR, BL] normalized 0..1000 hugging ONLY the inner white printed card/paper area with text (0% plastic, 0% polythene, 0% keyboard, 0% desk). Return [] if isDocument=false.`,
               },
             ],
           },
@@ -112,8 +138,15 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const visibleObjects = Array.isArray(parsed.visibleObjects)
     ? parsed.visibleObjects
         .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-        .map((item) => item.trim().slice(0, 28))
-        .slice(0, 5)
+        .map((item) => item.trim().slice(0, 32))
+        .slice(0, 8)
+    : [];
+
+  const avoidObjects = Array.isArray(parsed.avoidObjects)
+    ? parsed.avoidObjects
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim().slice(0, 32))
+        .slice(0, 6)
     : [];
 
   const rawOrient = Number(parsed.orientationDegrees ?? 0);
@@ -122,6 +155,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   return jsonResponse({
     objectType: typeof parsed.objectType === 'string' && parsed.objectType ? parsed.objectType.slice(0, 60) : 'Scanning...',
     visibleObjects,
+    avoidObjects,
+    targetSummary: typeof parsed.targetSummary === 'string' ? parsed.targetSummary.trim().slice(0, 80) : '',
     isDocument: Boolean(parsed.isDocument),
     orientationDegrees,
     angleOk: parsed.angleOk !== undefined ? Boolean(parsed.angleOk) : Boolean(parsed.poseReady),

@@ -26,6 +26,7 @@ import type {
   ColorMode,
   DocumentBlock,
   DocumentExtractResponse,
+  DocumentVerifyResponse,
   ExportMode,
   ScanJob,
   TextAlignMode,
@@ -38,6 +39,7 @@ import {
   processAndEnhanceScan,
   regenerateDetailedPlainDocument,
   renderStructuredDocumentImage,
+  repairDocumentPageFromVerifyBox,
 } from '../lib/imageProcessor';
 import {
   refineQuadWithBoundingBox,
@@ -457,6 +459,113 @@ export function DocumentStudio({
     return user.getIdToken();
   }, [user]);
 
+  const verifyAndRepairWhitePage = useCallback(
+    async (
+      pageId: string,
+      rawImageUrl: string,
+      candidateWhitePage: string,
+      quad: QuadPoints | null,
+      boundingBox: BoundingBox,
+      currentOrient: 0 | 90 | 180 | 270
+    ) => {
+      if (!user) return;
+      try {
+        const token = await user.getIdToken();
+        const payloadImage = await compressForCloudSync(candidateWhitePage, 950_000);
+        const mimeMatch = payloadImage.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
+        const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 7500);
+        const vRes = await fetch('/api/scan/verify-document', {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ imageBase64: payloadImage, mimeType }),
+        });
+        window.clearTimeout(timer);
+
+        const vType = vRes.headers.get('content-type') || '';
+        if (!vRes.ok || !vType.includes('application/json')) return;
+        const vData = (await vRes.json()) as DocumentVerifyResponse;
+
+        if (vData.isClear) {
+          setStatusMessage(`Verified clear · ${vData.summary || 'White page ready.'}`);
+          return;
+        }
+
+        const box = vData.cleanContentBox;
+        const hasTightTrim =
+          box.xmax - box.xmin >= 280 &&
+          box.ymax - box.ymin >= 280 &&
+          (box.ymin >= 6 || box.xmin >= 6 || box.ymax <= 994 || box.xmax <= 994);
+        const fixOrient: 0 | 90 | 180 | 270 =
+          vData.orientationDegrees === 90 ||
+          vData.orientationDegrees === 180 ||
+          vData.orientationDegrees === 270
+            ? vData.orientationDegrees
+            : 0;
+
+        let workingWhitePage = candidateWhitePage;
+        if (vData.fixStrategy === 'reprocess_gentle') {
+          const gentleEnhanced = await processAndEnhanceScan(rawImageUrl, {
+            quad,
+            boundingBox,
+            uprightRotation: currentOrient,
+            disableAutoTurn: true,
+            colorMode: colorModeRef.current,
+            scanType: 'document',
+            contrast: 1.06,
+            brightness: 6,
+          });
+          workingWhitePage = await regenerateDetailedPlainDocument(
+            gentleEnhanced,
+            colorModeRef.current,
+            1.06,
+            6
+          );
+          updatePageById(pageId, (curr) => ({
+            ...curr,
+            enhancedImage: gentleEnhanced,
+            contrast: 1.06,
+            brightness: 6,
+          }));
+        }
+
+        const effectiveBox = hasTightTrim
+          ? box
+          : { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 };
+
+        const repaired = await repairDocumentPageFromVerifyBox(
+          workingWhitePage,
+          effectiveBox,
+          fixOrient,
+          colorModeRef.current
+        );
+
+        const nextTotalOrient = ((currentOrient + fixOrient) % 360) as 0 | 90 | 180 | 270;
+        updatePageById(pageId, (curr) => ({
+          ...curr,
+          uprightRotation: nextTotalOrient,
+          regeneratedImage: repaired,
+          loadedSynced: false,
+        }));
+
+        if (vData.fixStrategy === 'retake_recommended') {
+          setStatusMessage('Cleaned page margins · Photo looks blurry, tap Retake if needed.');
+        } else {
+          setStatusMessage(`Auto-verified & fixed: ${vData.summary}`);
+        }
+      } catch {
+        // Verification unavailable or timed out cleanly
+      }
+    },
+    [updatePageById, user]
+  );
+
   const handleCaptureDocument = async (
     dataUrl: string,
     detectedQuad: QuadPoints | null,
@@ -713,9 +822,25 @@ export function DocumentStudio({
                 loadedSynced: false,
               }));
 
-              setStatusMessage(`Ready · Contents extracted on white page (${data.detectedLanguage}).`);
+              setStatusMessage(`Ready · Inspecting & finalizing white page (${data.detectedLanguage})...`);
+              await verifyAndRepairWhitePage(
+                pageId,
+                dataUrl,
+                finalWhitePage,
+                finalQuad,
+                nextBox,
+                totalOrient
+              );
             } else {
               updatePageById(pageId, (curr) => ({ ...curr, extracting: false }));
+              await verifyAndRepairWhitePage(
+                pageId,
+                dataUrl,
+                whitePage,
+                resolvedQuad,
+                fullBox,
+                initialOrient
+              );
             }
           } catch {
             updatePageById(pageId, (curr) => ({ ...curr, extracting: false }));
@@ -755,7 +880,15 @@ export function DocumentStudio({
       pageSourceMode: 'regenerated',
       loadedSynced: false,
     }));
-    setStatusMessage('Perspective corners applied & contents placed cleanly on white page.');
+    setStatusMessage('Perspective corners applied · Verifying clarity...');
+    void verifyAndRepairWhitePage(
+      pageId,
+      target.rawImage,
+      whitePage,
+      nextQuad,
+      target.boundingBox,
+      target.uprightRotation
+    );
   };
 
   const getPageSheetImage = (page: DocumentPageState | null): string | null => {
