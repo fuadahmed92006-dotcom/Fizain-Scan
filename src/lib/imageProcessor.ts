@@ -1,6 +1,7 @@
 import type { BoundingBox, ColorMode, ScanType } from '../types';
 import {
   detectDocumentQuad,
+  quadPixelSize,
   warpPerspectiveToCanvas,
   type QuadPoints,
 } from './perspectiveScanner';
@@ -33,6 +34,7 @@ export interface EnhanceOptions {
   quad?: QuadPoints | null;
   boundingBox?: BoundingBox;
   rotationDegrees?: number;
+  uprightRotation?: 0 | 90 | 180 | 270;
   colorMode: ColorMode;
   scanType: ScanType;
   contrast?: number;
@@ -188,9 +190,32 @@ export async function processAndEnhanceScan(
 
   let outCanvas: HTMLCanvasElement;
 
+  const extraRot = options.uprightRotation ?? 0;
+
   if (options.quad) {
+    let warpQuad = options.quad;
+    // If an NID card was captured rotated 90° vertically (filling tall camera frame for max detail),
+    // automatically rotate the quad corners 90° so it warps un-stretched into horizontal 1600x1009.
+    if (options.scanType === 'nid') {
+      const sz = quadPixelSize(warpQuad, srcW, srcH);
+      if (sz.height > sz.width * 1.1) {
+        const [tl, tr, br, bl] = warpQuad;
+        warpQuad = [bl, tl, tr, br];
+      }
+    }
+    // Apply explicit 90/180/270 upright rotation losslessly on the quad prior to warping
+    if (extraRot === 90) {
+      const [tl, tr, br, bl] = warpQuad;
+      warpQuad = [bl, tl, tr, br];
+    } else if (extraRot === 180) {
+      const [tl, tr, br, bl] = warpQuad;
+      warpQuad = [br, bl, tl, tr];
+    } else if (extraRot === 270) {
+      const [tl, tr, br, bl] = warpQuad;
+      warpQuad = [tr, br, bl, tl];
+    }
     // Projective homography warp strips 100% of outer background & straightens skewed pages
-    outCanvas = warpPerspectiveToCanvas(img, options.quad, outW, outH);
+    outCanvas = warpPerspectiveToCanvas(img, warpQuad, outW, outH);
   } else {
     const box = options.boundingBox ?? { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 };
     const cropX = Math.max(0, Math.round((box.xmin / 1000) * srcW));
@@ -201,7 +226,6 @@ export async function processAndEnhanceScan(
     if (options.scanType === 'document') {
       const ratio = cropW / cropH;
       if (ratio > 1.05) {
-        // Landscape sheet fallback
         outW = 2200;
         outH = Math.round(outW / ratio);
       } else {
@@ -221,12 +245,19 @@ export async function processAndEnhanceScan(
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
 
-    const rotRad = ((options.rotationDegrees ?? 0) * Math.PI) / 180;
+    const autoTurn90 = options.scanType === 'nid' && cropH > cropW * 1.1 ? -90 : 0;
+    const totalDeg = (options.rotationDegrees ?? 0) + autoTurn90 + extraRot;
+    const normQuarter = (((Math.round(totalDeg / 90) * 90) % 360) + 360) % 360;
+    const rotRad = (totalDeg * Math.PI) / 180;
     if (Math.abs(rotRad) > 0.002) {
       ctx.save();
       ctx.translate(outW / 2, outH / 2);
       ctx.rotate(rotRad);
-      ctx.drawImage(img, cropX, cropY, cropW, cropH, -outW / 2, -outH / 2, outW, outH);
+      if (normQuarter === 90 || normQuarter === 270) {
+        ctx.drawImage(img, cropX, cropY, cropW, cropH, -outH / 2, -outW / 2, outH, outW);
+      } else {
+        ctx.drawImage(img, cropX, cropY, cropW, cropH, -outW / 2, -outH / 2, outW, outH);
+      }
       ctx.restore();
     } else {
       ctx.drawImage(img, cropX, cropY, cropW, cropH, 0, 0, outW, outH);

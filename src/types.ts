@@ -47,6 +47,7 @@ export interface ScanJob {
 export interface NidAnalyzeResponse {
   boundingBox: BoundingBox;
   rotationDegrees: number;
+  orientationDegrees?: 0 | 90 | 180 | 270;
   qualityNote: string;
   detectedName?: string;
 }

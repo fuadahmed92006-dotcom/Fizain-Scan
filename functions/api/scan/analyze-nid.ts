@@ -63,7 +63,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  `Locate the ${side} side of the ID / NID card in this photograph. Return JSON with normalized coordinates 0-1000: ymin, xmin, ymax, xmax, rotationDegrees (-15 to 15), qualityNote, and detectedName (person name found in any Name/নাম/الاسم/नाम/Nombre/Nom field in any language, excluding father/mother/guardian names, or empty string if none).`,
+                  `Locate the ${side} side of the ID / NID card in this photograph. Return JSON with normalized coordinates 0-1000: ymin, xmin, ymax, xmax, orientationDegrees (0, 90, 180, or 270 clockwise degrees to read horizontally upright), rotationDegrees (-15 to 15), qualityNote, and detectedName (person name found in any Name/নাম/الاسم/नाम/Nombre/Nom field in any language, excluding father/mother/guardian names, or empty string if none).`,
               },
             ],
           },
@@ -90,10 +90,13 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? 60)));
   const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 940)));
   const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 940)));
+  const rawOrient = Number(parsed.orientationDegrees ?? 0);
+  const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
   const detectedName = typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '';
 
   return jsonResponse({
     boundingBox: { ymin, xmin, ymax, xmax },
+    orientationDegrees,
     rotationDegrees: Math.max(-15, Math.min(15, Number(parsed.rotationDegrees ?? 0))),
     qualityNote: typeof parsed.qualityNote === 'string' ? parsed.qualityNote : 'Card framing detected.',
     detectedName,

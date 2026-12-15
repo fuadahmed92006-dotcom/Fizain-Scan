@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { Check, CloudUpload, Crop, Download, Loader2, LogIn, RotateCcw, Share2, SlidersHorizontal } from 'lucide-react';
+import { Check, CloudUpload, Crop, Download, Loader2, LogIn, RotateCcw, RotateCw, Share2, SlidersHorizontal } from 'lucide-react';
 import type { BoundingBox, ColorMode, NidAnalyzeResponse, ScanJob } from '../types';
 import { CameraScanner, type LiveCaptureMeta } from './CameraScanner';
 import { CornerAdjustModal } from './CornerAdjustModal';
@@ -30,6 +30,7 @@ interface CapturedSide {
   quad: QuadPoints | null;
   box: BoundingBox;
   rotation: number;
+  uprightRotation: 0 | 90 | 180 | 270;
 }
 
 function makePickupCode(): string {
@@ -97,6 +98,7 @@ export function NidStudio({
         quad: null,
         box: { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
         rotation: 0,
+        uprightRotation: 0,
       });
       setBack({
         raw: editingJob.backImageData,
@@ -104,6 +106,7 @@ export function NidStudio({
         quad: null,
         box: { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
         rotation: 0,
+        uprightRotation: 0,
       });
       setActiveCapture(null);
       setStatusMessage('Loaded synced NID sheet.');
@@ -118,6 +121,7 @@ export function NidStudio({
           quad: front.quad,
           boundingBox: front.box,
           rotationDegrees: front.rotation,
+          uprightRotation: front.uprightRotation,
           colorMode,
           scanType: 'nid',
           contrast,
@@ -132,6 +136,7 @@ export function NidStudio({
           quad: back.quad,
           boundingBox: back.box,
           rotationDegrees: back.rotation,
+          uprightRotation: back.uprightRotation,
           colorMode,
           scanType: 'nid',
           contrast,
@@ -148,7 +153,17 @@ export function NidStudio({
     return () => {
       cancelled = true;
     };
-  }, [colorMode, contrast, brightness, front?.raw, front?.quad, back?.raw, back?.quad]);
+  }, [
+    colorMode,
+    contrast,
+    brightness,
+    front?.raw,
+    front?.quad,
+    front?.uprightRotation,
+    back?.raw,
+    back?.quad,
+    back?.uprightRotation,
+  ]);
 
   const getAuthToken = useCallback(async () => {
     if (!user) return null;
@@ -180,7 +195,14 @@ export function NidStudio({
         brightness,
       });
 
-      const sideData: CapturedSide = { raw: rawDataUrl, enhanced, quad, box: fullBox, rotation: 0 };
+      const sideData: CapturedSide = {
+        raw: rawDataUrl,
+        enhanced,
+        quad,
+        box: fullBox,
+        rotation: 0,
+        uprightRotation: 0,
+      };
       if (side === 'front') {
         setFront(sideData);
         setActiveCapture(back ? null : 'back');
@@ -229,11 +251,15 @@ export function NidStudio({
                 }
               }
 
-              if (!quad) {
+              const orient = data.orientationDegrees ?? 0;
+              if (!quad || orient !== 0) {
+                const nextBox = quad ? fullBox : data.boundingBox;
+                const nextRot = quad ? 0 : data.rotationDegrees;
                 const refined = await processAndEnhanceScan(rawDataUrl, {
-                  quad: null,
-                  boundingBox: data.boundingBox,
-                  rotationDegrees: data.rotationDegrees,
+                  quad,
+                  boundingBox: nextBox,
+                  rotationDegrees: nextRot,
+                  uprightRotation: orient,
                   colorMode,
                   scanType: 'nid',
                   contrast,
@@ -242,9 +268,10 @@ export function NidStudio({
                 const updated: CapturedSide = {
                   raw: rawDataUrl,
                   enhanced: refined,
-                  quad: null,
-                  box: data.boundingBox,
-                  rotation: data.rotationDegrees,
+                  quad,
+                  box: nextBox,
+                  rotation: nextRot,
+                  uprightRotation: orient,
                 };
                 if (side === 'front') setFront(updated);
                 else setBack(updated);
@@ -266,6 +293,7 @@ export function NidStudio({
     if (!target) return;
     const enhanced = await processAndEnhanceScan(target.raw, {
       quad,
+      uprightRotation: target.uprightRotation,
       colorMode,
       scanType: 'nid',
       contrast,
@@ -275,6 +303,15 @@ export function NidStudio({
     if (side === 'front') setFront(updated);
     else setBack(updated);
     setStatusMessage(`Straightened ${side} side.`);
+  };
+
+  const handleRotateSide = (side: 'front' | 'back') => {
+    const setter = side === 'front' ? setFront : setBack;
+    setter((prev) => {
+      if (!prev) return prev;
+      const nextRot = (((prev.uprightRotation + 90) % 360) as 0 | 90 | 180 | 270);
+      return { ...prev, uprightRotation: nextRot };
+    });
   };
 
   const handleSaveToCloud = async () => {
@@ -452,24 +489,44 @@ export function NidStudio({
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {front && (
-                  <button
-                    type="button"
-                    onClick={() => setAdjustingSide('front')}
-                    className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <Crop className="w-3.5 h-3.5" />
-                    <span>Crop Front</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setAdjustingSide('front')}
+                      className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Crop className="w-3.5 h-3.5" />
+                      <span>Crop Front</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRotateSide('front')}
+                      className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <RotateCw className="w-3.5 h-3.5" />
+                      <span>Rotate Front</span>
+                    </button>
+                  </>
                 )}
                 {back && (
-                  <button
-                    type="button"
-                    onClick={() => setAdjustingSide('back')}
-                    className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <Crop className="w-3.5 h-3.5" />
-                    <span>Crop Back</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setAdjustingSide('back')}
+                      className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Crop className="w-3.5 h-3.5" />
+                      <span>Crop Back</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRotateSide('back')}
+                      className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <RotateCw className="w-3.5 h-3.5" />
+                      <span>Rotate Back</span>
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"

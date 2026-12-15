@@ -12,6 +12,16 @@ export function orderQuadPoints(pts: Point2D[]): QuadPoints {
   const sortedBySum = [...pts].sort((a, b) => a.x + a.y - (b.x + b.y));
   const tl = sortedBySum[0];
   const br = sortedBySum[3];
+  const remaining = pts.filter((p) => p !== tl && p !== br);
+  if (remaining.length === 2) {
+    // Compare cross product (br - tl) x (p - tl) to separate TR vs BL cleanly even on steep tilt
+    const dx = br.x - tl.x;
+    const dy = br.y - tl.y;
+    const c0 = dx * (remaining[0].y - tl.y) - dy * (remaining[0].x - tl.x);
+    // In screen coords (y down), right-of-diagonal (TR) has negative cross product
+    if (c0 < 0) return [tl, remaining[0], br, remaining[1]];
+    return [tl, remaining[1], br, remaining[0]];
+  }
   const sortedByDiff = [...pts].sort((a, b) => a.y - a.x - (b.y - b.x));
   const tr = sortedByDiff[0];
   const bl = sortedByDiff[3];
@@ -25,6 +35,22 @@ export function quadArea(quad: QuadPoints): number {
     area += quad[i].x * quad[j].y - quad[j].x * quad[i].y;
   }
   return Math.abs(area) * 0.5;
+}
+
+export function quadPixelSize(
+  quad: QuadPoints,
+  srcW: number,
+  srcH: number
+): { width: number; height: number } {
+  const [tl, tr, br, bl] = quad;
+  const topW = Math.hypot((tr.x - tl.x) * srcW, (tr.y - tl.y) * srcH);
+  const botW = Math.hypot((br.x - bl.x) * srcW, (br.y - bl.y) * srcH);
+  const leftH = Math.hypot((bl.x - tl.x) * srcW, (bl.y - tl.y) * srcH);
+  const rightH = Math.hypot((br.x - tr.x) * srcW, (br.y - tr.y) * srcH);
+  return {
+    width: (topW + botW) * 0.5,
+    height: (leftH + rightH) * 0.5,
+  };
 }
 
 function isConvexQuad(q: QuadPoints): boolean {
@@ -42,10 +68,6 @@ function isConvexQuad(q: QuadPoints): boolean {
   return true;
 }
 
-/**
- * Ensures every interior corner angle of the quad is plausible for a rectangular sheet
- * seen under perspective (45° to 135°), rejecting jagged noise blobs.
- */
 function hasValidCornerAngles(q: QuadPoints): boolean {
   for (let i = 0; i < 4; i++) {
     const prev = q[(i + 3) % 4];
@@ -57,18 +79,14 @@ function hasValidCornerAngles(q: QuadPoints): boolean {
     const v2y = next.y - curr.y;
     const len1 = Math.hypot(v1x, v1y);
     const len2 = Math.hypot(v2x, v2y);
-    if (len1 < 0.08 || len2 < 0.08) return false;
+    if (len1 < 0.06 || len2 < 0.06) return false;
     const cosAngle = (v1x * v2x + v1y * v2y) / (len1 * len2);
-    // |cos(angle)| <= 0.72 corresponds roughly to 44° .. 136°
-    if (Math.abs(cosAngle) > 0.72) return false;
+    // Roughly 40° .. 140°
+    if (Math.abs(cosAngle) > 0.77) return false;
   }
   return true;
 }
 
-/**
- * Fits a 2D line ax + by + c = 0 to points using PCA / orthogonal regression,
- * then intersects adjacent edge lines to recover sharp, straight corners.
- */
 function fitLine(pts: Array<{ x: number; y: number }>): { a: number; b: number; c: number } | null {
   if (pts.length < 5) return null;
   let mx = 0;
@@ -193,11 +211,10 @@ function extractQuadFromBinaryMask(mask: Uint8Array, w: number, h: number): Quad
   const compPixels: number[] = [];
   let bestComponent: number[] = [];
 
-  // Search a 7x7 grid across central 70% of viewport so dark text/photos never miss seeds
   for (let gy = 0; gy < 7; gy++) {
-    const py = Math.floor(h * (0.18 + gy * 0.105));
+    const py = Math.floor(h * (0.16 + gy * 0.11));
     for (let gx = 0; gx < 7; gx++) {
-      const px = Math.floor(w * (0.18 + gx * 0.105));
+      const px = Math.floor(w * (0.16 + gx * 0.11));
       const seed = py * w + px;
       if (!closed[seed] || visited[seed]) continue;
 
@@ -237,8 +254,8 @@ function extractQuadFromBinaryMask(mask: Uint8Array, w: number, h: number): Quad
   }
 
   const ratio = bestComponent.length / n;
-  // Ignore tiny specks (<10%) and full-frame washes (>93%)
-  if (ratio < 0.1 || ratio > 0.93) return null;
+  // Support compact ID cards (~5.5% of full viewport) up to full A4 sheets (~93%)
+  if (ratio < 0.055 || ratio > 0.94) return null;
 
   const compSet = new Uint8Array(n);
   for (const idx of bestComponent) compSet[idx] = 1;
@@ -261,7 +278,7 @@ function extractQuadFromBinaryMask(mask: Uint8Array, w: number, h: number): Quad
     }
   }
 
-  if (boundary.length < 28) return null;
+  if (boundary.length < 24) return null;
 
   let tl = boundary[0];
   let br = boundary[0];
@@ -318,7 +335,7 @@ function extractQuadFromBinaryMask(mask: Uint8Array, w: number, h: number): Quad
         bestEdge = e;
       }
     }
-    if (bestD < 0.05) {
+    if (bestD < 0.055) {
       edges[bestEdge].push(p);
     }
   }
@@ -341,23 +358,23 @@ function extractQuadFromBinaryMask(mask: Uint8Array, w: number, h: number): Quad
       });
       const refined: QuadPoints = [clampPt(cTL), clampPt(cTR), clampPt(cBR), clampPt(cBL)];
       const area = quadArea(refined);
-      if (isConvexQuad(refined) && hasValidCornerAngles(refined) && area >= 0.1 && area <= 0.94) {
+      if (isConvexQuad(refined) && hasValidCornerAngles(refined) && area >= 0.055 && area <= 0.94) {
         return refined;
       }
     }
   }
 
   const initArea = quadArea(initialQuad);
-  if (hasValidCornerAngles(initialQuad) && initArea >= 0.1 && initArea <= 0.94) {
+  if (hasValidCornerAngles(initialQuad) && initArea >= 0.055 && initArea <= 0.94) {
     return initialQuad;
   }
   return null;
 }
 
 /**
- * Strict white-color corner detector (< 10ms) for live camera frames and still photos.
- * Computes a neutral-whiteness score (penalizing chroma/colorfulness so wooden tables,
- * hands, mats, and colored walls are ignored) and locates the 4 perspective corners of white paper / IDs.
+ * Multi-pass white-color corner detector (< 10ms) for live camera frames and still photos:
+ * 1) Strict neutral-white paper/card pass (rejects colorful desks/hands/walls).
+ * 2) Background-contrast white paper pass (measures outer-border background brightness to lock under warm/dim lighting).
  */
 export function detectDocumentQuad(
   rgba: Uint8ClampedArray,
@@ -370,6 +387,11 @@ export function detectDocumentQuad(
   const lumArr = new Uint8Array(n);
   const hist = new Int32Array(256);
 
+  let borderWhiteSum = 0;
+  let borderCount = 0;
+  const marginX = Math.max(2, Math.floor(w * 0.07));
+  const marginY = Math.max(2, Math.floor(h * 0.07));
+
   for (let i = 0; i < n; i++) {
     const p = i * 4;
     const r = rgba[p];
@@ -380,23 +402,30 @@ export function detectDocumentQuad(
     const chroma = maxC - minC;
     const lum = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
 
-    // Pure/neutral white scores high; colorful desks/skin/walls drop toward 0
-    const score = Math.max(0, Math.min(255, Math.round(minC - 0.95 * chroma)));
+    const score = Math.max(0, Math.min(255, Math.round(minC - 0.85 * chroma)));
     whiteScore[i] = score;
     chromaArr[i] = chroma;
     lumArr[i] = lum;
     hist[score]++;
+
+    const x = i % w;
+    const y = (i - x) / w;
+    if (x < marginX || x >= w - marginX || y < marginY || y >= h - marginY) {
+      borderWhiteSum += score;
+      borderCount++;
+    }
   }
 
   const otsu = otsuThreshold(hist, n);
+  const avgBorderScore = borderCount > 0 ? borderWhiteSum / borderCount : 80;
 
-  // Pass 1: Strict neutral white paper / ID card corners
+  // Pass 1: Strict neutral white corners
   const strictMask = new Uint8Array(n);
-  const strictScoreThresh = Math.max(92, Math.min(205, otsu - 4));
+  const strictScoreThresh = Math.max(88, Math.min(200, otsu - 4));
   for (let i = 0; i < n; i++) {
-    const maxAllowedChroma = lumArr[i] > 170 ? 54 : 42;
+    const maxAllowedChroma = lumArr[i] > 160 ? 60 : 48;
     strictMask[i] =
-      whiteScore[i] >= strictScoreThresh && lumArr[i] >= 118 && chromaArr[i] <= maxAllowedChroma
+      whiteScore[i] >= strictScoreThresh && lumArr[i] >= 112 && chromaArr[i] <= maxAllowedChroma
         ? 1
         : 0;
   }
@@ -404,20 +433,16 @@ export function detectDocumentQuad(
   const strictQuad = extractQuadFromBinaryMask(strictMask, w, h);
   if (strictQuad) return strictQuad;
 
-  // Pass 2: Warm-light / dim-room white paper fallback (slightly looser chroma ceiling, still rejects colorful backgrounds)
+  // Pass 2: Desk-relative white paper / ID card pass (handles warm indoor bulbs & softer shadows)
+  const relThresh = Math.max(66, Math.min(182, Math.max(otsu - 16, Math.round(avgBorderScore + 22))));
   const warmMask = new Uint8Array(n);
-  const warmThresh = Math.max(76, Math.min(188, otsu - 14));
   for (let i = 0; i < n; i++) {
-    warmMask[i] = whiteScore[i] >= warmThresh && lumArr[i] >= 102 && chromaArr[i] <= 66 ? 1 : 0;
+    warmMask[i] = whiteScore[i] >= relThresh && lumArr[i] >= 92 && chromaArr[i] <= 76 ? 1 : 0;
   }
 
   return extractQuadFromBinaryMask(warmMask, w, h);
 }
 
-/**
- * Solves 8x8 linear system to compute 3x3 inverse projective homography matrix H
- * mapping destination rectangle (0..dstW, 0..dstH) -> source quad [TL, TR, BR, BL] in pixels.
- */
 function solveHomographyInverse(
   dstW: number,
   dstH: number,

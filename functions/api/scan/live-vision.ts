@@ -63,9 +63,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  `Look at this live camera frame (${mode === 'nid' ? 'expecting ID/NID card' : 'expecting document or white sheet'}). ` +
+                  `Analyze this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in any orientation' : 'looking for a document or white sheet'}). ` +
                   `Return JSON with: objectType (recognized object label), isDocument (boolean), liveText (verbatim visible text in original language), ` +
-                  `detectedName (name from any Name field or empty string), corners (array of 4 objects {x, y} in 0..1000 for [TL, TR, BR, BL] white corners, or empty array).`,
+                  `detectedName (name from any Name field or empty string), corners (array of 4 objects {x, y} in 0..1000 tracing [Top-Left, Top-Right, Bottom-Right, Bottom-Left] outer edges even if skewed/tilted, or empty array [] if none).`,
               },
             ],
           },

@@ -137,7 +137,8 @@ async function startServer() {
               text:
                 `Locate the ${side} side of the physical ID / NID card in this photograph so it can be cropped tightly and aligned cleanly onto an A4 sheet. ` +
                 `Return normalized bounding box coordinates from 0 to 1000 (ymin, xmin, ymax, xmax) tightly wrapping the card edges without cutting off any text, photo, barcode, or MRZ. ` +
-                `Also estimate clockwise rotation correction in degrees (-15 to 15) needed to level the card horizontally, a brief 1-sentence clarity note, and ` +
+                `Also return orientationDegrees (0, 90, 180, or 270 clockwise rotation needed so the card text reads horizontally upright right-side-up), ` +
+                `fine rotationDegrees (-15 to 15), a brief 1-sentence clarity note, and ` +
                 `if a Name field (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. in any language — NOT father/mother/guardian name) is visible, extract that person's exact name into detectedName (or empty string if none).`,
             },
           ],
@@ -152,11 +153,12 @@ async function startServer() {
               xmin: { type: Type.INTEGER, description: 'Left edge 0-1000' },
               ymax: { type: Type.INTEGER, description: 'Bottom edge 0-1000' },
               xmax: { type: Type.INTEGER, description: 'Right edge 0-1000' },
-              rotationDegrees: { type: Type.NUMBER, description: 'Small rotation angle -15 to 15' },
+              orientationDegrees: { type: Type.INTEGER, description: '0, 90, 180, or 270 clockwise degrees to read upright horizontally' },
+              rotationDegrees: { type: Type.NUMBER, description: 'Small fine rotation angle -15 to 15' },
               qualityNote: { type: Type.STRING, description: 'Short clarity assessment' },
               detectedName: { type: Type.STRING, description: 'Cardholder name found in Name field in any language, or empty string' },
             },
-            required: ['ymin', 'xmin', 'ymax', 'xmax', 'rotationDegrees', 'qualityNote', 'detectedName'],
+            required: ['ymin', 'xmin', 'ymax', 'xmax', 'orientationDegrees', 'rotationDegrees', 'qualityNote', 'detectedName'],
           },
         },
       });
@@ -166,6 +168,7 @@ async function startServer() {
         xmin?: number;
         ymax?: number;
         xmax?: number;
+        orientationDegrees?: number;
         rotationDegrees?: number;
         qualityNote?: string;
         detectedName?: string;
@@ -175,10 +178,13 @@ async function startServer() {
       const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? 60)));
       const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 940)));
       const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 940)));
+      const rawOrient = Number(parsed.orientationDegrees ?? 0);
+      const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
       const detectedName = typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '';
 
       res.json({
         boundingBox: { ymin, xmin, ymax, xmax },
+        orientationDegrees,
         rotationDegrees: Math.max(-15, Math.min(15, Number(parsed.rotationDegrees ?? 0))),
         qualityNote: typeof parsed.qualityNote === 'string' ? parsed.qualityNote : 'Card framing detected.',
         detectedName,
@@ -293,11 +299,11 @@ async function startServer() {
             },
             {
               text:
-                `Look at this live camera frame (${mode === 'nid' ? 'expecting ID/NID card' : 'expecting document or white sheet'}). ` +
-                `1) Recognize the main object in view (e.g. "National ID Card", "Printed Document", "Handwritten Paper", "Receipt", "Book Page", or what object you see). ` +
-                `2) Set isDocument=true if a readable card/paper/document is present. ` +
-                `3) If a white paper or ID card is visible, locate its 4 exact white outer corners [Top-Left, Top-Right, Bottom-Right, Bottom-Left] normalized 0..1000. ` +
-                `4) Read and return the visible live text verbatim in its original language(s) in liveText (empty if unreadable), and detectedName if any Name field is visible.`,
+                `Analyze this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in any orientation' : 'looking for a document or white paper sheet'}). ` +
+                `1) Recognize the primary object in view (e.g. "National ID Card", "Printed Document", "Handwritten Paper", "Receipt", "Book Page", or background object). ` +
+                `2) Set isDocument=true if any ID card, plastic card, or paper document is visible. ` +
+                `3) ALWAYS return its 4 outer corner coordinates in corners as [Top-Left, Top-Right, Bottom-Right, Bottom-Left] using 0..1000 (x=0 left to 1000 right, y=0 top to 1000 bottom) tracing the exact visible edges even if skewed/rotated/angled! Return empty array [] ONLY if no card/sheet is in frame. ` +
+                `4) Read visible live text verbatim in original language(s) into liveText, and detectedName if a Name field is visible.`,
             },
           ],
         },
