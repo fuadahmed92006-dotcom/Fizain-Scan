@@ -4,18 +4,177 @@ import type {
   PassportAnalyzeResponse,
   PassportBgColor,
   PassportPromptPalette,
+  PassportSizeId,
 } from '../types';
 import { loadImageElement } from './imageProcessor';
 import { warpPerspectiveToCanvas, type QuadPoints } from './perspectiveScanner';
 
-export const PASSPORT_WIDTH_IN = 1.77;
-export const PASSPORT_HEIGHT_IN = 2.17;
-export const PASSPORT_WIDTH_MM = PASSPORT_WIDTH_IN * 25.4; // 44.958 mm
-export const PASSPORT_HEIGHT_MM = PASSPORT_HEIGHT_IN * 25.4; // 55.118 mm
-export const PASSPORT_ASPECT = PASSPORT_WIDTH_IN / PASSPORT_HEIGHT_IN; // ~0.81567
+export const A4_DPI = 300;
+export const A4_WIDTH_MM = 210;
+export const A4_HEIGHT_MM = 297;
+export const A4_WIDTH_PX = Math.round((A4_WIDTH_MM / 25.4) * A4_DPI); // 2480 px at 300 DPI
+export const A4_HEIGHT_PX = Math.round((A4_HEIGHT_MM / 25.4) * A4_DPI); // 3508 px at 300 DPI
 
-export const PASSPORT_OUT_W = 885; // 500 DPI at 1.77 in
-export const PASSPORT_OUT_H = 1085; // 500 DPI at 2.17 in
+export interface PassportSizePreset {
+  id: PassportSizeId;
+  label: string;
+  shortLabel: string;
+  unit: 'in' | 'mm';
+  widthIn: number;
+  heightIn: number;
+  widthMm: number;
+  heightMm: number;
+}
+
+export const PASSPORT_SIZE_PRESETS: Record<PassportSizeId, PassportSizePreset> = {
+  '45x55': {
+    id: '45x55',
+    label: '1.77 × 2.17 in (45 × 55 mm)',
+    shortLabel: '1.77 × 2.17 in',
+    unit: 'in',
+    widthIn: 1.77,
+    heightIn: 2.17,
+    widthMm: 1.77 * 25.4,
+    heightMm: 2.17 * 25.4,
+  },
+  '35x45': {
+    id: '35x45',
+    label: '35 × 45 mm (EU / UK)',
+    shortLabel: '35 × 45 mm',
+    unit: 'mm',
+    widthIn: 35 / 25.4,
+    heightIn: 45 / 25.4,
+    widthMm: 35,
+    heightMm: 45,
+  },
+  '51x51': {
+    id: '51x51',
+    label: '2 × 2 in (51 × 51 mm · US)',
+    shortLabel: '2 × 2 in',
+    unit: 'in',
+    widthIn: 2.0,
+    heightIn: 2.0,
+    widthMm: 50.8,
+    heightMm: 50.8,
+  },
+};
+
+export const PASSPORT_WIDTH_IN = PASSPORT_SIZE_PRESETS['45x55'].widthIn;
+export const PASSPORT_HEIGHT_IN = PASSPORT_SIZE_PRESETS['45x55'].heightIn;
+export const PASSPORT_WIDTH_MM = PASSPORT_SIZE_PRESETS['45x55'].widthMm;
+export const PASSPORT_HEIGHT_MM = PASSPORT_SIZE_PRESETS['45x55'].heightMm;
+export const PASSPORT_ASPECT = PASSPORT_WIDTH_IN / PASSPORT_HEIGHT_IN;
+
+export function getPassportSizePreset(sizeId?: PassportSizeId): PassportSizePreset {
+  return PASSPORT_SIZE_PRESETS[sizeId ?? '45x55'] ?? PASSPORT_SIZE_PRESETS['45x55'];
+}
+
+export function passportDimensionsToPixels(
+  preset: PassportSizePreset,
+  dpi = A4_DPI
+): { widthPx: number; heightPx: number } {
+  const widthPx =
+    preset.unit === 'mm'
+      ? Math.round((preset.widthMm / 25.4) * dpi)
+      : Math.round(preset.widthIn * dpi);
+  const heightPx =
+    preset.unit === 'mm'
+      ? Math.round((preset.heightMm / 25.4) * dpi)
+      : Math.round(preset.heightIn * dpi);
+  return { widthPx, heightPx };
+}
+
+export interface PassportSheetPlacement {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  row: number;
+  col: number;
+}
+
+export interface PassportSheetLayout {
+  dpi: number;
+  pageWidthPx: number;
+  pageHeightPx: number;
+  photoWidthPx: number;
+  photoHeightPx: number;
+  pageMarginLeft: number;
+  pageMarginTop: number;
+  pageMarginRight: number;
+  pageMarginBottom: number;
+  gapX: number;
+  gapY: number;
+  maxCols: number;
+  maxRows: number;
+  maxCopiesPerPage: number;
+  borderPx: number;
+  placements: PassportSheetPlacement[];
+}
+
+export function computePassportSheetLayout(
+  sizeId: PassportSizeId = '45x55',
+  requestedCopies = 8
+): PassportSheetLayout {
+  const preset = getPassportSizePreset(sizeId);
+  const { widthPx: photoWidthPx, heightPx: photoHeightPx } = passportDimensionsToPixels(preset, A4_DPI);
+
+  // Clean physical margins & spacing at 300 DPI (~6.1mm left/right, ~5.1mm top/bottom, ~4.06mm X gap, ~2.71mm Y gap)
+  const pageMarginLeft = 72;
+  const pageMarginRight = 72;
+  const pageMarginTop = 60;
+  const pageMarginBottom = 60;
+  const gapX = 48;
+  const gapY = 32;
+
+  const printableW = A4_WIDTH_PX - pageMarginLeft - pageMarginRight;
+  const printableH = A4_HEIGHT_PX - pageMarginTop - pageMarginBottom;
+
+  const maxCols = Math.max(1, Math.floor((printableW + gapX) / (photoWidthPx + gapX)));
+  const maxRows = Math.max(1, Math.floor((printableH + gapY) / (photoHeightPx + gapY)));
+  const maxCopiesPerPage = maxCols * maxRows;
+
+  const startX = pageMarginLeft;
+  const startY = pageMarginTop;
+  const count = Math.max(1, Math.min(maxCopiesPerPage, Math.round(requestedCopies)));
+
+  const placements: PassportSheetPlacement[] = [];
+  for (let i = 0; i < count; i++) {
+    const col = i % maxCols;
+    const row = Math.floor(i / maxCols);
+    const x = startX + col * (photoWidthPx + gapX);
+    const y = startY + row * (photoHeightPx + gapY);
+    if (x + photoWidthPx <= A4_WIDTH_PX - pageMarginRight && y + photoHeightPx <= A4_HEIGHT_PX - pageMarginBottom) {
+      placements.push({
+        x,
+        y,
+        width: photoWidthPx,
+        height: photoHeightPx,
+        row,
+        col,
+      });
+    }
+  }
+
+  return {
+    dpi: A4_DPI,
+    pageWidthPx: A4_WIDTH_PX,
+    pageHeightPx: A4_HEIGHT_PX,
+    photoWidthPx,
+    photoHeightPx,
+    pageMarginLeft,
+    pageMarginTop,
+    pageMarginRight,
+    pageMarginBottom,
+    gapX,
+    gapY,
+    maxCols,
+    maxRows,
+    maxCopiesPerPage,
+    borderPx: 2,
+    placements,
+  };
+}
 
 export const PASSPORT_BG_PALETTE: Record<
   PassportBgColor,
@@ -23,27 +182,34 @@ export const PASSPORT_BG_PALETTE: Record<
 > = {
   skyblue: {
     label: 'Sky Blue',
-    centerRgb: [122, 204, 244],
-    edgeRgb: [86, 172, 224],
-    hex: '#66BBE8',
+    centerRgb: [125, 206, 245],
+    edgeRgb: [125, 206, 245],
+    hex: '#7DCEF5',
   },
   blue: {
     label: 'Blue',
-    centerRgb: [36, 94, 212],
-    edgeRgb: [20, 64, 166],
-    hex: '#1D4ED8',
+    centerRgb: [32, 86, 204],
+    edgeRgb: [32, 86, 204],
+    hex: '#2056CC',
   },
   white: {
     label: 'White',
     centerRgb: [255, 255, 255],
-    edgeRgb: [248, 250, 252],
+    edgeRgb: [255, 255, 255],
     hex: '#FFFFFF',
+  },
+  lightgray: {
+    label: 'Light Gray',
+    centerRgb: [226, 232, 240],
+    edgeRgb: [226, 232, 240],
+    hex: '#E2E8F0',
   },
 };
 
 export interface PassportProcessOptions {
   bgColor: PassportBgColor;
   bgPrompt?: string;
+  sizeId?: PassportSizeId;
   quad?: QuadPoints | null;
   analysis?: PassportAnalyzeResponse | null;
   zoom?: number;
@@ -54,56 +220,48 @@ export interface PassportProcessOptions {
   colorMode?: ColorMode;
 }
 
-/**
- * Resolves any user background prompt into clean studio RGB backdrop tones instantaneously
- * (paired with Gemini's semantic prompt palette when online).
- */
 export function resolvePromptPaletteFallback(
   bgPrompt: string | undefined,
   bgColor: PassportBgColor
 ): PassportPromptPalette {
   const clean = (bgPrompt || '').trim().toLowerCase();
   if (!clean) {
-    const p = PASSPORT_BG_PALETTE[bgColor];
+    const p = PASSPORT_BG_PALETTE[bgColor] ?? PASSPORT_BG_PALETTE.skyblue;
     return { label: p.label, centerRgb: p.centerRgb, edgeRgb: p.edgeRgb };
   }
 
   if (clean.includes('sky') || clean.includes('baby blue') || clean.includes('light blue')) {
-    return { label: 'Sky Blue Studio', centerRgb: [122, 204, 244], edgeRgb: [86, 172, 224] };
+    return { label: 'Sky Blue Studio', centerRgb: [125, 206, 245], edgeRgb: [125, 206, 245] };
   }
   if (clean.includes('navy') || clean.includes('dark blue') || clean.includes('deep blue')) {
-    return { label: 'Navy Blue Studio', centerRgb: [30, 62, 138], edgeRgb: [18, 42, 102] };
+    return { label: 'Navy Blue Studio', centerRgb: [26, 56, 128], edgeRgb: [26, 56, 128] };
   }
   if (clean.includes('royal') || clean.includes('cobalt') || clean === 'blue') {
-    return { label: 'Royal Blue Studio', centerRgb: [36, 94, 212], edgeRgb: [20, 64, 166] };
+    return { label: 'Royal Blue Studio', centerRgb: [32, 86, 204], edgeRgb: [32, 86, 204] };
   }
   if (clean.includes('pure white') || clean === 'white' || clean.includes('bright white')) {
-    return { label: 'Pure White Studio', centerRgb: [255, 255, 255], edgeRgb: [248, 250, 252] };
+    return { label: 'Pure White Studio', centerRgb: [255, 255, 255], edgeRgb: [255, 255, 255] };
   }
   if (clean.includes('off-white') || clean.includes('off white') || clean.includes('cream') || clean.includes('ivory')) {
-    return { label: 'Warm Off-White Studio', centerRgb: [250, 246, 238], edgeRgb: [236, 230, 218] };
+    return { label: 'Warm Off-White Studio', centerRgb: [248, 244, 236], edgeRgb: [248, 244, 236] };
   }
   if (clean.includes('gray') || clean.includes('grey') || clean.includes('silver')) {
-    return { label: 'Neutral Gray Studio', centerRgb: [224, 229, 236], edgeRgb: [194, 201, 212] };
+    return { label: 'Light Gray Studio', centerRgb: [226, 232, 240], edgeRgb: [226, 232, 240] };
   }
   if (clean.includes('teal') || clean.includes('cyan') || clean.includes('aqua') || clean.includes('mint')) {
-    return { label: 'Teal Studio', centerRgb: [94, 196, 206], edgeRgb: [62, 164, 176] };
+    return { label: 'Teal Studio', centerRgb: [88, 192, 204], edgeRgb: [88, 192, 204] };
   }
   if (clean.includes('red') || clean.includes('crimson') || clean.includes('maroon')) {
-    return { label: 'Crimson Studio', centerRgb: [192, 46, 58], edgeRgb: [148, 28, 40] };
+    return { label: 'Crimson Studio', centerRgb: [188, 44, 56], edgeRgb: [188, 44, 56] };
   }
   if (clean.includes('green') || clean.includes('emerald')) {
-    return { label: 'Emerald Studio', centerRgb: [72, 168, 126], edgeRgb: [46, 132, 96] };
+    return { label: 'Emerald Studio', centerRgb: [68, 162, 122], edgeRgb: [68, 162, 122] };
   }
 
-  const p = PASSPORT_BG_PALETTE[bgColor];
+  const p = PASSPORT_BG_PALETTE[bgColor] ?? PASSPORT_BG_PALETTE.skyblue;
   return { label: p.label, centerRgb: p.centerRgb, edgeRgb: p.edgeRgb };
 }
 
-/**
- * Fast live pose & framing analyzer for Passport Camera mode (< 1 ms on 200px canvas).
- * Checks whether a person's face is centered inside the 1.77 × 2.17 frame with balanced framing.
- */
 export function checkPassportPoseFromRgba(
   rgba: Uint8ClampedArray,
   w: number,
@@ -160,12 +318,8 @@ export function checkPassportPoseFromRgba(
   if (totalCount === 0) return { poseOk: false, hint: 'Searching for subject...' };
   const ratio = skinCount / totalCount;
 
-  if (ratio < 0.055) {
-    return { poseOk: false, hint: 'Center face & shoulders in frame' };
-  }
-  if (ratio > 0.72) {
-    return { poseOk: false, hint: 'Move slightly back to fit shoulders' };
-  }
+  if (ratio < 0.055) return { poseOk: false, hint: 'Center face & shoulders in frame' };
+  if (ratio > 0.72) return { poseOk: false, hint: 'Move slightly back to fit shoulders' };
 
   const cx = sumNx / skinCount;
   const cy = sumNy / skinCount;
@@ -298,23 +452,17 @@ interface CroppedPortraitResult {
   cropNorm: { x0: number; y0: number; w: number; h: number };
 }
 
-/**
- * Extracts a quad region directly to a clean portrait JPEG before background replacement,
- * so Gemini portrait analysis sees the exact 1.77 × 2.17 framing.
- */
 export async function cropQuadToDataUrl(
   sourceDataUrl: string,
-  quad: QuadPoints
+  quad: QuadPoints,
+  sizeId: PassportSizeId = '45x55'
 ): Promise<string> {
   const img = await loadImageElement(sourceDataUrl);
-  const canvas = warpPerspectiveToCanvas(img, quad, PASSPORT_OUT_W, PASSPORT_OUT_H);
+  const { widthPx, heightPx } = passportDimensionsToPixels(getPassportSizePreset(sizeId), 600);
+  const canvas = warpPerspectiveToCanvas(img, quad, widthPx, heightPx);
   return canvas.toDataURL('image/jpeg', 0.94);
 }
 
-/**
- * Fast local skin-cluster face detector so uploaded photos (without quad or before AI)
- * automatically frame cleanly around head & shoulders in 1.77 × 2.17 aspect ratio.
- */
 function detectLocalFaceBounds(img: HTMLImageElement): BoundingBox | null {
   const sw = 160;
   const natW = img.naturalWidth || img.width || 800;
@@ -329,15 +477,12 @@ function detectLocalFaceBounds(img: HTMLImageElement): BoundingBox | null {
   ctx.drawImage(img, 0, 0, sw, sh);
   const data = ctx.getImageData(0, 0, sw, sh).data;
 
-  // Find skin pixels in upper 75% of photo
   const skinPts: Array<{ x: number; y: number }> = [];
   const yEnd = Math.floor(sh * 0.78);
   for (let y = Math.floor(sh * 0.04); y < yEnd; y++) {
     for (let x = Math.floor(sw * 0.08); x < Math.floor(sw * 0.92); x++) {
       const p = (y * sw + x) * 4;
-      const r = data[p];
-      const g = data[p + 1];
-      const b = data[p + 2];
+      const r = data[p], g = data[p + 1], b = data[p + 2];
       const Y = 0.299 * r + 0.587 * g + 0.114 * b;
       const cb = 128 - 0.1687 * r - 0.3313 * g + 0.5 * b;
       const cr = 128 + 0.5 * r - 0.4187 * g - 0.0813 * b;
@@ -349,7 +494,6 @@ function detectLocalFaceBounds(img: HTMLImageElement): BoundingBox | null {
 
   if (skinPts.length < 40) return null;
 
-  // Find median center and discard outlier hands/arms far below/outside face cluster
   const xs = skinPts.map((p) => p.x).sort((a, b) => a - b);
   const ys = skinPts.map((p) => p.y).sort((a, b) => a - b);
   const medX = xs[Math.floor(xs.length * 0.5)];
@@ -378,46 +522,43 @@ function detectLocalFaceBounds(img: HTMLImageElement): BoundingBox | null {
 }
 
 /**
- * Crops the source portrait cleanly to 1.77 × 2.17 in aspect ratio centered around
- * the detected face box (AI or local skin detector) or camera frame quad.
+ * Frames the single portrait cleanly to the selected passport dimensions & headroom
+ * at high resolution (600 DPI = 2x 300 DPI equivalent) without distorting facial proportions.
  */
 function buildCroppedPortraitCanvas(
   img: HTMLImageElement,
+  outW: number,
+  outH: number,
   quad: QuadPoints | null | undefined,
   faceBox: BoundingBox | null | undefined,
+  headTopY: number | undefined,
   zoom: number,
   offsetY: number
 ): CroppedPortraitResult {
+  const aspect = outW / outH;
+
   if (quad) {
-    const base = warpPerspectiveToCanvas(img, quad, PASSPORT_OUT_W, PASSPORT_OUT_H);
+    const base = warpPerspectiveToCanvas(img, quad, outW, outH);
     if (Math.abs(zoom - 1) < 0.01 && Math.abs(offsetY) < 0.005) {
       return { canvas: base, cropNorm: { x0: 0, y0: 0, w: 1, h: 1 } };
     }
     const zoomed = document.createElement('canvas');
-    zoomed.width = PASSPORT_OUT_W;
-    zoomed.height = PASSPORT_OUT_H;
+    zoomed.width = outW;
+    zoomed.height = outH;
     const zCtx = zoomed.getContext('2d', { willReadFrequently: true });
     if (!zCtx) return { canvas: base, cropNorm: { x0: 0, y0: 0, w: 1, h: 1 } };
     zCtx.fillStyle = '#ffffff';
-    zCtx.fillRect(0, 0, PASSPORT_OUT_W, PASSPORT_OUT_H);
-    const sw = PASSPORT_OUT_W / zoom;
-    const sh = PASSPORT_OUT_H / zoom;
-    const sx = Math.max(0, Math.min(PASSPORT_OUT_W - sw, (PASSPORT_OUT_W - sw) / 2));
-    const sy = Math.max(
-      0,
-      Math.min(PASSPORT_OUT_H - sh, (PASSPORT_OUT_H - sh) / 2 + offsetY * PASSPORT_OUT_H)
-    );
+    zCtx.fillRect(0, 0, outW, outH);
+    const sw = outW / zoom;
+    const sh = outH / zoom;
+    const sx = Math.max(0, Math.min(outW - sw, (outW - sw) / 2));
+    const sy = Math.max(0, Math.min(outH - sh, (outH - sh) / 2 + offsetY * outH));
     zCtx.imageSmoothingEnabled = true;
     zCtx.imageSmoothingQuality = 'high';
-    zCtx.drawImage(base, sx, sy, sw, sh, 0, 0, PASSPORT_OUT_W, PASSPORT_OUT_H);
+    zCtx.drawImage(base, sx, sy, sw, sh, 0, 0, outW, outH);
     return {
       canvas: zoomed,
-      cropNorm: {
-        x0: sx / PASSPORT_OUT_W,
-        y0: sy / PASSPORT_OUT_H,
-        w: sw / PASSPORT_OUT_W,
-        h: sh / PASSPORT_OUT_H,
-      },
+      cropNorm: { x0: sx / outW, y0: sy / outH, w: sw / outW, h: sh / outH },
     };
   }
 
@@ -431,25 +572,27 @@ function buildCroppedPortraitCanvas(
   let cropTop: number;
 
   if (resolvedFace) {
-    const faceH = ((resolvedFace.ymax - resolvedFace.ymin) / 1000) * srcH;
+    const topNorm = typeof headTopY === 'number' ? Math.min(headTopY, resolvedFace.ymin) : resolvedFace.ymin;
+    const headHeight = ((resolvedFace.ymax - topNorm) / 1000) * srcH;
     const faceCenterX = (((resolvedFace.xmin + resolvedFace.xmax) / 2) / 1000) * srcW;
-    const faceTopY = (resolvedFace.ymin / 1000) * srcH;
+    const crownY = (topNorm / 1000) * srcH;
 
-    cropH = Math.min(srcH, Math.max(srcH * 0.36, (faceH / 0.52) / zoom));
-    cropW = cropH * PASSPORT_ASPECT;
+    // Standard passport framing: head (hair crown to chin) occupies ~58% of height, leaving ~10% clear headroom
+    cropH = Math.min(srcH, Math.max(srcH * 0.36, (headHeight / 0.58) / zoom));
+    cropW = cropH * aspect;
     if (cropW > srcW) {
       cropW = srcW;
-      cropH = cropW / PASSPORT_ASPECT;
+      cropH = cropW / aspect;
     }
     centerX = faceCenterX;
-    cropTop = faceTopY - cropH * 0.12 + offsetY * cropH;
+    cropTop = crownY - cropH * 0.1 + offsetY * cropH;
   } else {
-    if (srcW / srcH > PASSPORT_ASPECT) {
+    if (srcW / srcH > aspect) {
       cropH = srcH / zoom;
-      cropW = cropH * PASSPORT_ASPECT;
+      cropW = cropH * aspect;
     } else {
       cropW = srcW / zoom;
-      cropH = cropW / PASSPORT_ASPECT;
+      cropH = cropW / aspect;
     }
     centerX = srcW / 2;
     cropTop = (srcH - cropH) / 2 + offsetY * cropH;
@@ -459,13 +602,13 @@ function buildCroppedPortraitCanvas(
   const sy = Math.max(0, Math.min(srcH - cropH, cropTop));
 
   const out = document.createElement('canvas');
-  out.width = PASSPORT_OUT_W;
-  out.height = PASSPORT_OUT_H;
+  out.width = outW;
+  out.height = outH;
   const ctx = out.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Canvas 2D context unavailable.');
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(img, sx, sy, cropW, cropH, 0, 0, PASSPORT_OUT_W, PASSPORT_OUT_H);
+  ctx.drawImage(img, sx, sy, cropW, cropH, 0, 0, outW, outH);
   return {
     canvas: out,
     cropNorm: { x0: sx / srcW, y0: sy / srcH, w: cropW / srcW, h: cropH / srcH },
@@ -473,9 +616,8 @@ function buildCroppedPortraitCanvas(
 }
 
 /**
- * Multi-scale Geodesic Trimap Alpha Matting:
- * 1) Coarse geodesic Dijkstra segmentation on 265×325 grid with clothing & hair preservation.
- * 2) Returns coarse matte + faceBox bounds + background color samples for full-res refinement.
+ * Multi-scale geodesic Dijkstra matting on 300px-wide trimap grid,
+ * paired with connected-component isolation & wall pocket purging.
  */
 function computeRealPortraitMatte(
   canvas: HTMLCanvasElement,
@@ -488,8 +630,8 @@ function computeRealPortraitMatte(
   bgSamplesRgb: Array<[number, number, number]>;
   faceNorm: { fx0: number; fx1: number; fy0: number; fy1: number };
 } {
-  const gw = 265;
-  const gh = 325;
+  const gw = 300;
+  const gh = Math.max(260, Math.round((canvas.height / canvas.width) * gw));
   const n = gw * gh;
 
   const gridCanvas = document.createElement('canvas');
@@ -500,7 +642,6 @@ function computeRealPortraitMatte(
   gCtx.drawImage(canvas, 0, 0, gw, gh);
   const gData = gCtx.getImageData(0, 0, gw, gh).data;
 
-  // 1) Compute edge barrier map (Sobel luminance + chroma gradient)
   const edgeMap = new Float32Array(n);
   const lumGrid = new Float32Array(n);
   for (let i = 0; i < n; i++) {
@@ -518,20 +659,19 @@ function computeRealPortraitMatte(
       const pD = (i + gw) * 4;
       const cgx = colorDist(gData[pL], gData[pL + 1], gData[pL + 2], gData[pR], gData[pR + 1], gData[pR + 2]);
       const cgy = colorDist(gData[pU], gData[pU + 1], gData[pU + 2], gData[pD], gData[pD + 1], gData[pD + 2]);
-      const mag = Math.hypot(gx, gy) * 0.55 + Math.hypot(cgx, cgy) * 0.9;
-      edgeMap[i] = Math.min(1, mag / 50);
+      const mag = Math.hypot(gx, gy) * 0.55 + Math.hypot(cgx, cgy) * 0.95;
+      edgeMap[i] = Math.min(1, mag / 46);
     }
   }
 
-  // 2) Auto-detect skin region if Gemini faceBox isn't available yet
   let autoFx0 = 0.31;
   let autoFx1 = 0.69;
   let autoFy0 = 0.18;
   let autoFy1 = 0.56;
   if (!analysis?.faceBox) {
     let minSx = gw, maxSx = 0, minSy = gh, maxSy = 0, cnt = 0;
-    for (let y = Math.floor(gh * 0.1); y < Math.floor(gh * 0.64); y++) {
-      for (let x = Math.floor(gw * 0.18); x < Math.floor(gw * 0.82); x++) {
+    for (let y = Math.floor(gh * 0.08); y < Math.floor(gh * 0.65); y++) {
+      for (let x = Math.floor(gw * 0.16); x < Math.floor(gw * 0.84); x++) {
         const p = (y * gw + x) * 4;
         const r = gData[p], g = gData[p + 1], b = gData[p + 2];
         const Y = 0.299 * r + 0.587 * g + 0.114 * b;
@@ -549,7 +689,7 @@ function computeRealPortraitMatte(
     if (cnt > 100) {
       autoFx0 = Math.max(0.18, minSx / gw);
       autoFx1 = Math.min(0.82, maxSx / gw);
-      autoFy0 = Math.max(0.1, minSy / gh);
+      autoFy0 = Math.max(0.08, minSy / gh);
       autoFy1 = Math.min(0.65, maxSy / gh);
     }
   }
@@ -572,24 +712,26 @@ function computeRealPortraitMatte(
       }))
     : null;
 
-  // 3) Collect wall background color clusters from top & upper-side perimeter
+  // Collect wall/room background clusters around perimeter
   const bgSamplesRgb: Array<[number, number, number]> = [];
-  for (let x = 2; x < gw - 2; x += 4) {
-    const pTop = (2 * gw + x) * 4;
-    bgSamplesRgb.push([gData[pTop], gData[pTop + 1], gData[pTop + 2]]);
+  for (let x = 2; x < gw - 2; x += 3) {
+    for (const ry of [2, Math.floor(gh * 0.04)]) {
+      const pTop = (ry * gw + x) * 4;
+      bgSamplesRgb.push([gData[pTop], gData[pTop + 1], gData[pTop + 2]]);
+    }
   }
-  for (let y = 6; y < Math.floor(gh * 0.68); y += 4) {
-    const pL = (y * gw + 2) * 4;
-    const pR = (y * gw + gw - 3) * 4;
-    bgSamplesRgb.push([gData[pL], gData[pL + 1], gData[pL + 2]]);
-    bgSamplesRgb.push([gData[pR], gData[pR + 1], gData[pR + 2]]);
+  for (let y = 4; y < Math.floor(gh * 0.72); y += 3) {
+    for (const rx of [2, gw - 3]) {
+      const pEdge = (y * gw + rx) * 4;
+      bgSamplesRgb.push([gData[pEdge], gData[pEdge + 1], gData[pEdge + 2]]);
+    }
   }
 
   const bgClusters: Array<[number, number, number]> = [];
   for (const s of bgSamplesRgb) {
-    if (!bgClusters.some((c) => colorDist(c[0], c[1], c[2], s[0], s[1], s[2]) < 22)) {
+    if (!bgClusters.some((c) => colorDist(c[0], c[1], c[2], s[0], s[1], s[2]) < 18)) {
       bgClusters.push(s);
-      if (bgClusters.length >= 14) break;
+      if (bgClusters.length >= 18) break;
     }
   }
 
@@ -604,7 +746,6 @@ function computeRealPortraitMatte(
     return minD;
   };
 
-  // Sample chest/clothing color below chin so shoulders/collar/shirt are preserved reliably
   const chestClusters: Array<[number, number, number]> = [];
   const chestY0 = Math.min(gh - 12, Math.floor((fy1 + faceH * 0.25) * gh));
   const chestY1 = Math.min(gh - 4, Math.floor(gh * 0.94));
@@ -614,12 +755,12 @@ function computeRealPortraitMatte(
     for (let x = chestX0; x <= chestX1; x += 6) {
       const p = (y * gw + x) * 4;
       const sample: [number, number, number] = [gData[p], gData[p + 1], gData[p + 2]];
-      if (!chestClusters.some((c) => colorDist(c[0], c[1], c[2], sample[0], sample[1], sample[2]) < 24)) {
+      if (!chestClusters.some((c) => colorDist(c[0], c[1], c[2], sample[0], sample[1], sample[2]) < 22)) {
         chestClusters.push(sample);
-        if (chestClusters.length >= 8) break;
+        if (chestClusters.length >= 10) break;
       }
     }
-    if (chestClusters.length >= 8) break;
+    if (chestClusters.length >= 10) break;
   }
 
   const distToChestColor = (idx: number): number => {
@@ -634,7 +775,6 @@ function computeRealPortraitMatte(
     return minD;
   };
 
-  // 4) Seed Foreground (1) and Background (2)
   const trimap = new Uint8Array(n);
   const distBg = new Float32Array(n).fill(1e9);
   const distFg = new Float32Array(n).fill(1e9);
@@ -651,7 +791,7 @@ function computeRealPortraitMatte(
       }
     }
   }
-  for (let y = 2; y < Math.floor(gh * 0.76); y++) {
+  for (let y = 2; y < Math.floor(gh * 0.78); y++) {
     for (const x of [0, 1, gw - 2, gw - 1]) {
       const idx = y * gw + x;
       trimap[idx] = 2;
@@ -661,17 +801,17 @@ function computeRealPortraitMatte(
   }
 
   if (polyGrid) {
-    for (let y = 3; y < Math.floor(gh * 0.88); y += 2) {
-      for (let x = 3; x < gw - 3; x += 2) {
+    for (let y = 2; y < gh - 2; y++) {
+      for (let x = 2; x < gw - 2; x++) {
         const idx = y * gw + x;
         if (trimap[idx] !== 0) continue;
         const inside = pointInPolygon(x, y, polyGrid);
         const sd = inside ? distToPolygonEdge(x, y, polyGrid) : -distToPolygonEdge(x, y, polyGrid);
-        if (sd <= -18 || (sd <= -9 && distToBgColor(idx) < 42)) {
+        if (sd <= -12 || (sd <= -5 && distToBgColor(idx) < 38)) {
           trimap[idx] = 2;
           distBg[idx] = 0;
           bgHeap.push(idx, 0);
-        } else if (sd >= 12) {
+        } else if (sd >= 10 && distToBgColor(idx) > 15) {
           trimap[idx] = 1;
           distFg[idx] = 0;
           fgHeap.push(idx, 0);
@@ -681,8 +821,8 @@ function computeRealPortraitMatte(
   }
 
   const faceCy = (fy0 + fy1) * 0.5;
-  const coreRx = faceW * 0.37 * gw;
-  const coreRy = faceH * 0.44 * gh;
+  const coreRx = faceW * 0.36 * gw;
+  const coreRy = faceH * 0.43 * gh;
   const torsoTop = Math.min(gh - 12, Math.floor((fy1 + 0.06) * gh));
 
   for (let y = 2; y < gh; y++) {
@@ -692,22 +832,22 @@ function computeRealPortraitMatte(
 
       const dx = (x - faceCx * gw) / Math.max(8, coreRx);
       const dy = (y - faceCy * gh) / Math.max(10, coreRy);
-      const inFaceCore = dx * dx + dy * dy <= 0.88;
+      const inFaceCore = dx * dx + dy * dy <= 0.86;
 
       const inNeckChest =
         y >= Math.floor(fy1 * gh - 4) &&
         y < torsoTop + 26 &&
-        Math.abs(x - faceCx * gw) <= faceW * 0.28 * gw;
+        Math.abs(x - faceCx * gw) <= faceW * 0.27 * gw;
 
       const inTorsoClothing =
-        y >= Math.floor(gh * 0.78) &&
-        Math.abs(x - faceCx * gw) <= gw * 0.36 &&
-        (distToChestColor(idx) < 28 || distToBgColor(idx) > 22);
+        y >= Math.floor(gh * 0.8) &&
+        Math.abs(x - faceCx * gw) <= gw * 0.35 &&
+        (distToChestColor(idx) < 26 || distToBgColor(idx) > 22);
 
       const inHairCrown =
-        y >= Math.floor(Math.max(4, (fy0 - faceH * 0.28) * gh)) &&
+        y >= Math.floor(Math.max(4, (fy0 - faceH * 0.26) * gh)) &&
         y <= Math.floor((fy0 + faceH * 0.16) * gh) &&
-        Math.abs(x - faceCx * gw) <= faceW * 0.4 * gw &&
+        Math.abs(x - faceCx * gw) <= faceW * 0.38 * gw &&
         distToBgColor(idx) > 22;
 
       if (inFaceCore || inNeckChest || inTorsoClothing || inHairCrown) {
@@ -740,8 +880,8 @@ function computeRealPortraitMatte(
 
         const pNb = nb * 4;
         const cJump = colorDist(r0, g0, b0, gData[pNb], gData[pNb + 1], gData[pNb + 2]);
-        const wallBias = isBg ? Math.max(0, distToBgColor(nb) - 18) * 0.4 : 0;
-        const step = 0.55 + cJump * 0.85 + edgeMap[nb] * 38 + wallBias;
+        const wallBias = isBg ? Math.max(0, distToBgColor(nb) - 16) * 0.42 : 0;
+        const step = 0.5 + cJump * 0.85 + edgeMap[nb] * 42 + wallBias;
         const nextCost = cost + step;
 
         if (nextCost < distArr[nb]) {
@@ -765,15 +905,16 @@ function computeRealPortraitMatte(
       const db = distBg[i];
       const df = distFg[i];
       const ratio = db / (db + df + 1e-5);
-      const a = Math.max(0, Math.min(1, (ratio - 0.42) / 0.16));
+      const a = Math.max(0, Math.min(1, (ratio - 0.43) / 0.14));
       rawAlpha[i] = a * a * (3 - 2 * a);
     }
   }
 
-  // Keep connected foreground region from face center
+  // Pass 1: Keep only foreground pixels connected to face core
   const visited = new Uint8Array(n);
   const queue = new Int32Array(n);
-  let qHead = 0, qTail = 0;
+  let qHead = 0;
+  let qTail = 0;
   const seedCenter =
     Math.max(1, Math.min(gh - 2, Math.floor(faceCy * gh))) * gw +
     Math.max(1, Math.min(gw - 2, Math.floor(faceCx * gw)));
@@ -783,25 +924,37 @@ function computeRealPortraitMatte(
     const curr = queue[qHead++];
     const x = curr % gw;
     const y = (curr - x) / gw;
-    if (x > 0 && !visited[curr - 1] && rawAlpha[curr - 1] > 0.15) {
+    if (x > 0 && !visited[curr - 1] && rawAlpha[curr - 1] > 0.14) {
       visited[curr - 1] = 1;
       queue[qTail++] = curr - 1;
     }
-    if (x < gw - 1 && !visited[curr + 1] && rawAlpha[curr + 1] > 0.15) {
+    if (x < gw - 1 && !visited[curr + 1] && rawAlpha[curr + 1] > 0.14) {
       visited[curr + 1] = 1;
       queue[qTail++] = curr + 1;
     }
-    if (y > 0 && !visited[curr - gw] && rawAlpha[curr - gw] > 0.15) {
+    if (y > 0 && !visited[curr - gw] && rawAlpha[curr - gw] > 0.14) {
       visited[curr - gw] = 1;
       queue[qTail++] = curr - gw;
     }
-    if (y < gh - 1 && !visited[curr + gw] && rawAlpha[curr + gw] > 0.15) {
+    if (y < gh - 1 && !visited[curr + gw] && rawAlpha[curr + gw] > 0.14) {
       visited[curr + gw] = 1;
       queue[qTail++] = curr + gw;
     }
   }
   for (let i = 0; i < n; i++) {
     if (!visited[i]) rawAlpha[i] = 0;
+  }
+
+  // Pass 2: Clean exterior/neck wall smudges matching wall clusters strongly
+  for (let y = 0; y < Math.floor(gh * 0.85); y++) {
+    for (let x = 0; x < gw; x++) {
+      const idx = y * gw + x;
+      if (rawAlpha[idx] > 0 && rawAlpha[idx] < 0.72 && trimap[idx] !== 1) {
+        if (distToBgColor(idx) < 15 && distToChestColor(idx) > 26) {
+          rawAlpha[idx] = 0;
+        }
+      }
+    }
   }
 
   // Gentle 3x3 boundary feather
@@ -846,7 +999,7 @@ function computeRealPortraitMatte(
     if (smoothAlpha[i] < 0.02) {
       const p = i * 4;
       finalWallSamples.push([gData[p], gData[p + 1], gData[p + 2]]);
-      if (finalWallSamples.length >= 32) break;
+      if (finalWallSamples.length >= 36) break;
     }
   }
 
@@ -860,8 +1013,8 @@ function computeRealPortraitMatte(
 }
 
 /**
- * Full-resolution joint color bilateral alpha refinement on the transition band,
- * snapping the cutout edge tightly to hair, ears, glasses, and shirt collar at 500 DPI.
+ * Full-resolution radius-6 joint bilateral alpha refinement along transition band,
+ * snapping cleanly to flyaways, ears, and clothing collars without rough edges.
  */
 function refineAlphaAtFullRes(
   data: Uint8ClampedArray,
@@ -893,13 +1046,13 @@ function refineAlphaAtFullRes(
   }
 
   const refined = new Float32Array(baseAlpha);
-  const inv2SigmaColorSq = 1 / (2 * 24 * 24);
+  const inv2SigmaColorSq = 1 / (2 * 22 * 22);
 
-  for (let y = 4; y < h - 4; y++) {
-    for (let x = 4; x < w - 4; x++) {
+  for (let y = 6; y < h - 6; y++) {
+    for (let x = 6; x < w - 6; x++) {
       const p = y * w + x;
       const a0 = baseAlpha[p];
-      if (a0 <= 0.015 || a0 >= 0.985) continue;
+      if (a0 <= 0.012 || a0 >= 0.988) continue;
 
       const i0 = p * 4;
       const r0 = data[i0];
@@ -908,9 +1061,9 @@ function refineAlphaAtFullRes(
 
       let wSum = 0;
       let aSum = 0;
-      for (let dy = -4; dy <= 4; dy += 2) {
+      for (let dy = -6; dy <= 6; dy += 2) {
         const yy = y + dy;
-        for (let dx = -4; dx <= 4; dx += 2) {
+        for (let dx = -6; dx <= 6; dx += 2) {
           const xx = x + dx;
           const np = yy * w + xx;
           const ni = np * 4;
@@ -926,8 +1079,7 @@ function refineAlphaAtFullRes(
 
       if (wSum > 0) {
         const edgeAlpha = aSum / wSum;
-        // S-curve contrast sharpen slightly so hair/collar edges are crisp, never blurry
-        const sharpened = Math.max(0, Math.min(1, (edgeAlpha - 0.14) / 0.72));
+        const sharpened = Math.max(0, Math.min(1, (edgeAlpha - 0.15) / 0.7));
         refined[p] = sharpened * sharpened * (3 - 2 * sharpened);
       }
     }
@@ -937,9 +1089,46 @@ function refineAlphaAtFullRes(
 }
 
 /**
- * Separable edge-preserving bilateral skin smoother on full-res RGB buffer (~25 ms),
- * smoothing harsh pores/blotches while leaving eyes, brows, lashes, lips, and hair crisp.
+ * Finds nearest pure foreground pixel color within an 8px neighborhood
+ * so semi-transparent hair/clothing fringes use real hair/fabric RGB instead of wall halos.
  */
+function sampleNearestPureForegroundRgb(
+  data: Uint8ClampedArray,
+  alphaFull: Float32Array,
+  x: number,
+  y: number,
+  w: number,
+  h: number
+): [number, number, number] | null {
+  let bestDistSq = Infinity;
+  let bestR = 0;
+  let bestG = 0;
+  let bestB = 0;
+  const radius = 8;
+  const yStart = Math.max(0, y - radius);
+  const yEnd = Math.min(h - 1, y + radius);
+  const xStart = Math.max(0, x - radius);
+  const xEnd = Math.min(w - 1, x + radius);
+
+  for (let yy = yStart; yy <= yEnd; yy += 2) {
+    const dy = yy - y;
+    for (let xx = xStart; xx <= xEnd; xx += 2) {
+      const np = yy * w + xx;
+      if (alphaFull[np] < 0.94) continue;
+      const dx = xx - x;
+      const dSq = dx * dx + dy * dy;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        const ni = np * 4;
+        bestR = data[ni];
+        bestG = data[ni + 1];
+        bestB = data[ni + 2];
+      }
+    }
+  }
+  return bestDistSq < Infinity ? [bestR, bestG, bestB] : null;
+}
+
 function buildSeparableSmoothLayer(
   data: Uint8ClampedArray,
   w: number,
@@ -957,7 +1146,6 @@ function buildSeparableSmoothLayer(
   const radius = 5;
   const inv2Sigma = 1 / (2 * 22 * 22);
 
-  // Horizontal pass (only on foreground pixels)
   for (let y = 0; y < h; y++) {
     const row = y * w;
     for (let x = 0; x < w; x++) {
@@ -996,7 +1184,6 @@ function buildSeparableSmoothLayer(
     }
   }
 
-  // Vertical pass
   for (let y = 0; y < h; y++) {
     const yStart = Math.max(0, y - radius);
     const yEnd = Math.min(h - 1, y + radius);
@@ -1035,10 +1222,6 @@ function buildSeparableSmoothLayer(
   return { sr, sg, sb };
 }
 
-/**
- * Measures face illumination asymmetry & color balance inside the face region
- * so pro studio fill-light equalizes side shadows and neutralizes indoor color casts.
- */
 function analyzeFaceLighting(
   data: Uint8ClampedArray,
   w: number,
@@ -1089,11 +1272,10 @@ function analyzeFaceLighting(
   const avgSkinLum = skinCnt > 0 ? lumSum / skinCnt : 138;
   const leftAvg = leftCnt > 0 ? leftSum / leftCnt : avgSkinLum;
   const rightAvg = rightCnt > 0 ? rightSum / rightCnt : avgSkinLum;
-  const leftRightDelta = Math.max(-28, Math.min(28, rightAvg - leftAvg));
+  const leftRightDelta = Math.max(-24, Math.min(24, rightAvg - leftAvg));
 
-  // Ideal healthy studio skin Cb ~ 112, Cr ~ 146; compute gentle cast offset
   const avgCb = skinCnt > 0 ? cbSum / skinCnt : 112;
-  const autoWarmCast = Math.max(-14, Math.min(14, (112 - avgCb) * 0.65));
+  const autoWarmCast = Math.max(-12, Math.min(12, (112 - avgCb) * 0.6));
 
   return {
     avgSkinLum,
@@ -1106,11 +1288,12 @@ function analyzeFaceLighting(
 }
 
 /**
- * Generates a pro-studio passport portrait (1.77 × 2.17 in):
- * - Removes original room/wall background cleanly with multi-scale geodesic matting + full-res bilateral edge snapping
- * - Applies studio softbox directional fill-light, auto skin tone balance, specular shine roll-off,
- *   and skin-masked edge-preserving retouching (preserving exact facial identity & sharp eyes/hair)
- * - Composites onto a smooth, dithered studio backdrop
+ * Generates ONE clean high-resolution single passport photo (600 DPI / 2× 300 DPI equivalent)
+ * matching the selected passport size preset:
+ * - Preserves 100% of the person's exact facial features, proportions, and expression
+ * - Segments hair, flyaways, neck, and shoulders/clothing cleanly and removes all wall halos
+ * - Composites onto a smooth, uniform solid background
+ * - Applies natural studio retouching, eye/hair clarity, and softbox studio lighting
  */
 export async function processPassportPortrait(
   sourceDataUrl: string,
@@ -1122,12 +1305,17 @@ export async function processPassportPortrait(
   const detailStrength = options.detailStrength ?? 0.36;
   const retouchStrength = options.retouchStrength ?? 0.55;
   const brightnessOffset = options.brightnessOffset ?? 0;
+  const preset = getPassportSizePreset(options.sizeId);
+  const { widthPx: outW, heightPx: outH } = passportDimensionsToPixels(preset, 600);
 
   const analysis = options.analysis ?? null;
   const { canvas, cropNorm } = buildCroppedPortraitCanvas(
     img,
+    outW,
+    outH,
     options.quad,
     options.quad ? null : analysis?.faceBox,
+    options.quad ? undefined : analysis?.headTopY,
     zoom,
     offsetY
   );
@@ -1139,29 +1327,13 @@ export async function processPassportPortrait(
   const imageData = ctx.getImageData(0, 0, w, h);
   const data = imageData.data;
 
-  // 1) Multi-scale geodesic matting + full-resolution joint color bilateral alpha refinement
-  const { gw, gh, alpha: gridAlpha, bgSamplesRgb, faceNorm } = computeRealPortraitMatte(
+  const { gw, gh, alpha: gridAlpha, faceNorm } = computeRealPortraitMatte(
     canvas,
     analysis,
     cropNorm
   );
   const alphaFull = refineAlphaAtFullRes(data, w, h, gridAlpha, gw, gh);
 
-  // Average background tint for hair-edge color decontamination
-  let avgWallR = 200, avgWallG = 200, avgWallB = 200;
-  if (bgSamplesRgb.length > 0) {
-    let sr = 0, sg = 0, sb = 0;
-    for (const c of bgSamplesRgb) {
-      sr += c[0];
-      sg += c[1];
-      sb += c[2];
-    }
-    avgWallR = sr / bgSamplesRgb.length;
-    avgWallG = sg / bgSamplesRgb.length;
-    avgWallB = sb / bgSamplesRgb.length;
-  }
-
-  // 2) Analyze facial lighting & build edge-preserving studio skin-retouch layer
   const faceLight = analyzeFaceLighting(data, w, h, faceNorm);
   const { sr: smoothR, sg: smoothG, sb: smoothB } = buildSeparableSmoothLayer(data, w, h, alphaFull);
 
@@ -1171,36 +1343,32 @@ export async function processPassportPortrait(
     lumOrig[p] = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
   }
 
-  // Target bright, even studio exposure (~148 skin lum) + user brightness offset
-  const autoExpDelta = Math.max(-6, Math.min(24, (148 - faceLight.avgSkinLum) * 0.42));
+  const autoExpDelta = Math.max(-6, Math.min(20, (148 - faceLight.avgSkinLum) * 0.4));
   const expBoost = (analysis?.exposureDelta ?? autoExpDelta) + brightnessOffset;
   const warmCast = analysis?.warmCast ?? faceLight.autoWarmCast;
-  const rWb = -warmCast * 0.42;
-  const bWb = warmCast * 0.52;
+  const rWb = -warmCast * 0.4;
+  const bWb = warmCast * 0.5;
 
   const palette = analysis?.promptBg ?? resolvePromptPaletteFallback(options.bgPrompt, options.bgColor);
+  const solidR = palette.centerRgb[0];
+  const solidG = palette.centerRgb[1];
+  const solidB = palette.centerRgb[2];
   const isBw = options.colorMode === 'bw';
 
-  for (let y = 0; y < h; y++) {
-    const ny = (y / h - 0.36) / 0.66;
+  const bgFinalR = isBw ? Math.round(0.299 * solidR + 0.587 * solidG + 0.114 * solidB) : solidR;
+  const bgFinalG = isBw ? bgFinalR : solidG;
+  const bgFinalB = isBw ? bgFinalR : solidB;
 
+  for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const p = y * w + x;
       const i = p * 4;
       const alpha = alphaFull[p];
 
-      // Studio softbox backdrop gradient + subtle pseudo-random dither (prevents banding)
-      const nx = (x / w - 0.5) / 0.56;
-      const radial = Math.min(1, Math.sqrt(nx * nx + ny * ny));
-      const dither = (((x * 37 + y * 17) & 3) - 1.5) * 0.32;
-      const bgR = Math.max(0, Math.min(255, palette.centerRgb[0] + (palette.edgeRgb[0] - palette.centerRgb[0]) * radial + dither));
-      const bgG = Math.max(0, Math.min(255, palette.centerRgb[1] + (palette.edgeRgb[1] - palette.centerRgb[1]) * radial + dither));
-      const bgB = Math.max(0, Math.min(255, palette.centerRgb[2] + (palette.edgeRgb[2] - palette.centerRgb[2]) * radial + dither));
-
       if (alpha <= 0.015) {
-        data[i] = (bgR + 0.5) | 0;
-        data[i + 1] = (bgG + 0.5) | 0;
-        data[i + 2] = (bgB + 0.5) | 0;
+        data[i] = bgFinalR;
+        data[i + 1] = bgFinalG;
+        data[i + 2] = bgFinalB;
         data[i + 3] = 255;
         continue;
       }
@@ -1209,61 +1377,63 @@ export async function processPassportPortrait(
       let g = data[i + 1];
       let b = data[i + 2];
 
-      // Decontaminate semi-transparent hair/collar edge from original room/wall color spill
-      if (alpha < 0.88 && alpha > 0.14) {
-        const inv = 1 / Math.max(0.35, alpha);
-        r = Math.max(0, Math.min(255, avgWallR + (r - avgWallR) * inv));
-        g = Math.max(0, Math.min(255, avgWallG + (g - avgWallG) * inv));
-        b = Math.max(0, Math.min(255, avgWallB + (b - avgWallB) * inv));
+      // Eliminate background spill halos along hair/flyaways/shoulder fringe via nearest pure-foreground extrapolation
+      if (alpha < 0.94) {
+        const nearestFg = sampleNearestPureForegroundRgb(data, alphaFull, x, y, w, h);
+        if (nearestFg) {
+          const decontamMix = Math.min(1, (0.94 - alpha) / 0.65);
+          r = r * (1 - decontamMix) + nearestFg[0] * decontamMix;
+          g = g * (1 - decontamMix) + nearestFg[1] * decontamMix;
+          b = b * (1 - decontamMix) + nearestFg[2] * decontamMix;
+        }
       }
 
-      // Compute smooth skin probability + local edge damping (never blur eyes, brows, lashes, lips, or hair!)
+      // Natural skin retouch preserving natural pore micro-texture (never waxy or over-smoothed)
       const curLum = lumOrig[p];
       let skinWeight = 0;
-      if (retouchStrength > 0.01 && x > 0 && x < w - 1 && y > 0 && y < h - 1 && alpha > 0.75) {
+      if (retouchStrength > 0.01 && x > 0 && x < w - 1 && y > 0 && y < h - 1 && alpha > 0.78) {
         const cb = 128 - 0.1687 * r - 0.3313 * g + 0.5 * b;
         const cr = 128 + 0.5 * r - 0.4187 * g - 0.0813 * b;
         if (curLum > 55 && cb >= 76 && cb <= 132 && cr >= 132 && cr <= 178) {
           const edgeMag =
             Math.abs(lumOrig[p + 1] - lumOrig[p - 1]) +
             Math.abs(lumOrig[p + w] - lumOrig[p - w]);
-          const edgeKeep = Math.max(0, 1 - edgeMag / 48);
-          skinWeight = retouchStrength * edgeKeep * 0.72;
+          const edgeKeep = Math.max(0, 1 - edgeMag / 44);
+          skinWeight = retouchStrength * edgeKeep * 0.62;
         }
       }
 
       if (skinWeight > 0.02) {
-        r = r * (1 - skinWeight) + smoothR[p] * skinWeight;
-        g = g * (1 - skinWeight) + smoothG[p] * skinWeight;
-        b = b * (1 - skinWeight) + smoothB[p] * skinWeight;
+        // Keep 18% subtle natural skin micro-texture from original pixels
+        const smoothMix = skinWeight * 0.82;
+        r = r * (1 - smoothMix) + smoothR[p] * smoothMix;
+        g = g * (1 - smoothMix) + smoothG[p] * smoothMix;
+        b = b * (1 - smoothMix) + smoothB[p] * smoothMix;
       }
 
-      // Directional studio softbox fill light (balances left-vs-right facial shadow)
       const sideFactor = Math.max(-1, Math.min(1, (x - faceLight.faceCxPx) / faceLight.faceWpx));
       const sideFill =
         faceLight.leftRightDelta > 0
-          ? Math.max(0, -sideFactor) * faceLight.leftRightDelta * 0.55
-          : Math.max(0, sideFactor) * -faceLight.leftRightDelta * 0.55;
+          ? Math.max(0, -sideFactor) * faceLight.leftRightDelta * 0.5
+          : Math.max(0, sideFactor) * -faceLight.leftRightDelta * 0.5;
 
-      // White balance + softbox fill + shadow fill + highlight shine roll-off
       r += rWb;
       b += bWb;
 
-      const shadowFill = curLum < 126 ? (1 - curLum / 126) * (10 + Math.max(0, expBoost) * 0.48) : 0;
-      const shineRoll = skinWeight > 0.1 && curLum > 222 ? -(curLum - 222) * 0.35 : 0;
+      const shadowFill = curLum < 126 ? (1 - curLum / 126) * (8 + Math.max(0, expBoost) * 0.44) : 0;
+      const shineRoll = skinWeight > 0.1 && curLum > 224 ? -(curLum - 224) * 0.32 : 0;
       const shift = expBoost + shadowFill + sideFill + shineRoll;
 
-      // Gentle pro-studio S-curve tone lift
-      r = (r - 128) * 1.07 + 128 + shift;
-      g = (g - 128) * 1.07 + 128 + shift;
-      b = (b - 128) * 1.07 + 128 + shift;
+      r = (r - 128) * 1.05 + 128 + shift;
+      g = (g - 128) * 1.05 + 128 + shift;
+      b = (b - 128) * 1.05 + 128 + shift;
 
-      // Crisp eye/hair/collar micro-clarity (suppressed on smooth skin so retouch stays clean)
-      if (x > 0 && x < w - 1 && y > 0 && y < h - 1 && alpha > 0.65) {
+      // Crisp eye, eyelash, brow & hair clarity without sharpening skin pores
+      if (x > 0 && x < w - 1 && y > 0 && y < h - 1 && alpha > 0.72) {
         const avgNeighbor =
           (lumOrig[p - w] + lumOrig[p + w] + lumOrig[p - 1] + lumOrig[p + 1]) * 0.25;
-        const localSharpness = detailStrength * (1 - skinWeight * 0.75);
-        const deltaLum = (curLum - avgNeighbor) * localSharpness;
+        const localSharpness = detailStrength * (1 - skinWeight * 0.88);
+        const deltaLum = Math.max(-18, Math.min(18, (curLum - avgNeighbor) * localSharpness));
         r += deltaLum;
         g += deltaLum;
         b += deltaLum;
@@ -1273,14 +1443,6 @@ export async function processPassportPortrait(
       g = g < 0 ? 0 : g > 255 ? 255 : g;
       b = b < 0 ? 0 : b > 255 ? 255 : b;
 
-      // Ultra-subtle studio backdrop ambient edge wrap on outermost hair fringe
-      if (alpha < 0.72) {
-        const wrap = (1 - alpha / 0.72) * 0.12;
-        r = r * (1 - wrap) + bgR * wrap;
-        g = g * (1 - wrap) + bgG * wrap;
-        b = b * (1 - wrap) + bgB * wrap;
-      }
-
       if (isBw) {
         const gray = 0.299 * r + 0.587 * g + 0.114 * b;
         r = gray;
@@ -1288,9 +1450,9 @@ export async function processPassportPortrait(
         b = gray;
       }
 
-      data[i] = (r * alpha + bgR * (1 - alpha) + 0.5) | 0;
-      data[i + 1] = (g * alpha + bgG * (1 - alpha) + 0.5) | 0;
-      data[i + 2] = (b * alpha + bgB * (1 - alpha) + 0.5) | 0;
+      data[i] = (r * alpha + bgFinalR * (1 - alpha) + 0.5) | 0;
+      data[i + 1] = (g * alpha + bgFinalG * (1 - alpha) + 0.5) | 0;
+      data[i + 2] = (b * alpha + bgFinalB * (1 - alpha) + 0.5) | 0;
       data[i + 3] = 255;
     }
   }
@@ -1300,59 +1462,49 @@ export async function processPassportPortrait(
 }
 
 /**
- * Composites requested number of 1.77 × 2.17 in passport photos onto a 200 DPI A4 sheet
- * with light white spacing and solid black borders around each copy.
+ * Deterministically renders copies onto a true 300 DPI A4 canvas (2480 × 3508 px)
+ * strictly aligned from the top-left corner (startX = pageMarginLeft, startY = pageMarginTop),
+ * flowing left-to-right across rows without stretching or centering.
  */
 export async function renderPassportA4SheetImage(
   singlePassportDataUrl: string,
-  copies: number
+  copies: number,
+  options?: {
+    sizeId?: PassportSizeId;
+    showBorders?: boolean;
+  }
 ): Promise<string> {
   const img = await loadImageElement(singlePassportDataUrl);
-
-  const pageW = 1654; // 200 DPI A4 width (210mm)
-  const pageH = 2339; // 200 DPI A4 height (297mm)
-  const pxPerMm = pageW / 210;
+  const layout = computePassportSheetLayout(options?.sizeId ?? '45x55', copies);
+  const showBorders = options?.showBorders ?? true;
 
   const canvas = document.createElement('canvas');
-  canvas.width = pageW;
-  canvas.height = pageH;
+  canvas.width = layout.pageWidthPx; // 2480 px
+  canvas.height = layout.pageHeightPx; // 3508 px
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas 2D context unavailable.');
 
   ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, pageW, pageH);
-
-  const count = Math.max(1, Math.min(20, Math.round(copies)));
-  const cols = 4;
-  const rowsUsed = Math.ceil(count / cols);
-
-  const photoW = PASSPORT_WIDTH_MM * pxPerMm;
-  const photoH = PASSPORT_HEIGHT_MM * pxPerMm;
-  const gapMm = rowsUsed >= 5 ? 3.4 : 4.6;
-  const gapPx = gapMm * pxPerMm;
-
-  const actualCols = Math.min(cols, count);
-  const gridW = actualCols * photoW + (actualCols - 1) * gapPx;
-  const gridH = rowsUsed * photoH + (rowsUsed - 1) * gapPx;
-
-  const startX = (pageW - gridW) / 2;
-  const startY = rowsUsed >= 5 ? (pageH - gridH) / 2 : Math.max(12 * pxPerMm, (pageH - gridH) * 0.25);
+  ctx.fillRect(0, 0, layout.pageWidthPx, layout.pageHeightPx);
 
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
 
-  const borderPx = Math.max(2.5, 0.38 * pxPerMm);
+  const halfBorder = layout.borderPx / 2;
 
-  for (let i = 0; i < count; i++) {
-    const row = Math.floor(i / cols);
-    const col = i % cols;
-    const x = startX + col * (photoW + gapPx);
-    const y = startY + row * (photoH + gapPx);
-
-    ctx.drawImage(img, x, y, photoW, photoH);
-    ctx.strokeStyle = '#000000';
-    ctx.lineWidth = borderPx;
-    ctx.strokeRect(x, y, photoW, photoH);
+  for (const item of layout.placements) {
+    ctx.drawImage(img, item.x, item.y, item.width, item.height);
+    if (showBorders) {
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = layout.borderPx;
+      // Inset stroke by halfBorder so outer dimensions remain exactly item.width × item.height
+      ctx.strokeRect(
+        item.x + halfBorder,
+        item.y + halfBorder,
+        item.width - layout.borderPx,
+        item.height - layout.borderPx
+      );
+    }
   }
 
   return canvas.toDataURL('image/jpeg', 0.94);

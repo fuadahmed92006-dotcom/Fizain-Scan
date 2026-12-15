@@ -17,13 +17,21 @@ import type {
   ColorMode,
   PassportAnalyzeResponse,
   PassportBgColor,
+  PassportSizeId,
   ScanJob,
 } from '../types';
 import { CameraScanner } from './CameraScanner';
 import { compressForCloudSync } from '../lib/imageProcessor';
 import {
+  A4_DPI,
+  A4_HEIGHT_PX,
+  A4_WIDTH_PX,
+  computePassportSheetLayout,
   cropQuadToDataUrl,
+  getPassportSizePreset,
   PASSPORT_BG_PALETTE,
+  PASSPORT_SIZE_PRESETS,
+  passportDimensionsToPixels,
   processPassportPortrait,
   renderPassportA4SheetImage,
   resolvePromptPaletteFallback,
@@ -58,19 +66,44 @@ function makePickupCode(): string {
   return code;
 }
 
-function parsePassportBgFromJob(job: ScanJob): PassportBgColor {
+export function parsePassportMetaFromJob(job: ScanJob): {
+  bgColor: PassportBgColor;
+  sizeId: PassportSizeId;
+  showBorders: boolean;
+} {
   const lower = (job.language || '').toLowerCase();
-  if (lower.includes('skyblue')) return 'skyblue';
-  if (lower.includes('white')) return 'white';
-  return 'blue';
+  const bgColor: PassportBgColor = lower.includes('lightgray')
+    ? 'lightgray'
+    : lower.includes('skyblue')
+      ? 'skyblue'
+      : lower.includes('white')
+        ? 'white'
+        : 'blue';
+  const sizeId: PassportSizeId = lower.includes('35x45')
+    ? '35x45'
+    : lower.includes('51x51')
+      ? '51x51'
+      : '45x55';
+  const showBorders = !lower.includes('noborder');
+  return { bgColor, sizeId, showBorders };
+}
+
+function getPassportAspectClass(sizeId: PassportSizeId): string {
+  if (sizeId === '51x51') return 'aspect-square';
+  if (sizeId === '35x45') return 'aspect-[413/531]';
+  return 'aspect-[531/651]';
 }
 
 const COPY_PRESETS = [4, 8, 12, 16, 20];
+const SIZE_IDS: PassportSizeId[] = ['45x55', '35x45', '51x51'];
+const BG_OPTIONS: PassportBgColor[] = ['skyblue', 'blue', 'white', 'lightgray'];
 
 interface PassportDraftPayload {
   bgColor: PassportBgColor;
   bgPrompt: string;
   bgChosen: boolean;
+  sizeId: PassportSizeId;
+  showBorders: boolean;
   rawImage: string | null;
   quad: QuadPoints | null;
   analysis: PassportAnalyzeResponse | null;
@@ -101,6 +134,8 @@ export function PassportStudio({
   const [bgColor, setBgColor] = useState<PassportBgColor>('skyblue');
   const [bgPrompt, setBgPrompt] = useState('');
   const [bgChosen, setBgChosen] = useState(false);
+  const [sizeId, setSizeId] = useState<PassportSizeId>('45x55');
+  const [showBorders, setShowBorders] = useState(true);
 
   const [rawImage, setRawImage] = useState<string | null>(null);
   const [quad, setQuad] = useState<QuadPoints | null>(null);
@@ -144,6 +179,8 @@ export function PassportStudio({
           setBgColor(d.bgColor || 'skyblue');
           setBgPrompt(d.bgPrompt || '');
           setBgChosen(Boolean(d.bgChosen));
+          setSizeId(d.sizeId || '45x55');
+          setShowBorders(d.showBorders ?? true);
           setRawImage(d.rawImage);
           setQuad(d.quad);
           setAnalysis(d.analysis);
@@ -177,6 +214,8 @@ export function PassportStudio({
         bgColor,
         bgPrompt,
         bgChosen,
+        sizeId,
+        showBorders,
         rawImage,
         quad,
         analysis,
@@ -203,6 +242,8 @@ export function PassportStudio({
     bgColor,
     bgPrompt,
     bgChosen,
+    sizeId,
+    showBorders,
     rawImage,
     quad,
     analysis,
@@ -224,8 +265,11 @@ export function PassportStudio({
     if (editingJob && editingJob.language.startsWith('Passport')) {
       isLoadedPhotoRef.current = true;
       const single = editingJob.backImageData || editingJob.frontImageData;
+      const meta = parsePassportMetaFromJob(editingJob);
       setBgChosen(true);
-      setBgColor(parsePassportBgFromJob(editingJob));
+      setBgColor(meta.bgColor);
+      setSizeId(meta.sizeId);
+      setShowBorders(meta.showBorders);
       setRawImage(single);
       setSinglePhoto(single);
       setQuad(null);
@@ -236,17 +280,19 @@ export function PassportStudio({
       setPickupCode(editingJob.pickupCode);
       setSavedId(editingJob.id);
       setStatusMessage('Loaded synced passport sheet.');
-      void renderPassportA4SheetImage(single, editingJob.copies || 8).then(setA4SheetImage);
+      void renderPassportA4SheetImage(single, editingJob.copies || 8, {
+        sizeId: meta.sizeId,
+        showBorders: meta.showBorders,
+      }).then(setA4SheetImage);
     }
   }, [editingJob]);
 
-  // Reprocess studio cutout & A4 sheet whenever controls update
   useEffect(() => {
     let cancelled = false;
     async function rebuild() {
       if (!rawImage) return;
       if (isLoadedPhotoRef.current) {
-        const sheet = await renderPassportA4SheetImage(rawImage, copies);
+        const sheet = await renderPassportA4SheetImage(rawImage, copies, { sizeId, showBorders });
         if (!cancelled) setA4SheetImage(sheet);
         return;
       }
@@ -254,6 +300,7 @@ export function PassportStudio({
       const processed = await processPassportPortrait(rawImage, {
         bgColor,
         bgPrompt,
+        sizeId,
         quad,
         analysis,
         zoom,
@@ -266,7 +313,7 @@ export function PassportStudio({
       if (cancelled) return;
       setSinglePhoto(processed);
 
-      const sheet = await renderPassportA4SheetImage(processed, copies);
+      const sheet = await renderPassportA4SheetImage(processed, copies, { sizeId, showBorders });
       if (!cancelled) setA4SheetImage(sheet);
     }
     void rebuild();
@@ -285,6 +332,8 @@ export function PassportStudio({
     quad,
     rawImage,
     retouchStrength,
+    showBorders,
+    sizeId,
     zoom,
   ]);
 
@@ -298,12 +347,13 @@ export function PassportStudio({
       srcUrl: string,
       srcQuad: QuadPoints | null,
       promptText: string,
-      presetColor: PassportBgColor
+      presetColor: PassportBgColor,
+      activeSizeId: PassportSizeId
     ) => {
       if (!user) return;
       setAnalyzing(true);
       try {
-        const analysisSource = srcQuad ? await cropQuadToDataUrl(srcUrl, srcQuad) : srcUrl;
+        const analysisSource = srcQuad ? await cropQuadToDataUrl(srcUrl, srcQuad, activeSizeId) : srcUrl;
         const payloadImage = await compressForCloudSync(analysisSource, 900_000);
         const controller = new AbortController();
         const timer = window.setTimeout(() => controller.abort(), 15000);
@@ -333,9 +383,8 @@ export function PassportStudio({
           setAnalysis(aiResult);
           const bgName =
             aiResult.promptBg?.label || resolvePromptPaletteFallback(promptText, presetColor).label;
-          setStatusMessage(
-            `Studio portrait generated (${bgName} BG · 1.77 × 2.17 in).`
-          );
+          const preset = getPassportSizePreset(activeSizeId);
+          setStatusMessage(`Studio portrait ready (${bgName} BG · ${preset.shortLabel}).`);
         }
       } catch {
         // Keep fast local geodesic studio cutout
@@ -354,12 +403,13 @@ export function PassportStudio({
     setQuad(detectedQuad);
     setAnalysis(null);
     setErrorMessage(null);
-    setStatusMessage('Studio portrait created. Choose how many copies you want on A4.');
+    setStatusMessage('Single studio portrait created. Top-left A4 sheet updated.');
 
     try {
       const processed = await processPassportPortrait(dataUrl, {
         bgColor,
         bgPrompt,
+        sizeId,
         quad: detectedQuad,
         zoom,
         offsetY,
@@ -369,11 +419,11 @@ export function PassportStudio({
         colorMode,
       });
       setSinglePhoto(processed);
-      const sheet = await renderPassportA4SheetImage(processed, copies);
+      const sheet = await renderPassportA4SheetImage(processed, copies, { sizeId, showBorders });
       setA4SheetImage(sheet);
 
       if (user) {
-        void runPassportAnalysis(dataUrl, detectedQuad, bgPrompt, bgColor);
+        void runPassportAnalysis(dataUrl, detectedQuad, bgPrompt, bgColor, sizeId);
       }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Could not process passport photo.');
@@ -389,7 +439,7 @@ export function PassportStudio({
     setSaving(true);
     setErrorMessage(null);
     try {
-      const passportLanguage = `Passport · ${bgColor}`;
+      const passportLanguage = `Passport · ${bgColor} · ${sizeId}${showBorders ? '' : ' · noborder'}`;
       const id = savedId || `pass_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const expiresAtMs = Date.now() + TWO_HOURS_MS;
       const syncSheet = await compressForCloudSync(a4SheetImage, 310_000);
@@ -483,6 +533,8 @@ export function PassportStudio({
         title,
         passportImageData: singlePhoto,
         copies,
+        sizeId,
+        showBorders,
       });
       const url = URL.createObjectURL(pdf.blob);
       const anchor = document.createElement('a');
@@ -511,12 +563,15 @@ export function PassportStudio({
         title,
         passportImageData: singlePhoto,
         copies,
+        sizeId,
+        showBorders,
       });
+      const preset = getPassportSizePreset(sizeId);
       const file = new File([pdf.blob], pdf.filename, { type: 'application/pdf' });
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
         await navigator.share({
           title: `${title} (${copies} Passport Copies · A4)`,
-          text: `1.77 × 2.17 in · ${PASSPORT_BG_PALETTE[bgColor].label} BG · ${copies} copies`,
+          text: `${preset.shortLabel} · ${PASSPORT_BG_PALETTE[bgColor].label} BG · ${copies} copies`,
           files: [file],
         });
         setStatusMessage('Shared A4 Passport PDF.');
@@ -561,17 +616,21 @@ export function PassportStudio({
     );
   }
 
-  // Step 1: Choose Background Color (Sky Blue, Blue, White)
+  const activePreset = getPassportSizePreset(sizeId);
+  const { widthPx: photoPxW, heightPx: photoPxH } = passportDimensionsToPixels(activePreset, A4_DPI);
+  const sheetLayout = computePassportSheetLayout(sizeId, copies);
+
+  // Step 1: Choose Background Color & Passport Size
   if (!bgChosen && !rawImage) {
     return (
-      <section className="max-w-xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5">
+      <section className="max-w-2xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5">
         <div className="flex items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-              Choose Passport Background Color
+              Choose Studio Background &amp; Size
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              1.77 × 2.17 in studio portrait · Opens live camera after selection
+              Generates one clean {activePreset.shortLabel} portrait ({photoPxW} × {photoPxH} px @ {A4_DPI} DPI), then aligns copies top-left on A4
             </p>
           </div>
           {onExitScanner && (
@@ -585,9 +644,41 @@ export function PassportStudio({
           )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          {(['skyblue', 'blue', 'white'] as PassportBgColor[]).map((option) => {
+        <div className="space-y-2">
+          <span className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+            Passport Size Preset
+          </span>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {SIZE_IDS.map((id) => {
+              const p = PASSPORT_SIZE_PRESETS[id];
+              const dims = passportDimensionsToPixels(p, A4_DPI);
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setSizeId(id)}
+                  className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
+                    sizeId === id
+                      ? 'border-blue-600 bg-blue-50/70 dark:bg-blue-950/40'
+                      : 'border-slate-200 dark:border-slate-700 hover:border-blue-500'
+                  }`}
+                >
+                  <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    {p.shortLabel}
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
+                    {dims.widthPx} × {dims.heightPx} px
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          {BG_OPTIONS.map((option) => {
             const meta = PASSPORT_BG_PALETTE[option];
+            const isLight = option === 'white' || option === 'lightgray';
             return (
               <button
                 key={option}
@@ -597,28 +688,20 @@ export function PassportStudio({
                   setBgPrompt('');
                   setBgChosen(true);
                 }}
-                className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-3 cursor-pointer"
+                className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-2.5 cursor-pointer"
               >
                 <div
-                  className="w-full h-20 rounded-lg border border-slate-200 dark:border-slate-600 flex items-center justify-center"
+                  className="w-full h-16 rounded-lg border border-slate-200 dark:border-slate-600 flex items-center justify-center"
                   style={{ backgroundColor: meta.hex }}
                 >
-                  <Camera
-                    className={`w-5 h-5 ${
-                      option === 'white' ? 'text-slate-400' : 'text-white/90'
-                    }`}
-                  />
+                  <Camera className={`w-5 h-5 ${isLight ? 'text-slate-500' : 'text-white/90'}`} />
                 </div>
                 <div>
                   <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                     {meta.label}
                   </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {option === 'skyblue'
-                      ? 'Light studio sky blue'
-                      : option === 'blue'
-                        ? 'Deep passport royal blue'
-                        : 'Clean pure studio white'}
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Solid uniform BG
                   </p>
                 </div>
               </button>
@@ -637,7 +720,7 @@ export function PassportStudio({
             htmlFor="passport-bg-prompt-init"
             className="block text-xs font-medium text-slate-600 dark:text-slate-300"
           >
-            Or describe studio background (Free Gemini)
+            Or describe uniform studio background (Free Gemini)
           </label>
           <div className="flex items-center gap-2">
             <input
@@ -646,7 +729,7 @@ export function PassportStudio({
               maxLength={120}
               value={bgPrompt}
               onChange={(e) => setBgPrompt(e.target.value)}
-              placeholder="e.g. soft sky blue studio, warm ivory, light gray..."
+              placeholder="e.g. light gray, sky blue, pure white, ivory..."
               className="flex-1 min-h-[42px] px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
             />
             <button
@@ -663,12 +746,12 @@ export function PassportStudio({
     );
   }
 
-  // Step 2: Live 1.77 × 2.17 in Camera Capture with Pose Auto-Capture
+  // Step 2: Live Camera Capture
   if (!rawImage) {
     return (
       <CameraScanner
         mode="passport"
-        label="Passport Photo (1.77 × 2.17 in)"
+        label={`Passport Photo (${activePreset.shortLabel})`}
         passportBg={bgColor}
         passportPrompt={bgPrompt}
         getAuthToken={user ? getAuthToken : undefined}
@@ -678,19 +761,23 @@ export function PassportStudio({
     );
   }
 
-  // Step 3: Copy Count Selection + Studio Refinement + A4 Sheet Export
+  // Step 3: Studio Photo Preview + Deterministic Top-Left A4 Sheet + Export
+  const bgDisplayLabel =
+    analysis?.promptBg?.label || resolvePromptPaletteFallback(bgPrompt, bgColor).label;
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
       <div className="lg:col-span-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              A4 Passport Sheet Preview
+              {previewTab === 'single' ? 'Studio Photo Preview' : 'A4 Top-Left Sheet Preview'}
             </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-              1.77 × 2.17 in ·{' '}
-              {(analysis?.promptBg?.label || resolvePromptPaletteFallback(bgPrompt, bgColor).label)} BG · {copies}{' '}
-              {copies === 1 ? 'copy' : 'copies'} · Black borders
+            <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+              {activePreset.shortLabel} ({photoPxW}×{photoPxH} px) · {bgDisplayLabel} ·{' '}
+              {previewTab === 'single'
+                ? 'Single portrait'
+                : `${sheetLayout.placements.length} of ${copies} copies · ${A4_WIDTH_PX}×${A4_HEIGHT_PX} px`}
             </p>
           </div>
 
@@ -726,7 +813,7 @@ export function PassportStudio({
               {a4SheetImage ? (
                 <img
                   src={a4SheetImage}
-                  alt="A4 passport print sheet with black borders"
+                  alt="A4 top-left aligned passport sheet"
                   referrerPolicy="no-referrer"
                   className="w-full h-full object-contain"
                 />
@@ -735,11 +822,15 @@ export function PassportStudio({
               )}
             </div>
           ) : (
-            <div className="w-full max-w-[270px] aspect-[177/217] bg-white rounded-md shadow-sm border-2 border-black overflow-hidden flex items-center justify-center">
+            <div
+              className={`w-full max-w-[270px] ${getPassportAspectClass(sizeId)} bg-white rounded-md shadow-sm overflow-hidden flex items-center justify-center ${
+                showBorders ? 'border-2 border-slate-900' : 'border border-slate-200 dark:border-slate-700'
+              }`}
+            >
               {singlePhoto ? (
                 <img
                   src={singlePhoto}
-                  alt="Studio passport portrait"
+                  alt="Single clean studio passport portrait"
                   referrerPolicy="no-referrer"
                   className="w-full h-full object-cover"
                 />
@@ -749,9 +840,9 @@ export function PassportStudio({
             </div>
           )}
 
-          {copies > 20 && previewTab === 'a4' && (
+          {copies > sheetLayout.maxCopiesPerPage && previewTab === 'a4' && (
             <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-              Page 1 (20 copies) shown · Remaining {copies - 20} copies flow onto A4 Page 2 in PDF
+              Page 1 fits {sheetLayout.maxCopiesPerPage} copies ({sheetLayout.maxCols}×{sheetLayout.maxRows}) · Remaining {copies - sheetLayout.maxCopiesPerPage} flow onto A4 Page 2 in PDF
             </p>
           )}
         </div>
@@ -853,12 +944,12 @@ export function PassportStudio({
         <div className="flex items-center justify-between gap-2">
           <div>
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Copies, Background & Export
+              Size, Copies, Background &amp; Export
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {analyzing
-                ? 'Refining portrait silhouette & studio lighting...'
-                : 'Face preserved · 1.77 × 2.17 in studio portrait'}
+                ? 'Segmenting hair, flyaways & shoulders...'
+                : `True 300 DPI A4 (${A4_WIDTH_PX}×${A4_HEIGHT_PX} px) · Top-left grid (${sheetLayout.maxCols}×${sheetLayout.maxRows} per page)`}
             </p>
           </div>
 
@@ -870,6 +961,45 @@ export function PassportStudio({
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Retake</span>
           </button>
+        </div>
+
+        {/* Size & Cut Border Controls */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+              Passport Size ({A4_DPI} DPI)
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowBorders((prev) => !prev)}
+              className={`px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                showBorders
+                  ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Borders: {showBorders ? 'On (2px)' : 'Off'}
+            </button>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            {SIZE_IDS.map((id) => {
+              const p = PASSPORT_SIZE_PRESETS[id];
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setSizeId(id)}
+                  className={`min-h-[40px] px-2.5 py-1.5 text-xs font-medium rounded-xl border transition-colors cursor-pointer ${
+                    sizeId === id
+                      ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {p.shortLabel}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         {/* Copy Count Selector */}
@@ -910,17 +1040,22 @@ export function PassportStudio({
                 id="passport-copies-input"
                 type="number"
                 min={1}
-                max={40}
+                max={sheetLayout.maxCopiesPerPage * 2}
                 value={copies}
                 onChange={(e) =>
-                  setCopies(Math.max(1, Math.min(40, Math.round(Number(e.target.value) || 1))))
+                  setCopies(
+                    Math.max(
+                      1,
+                      Math.min(sheetLayout.maxCopiesPerPage * 2, Math.round(Number(e.target.value) || 1))
+                    )
+                  )
                 }
                 className="w-16 min-h-[40px] px-2 text-center text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
               />
               <button
                 type="button"
                 aria-label="Increase copies"
-                onClick={() => setCopies((c) => Math.min(40, c + 1))}
+                onClick={() => setCopies((c) => Math.min(sheetLayout.maxCopiesPerPage * 2, c + 1))}
                 className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
@@ -929,13 +1064,13 @@ export function PassportStudio({
           </div>
         </div>
 
-        {/* Background Color Switcher & Free Gemini Prompt */}
+        {/* Background Color Switcher & Custom Prompt */}
         <div className="space-y-2.5">
           <span className="block text-xs font-medium text-slate-600 dark:text-slate-300">
-            Studio Background Color or Prompt
+            Uniform Solid Studio Background
           </span>
-          <div className="grid grid-cols-3 gap-2">
-            {(['skyblue', 'blue', 'white'] as PassportBgColor[]).map((option) => {
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {BG_OPTIONS.map((option) => {
               const meta = PASSPORT_BG_PALETTE[option];
               const active = bgColor === option && !bgPrompt.trim();
               return (
@@ -947,14 +1082,14 @@ export function PassportStudio({
                     setBgPrompt('');
                     setAnalysis((prev) => (prev ? { ...prev, promptBg: undefined } : prev));
                   }}
-                  className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`min-h-[44px] px-2.5 py-2 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
                     active
                       ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
                       : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
                   }`}
                 >
                   <span
-                    className="w-4 h-4 rounded-xs border border-slate-300 dark:border-slate-600 shrink-0"
+                    className="w-3.5 h-3.5 rounded-xs border border-slate-300 dark:border-slate-600 shrink-0"
                     style={{ backgroundColor: meta.hex }}
                   />
                   <span>{meta.label}</span>
@@ -967,7 +1102,7 @@ export function PassportStudio({
             onSubmit={(e) => {
               e.preventDefault();
               if (rawImage && user) {
-                void runPassportAnalysis(rawImage, quad, bgPrompt, bgColor);
+                void runPassportAnalysis(rawImage, quad, bgPrompt, bgColor, sizeId);
               }
             }}
             className="flex items-center gap-2"
@@ -977,7 +1112,7 @@ export function PassportStudio({
               maxLength={120}
               value={bgPrompt}
               onChange={(e) => setBgPrompt(e.target.value)}
-              placeholder="Custom BG prompt (e.g. soft sky blue, ivory, light gray)..."
+              placeholder="Custom BG color prompt (e.g. soft sky blue, ivory, light gray)..."
               className="flex-1 min-h-[38px] px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
             />
             <button
@@ -986,7 +1121,7 @@ export function PassportStudio({
               className="min-h-[38px] px-3 py-1.5 text-xs font-medium rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40 inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-40"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              <span>Generate BG</span>
+              <span>Apply BG</span>
             </button>
           </form>
         </div>
@@ -1031,7 +1166,7 @@ export function PassportStudio({
                     : 'text-slate-500 dark:text-slate-400'
                 }`}
               >
-                B&W
+                B&amp;W
               </button>
             </div>
           </div>

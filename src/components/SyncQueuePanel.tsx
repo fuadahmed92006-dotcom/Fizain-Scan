@@ -57,10 +57,18 @@ export function SyncQueuePanel({
       });
     }
     if (job.language.startsWith('Passport') && job.backImageData) {
+      const lower = job.language.toLowerCase();
+      const sizeId = lower.includes('35x45')
+        ? '35x45'
+        : lower.includes('51x51')
+          ? '51x51'
+          : '45x55';
       return generatePassportA4Pdf({
         title: job.title,
         passportImageData: job.backImageData,
         copies: job.copies || 8,
+        sizeId,
+        showBorders: !lower.includes('noborder'),
       });
     }
     if ((job.pageCount ?? 1) > 1) {
@@ -265,7 +273,11 @@ export function SyncQueuePanel({
                       {job.scanType === 'nid'
                         ? 'NID Front & Back'
                         : job.language.startsWith('Passport')
-                          ? 'Passport Photo (1.77×2.17 in)'
+                          ? job.language.includes('35x45')
+                            ? 'Passport Photo (35×45 mm)'
+                            : job.language.includes('51x51')
+                              ? 'Passport Photo (2×2 in)'
+                              : 'Passport Photo (1.77×2.17 in)'
                           : (job.pageCount ?? 1) > 1
                             ? `A4 Document · ${job.pageCount} pages`
                             : 'A4 Document'}

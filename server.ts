@@ -461,11 +461,11 @@ async function startServer() {
             },
             {
               text:
-                'Analyze this portrait photo for pro-studio passport background removal & backdrop replacement without changing the person face. ' +
-                '1) Return normalized 0..1000 faceBox (ymin top of hair, xmin left ear/cheek, ymax bottom of chin, xmax right ear/cheek). ' +
-                '2) Return subjectOutline: 32 to 44 {x, y} points (0..1000) ordered clockwise tracing tightly around the exact outer contour of the person (top of hair crown -> right temple/hair -> right ear -> right neck -> right shoulder/sleeve -> bottom edge -> left sleeve/shoulder -> left neck/ear/hair -> hair crown), excluding all room/wall background. ' +
-                '3) Estimate exposureDelta (-15 to 30) and warmCast (-18 to 18) for balanced pro-studio softbox portrait lighting and natural skin tone. ' +
-                `4) Choose a clean studio background palette matching user prompt "${bgPrompt || bgColor}" (preset options: skyblue, blue, white, or custom description): return bgLabel (short studio name), centerR/G/B (0..255 center backdrop), and edgeR/G/B (0..255 slightly deeper studio edge).`,
+                'Analyze THIS single portrait photo ONLY (never output grids or multiple copies) for precision passport segmentation, head-and-shoulders headroom framing, and uniform solid studio backdrop replacement while preserving 100% of the person face, eyes, nose, lips, expression, and proportions unchanged. ' +
+                '1) Return normalized 0..1000 faceBox (ymin forehead/hairline, xmin left ear/cheek, ymax bottom of chin, xmax right ear/cheek) and headTopY (exact topmost pixel of hair/head crown in 0..1000). ' +
+                '2) Return subjectOutline: 44 to 58 {x, y} points (0..1000) ordered clockwise tracing tightly around the exact outer boundary of hair crown & hair volume -> right ear/hair -> right neck -> right shoulder & sleeve -> bottom edge -> left sleeve & shoulder -> left neck/ear/hair -> hair crown, excluding ALL wall/room/chair background gaps. ' +
+                '3) Estimate subtle exposureDelta (-12 to 24) and warmCast (-14 to 14) for clean even studio softbox lighting without distorting skin tone. ' +
+                `4) Choose a smooth uniform solid studio background RGB matching "${bgPrompt || bgColor}" (presets: skyblue=[125,206,245], blue=[32,86,204], white=[255,255,255], lightgray=[226,232,240], or custom color description): return bgLabel (short studio name), and identical uniform solid RGB centerR/G/B and edgeR/G/B (0..255).`,
             },
           ],
         },
@@ -475,6 +475,7 @@ async function startServer() {
           responseSchema: {
             type: Type.OBJECT,
             properties: {
+              headTopY: { type: Type.INTEGER },
               ymin: { type: Type.INTEGER },
               xmin: { type: Type.INTEGER },
               ymax: { type: Type.INTEGER },
@@ -501,6 +502,7 @@ async function startServer() {
               },
             },
             required: [
+              'headTopY',
               'ymin',
               'xmin',
               'ymax',
@@ -521,6 +523,7 @@ async function startServer() {
       });
 
       const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        headTopY?: number;
         ymin?: number;
         xmin?: number;
         ymax?: number;
@@ -541,10 +544,11 @@ async function startServer() {
       const xmin = Math.max(80, Math.min(700, Number(parsed.xmin ?? 260)));
       const ymax = Math.max(ymin + 120, Math.min(920, Number(parsed.ymax ?? 660)));
       const xmax = Math.max(xmin + 100, Math.min(920, Number(parsed.xmax ?? 740)));
+      const headTopY = Math.max(10, Math.min(ymin, Number(parsed.headTopY ?? Math.max(15, ymin - 40))));
 
       const subjectOutline = Array.isArray(parsed.subjectOutline)
         ? parsed.subjectOutline
-            .slice(0, 48)
+            .slice(0, 64)
             .map((pt) => ({
               x: Math.max(0, Math.min(1000, Number(pt?.x ?? 500))),
               y: Math.max(0, Math.min(1000, Number(pt?.y ?? 500))),
@@ -552,28 +556,24 @@ async function startServer() {
         : [];
 
       const clampByte = (v: unknown, def: number) => Math.max(0, Math.min(255, Math.round(Number(v ?? def))));
+      const solidR = clampByte(parsed.centerR, 125);
+      const solidG = clampByte(parsed.centerG, 206);
+      const solidB = clampByte(parsed.centerB, 245);
       const promptBg =
         bgPrompt.length > 0 && parsed.centerR !== undefined
           ? {
               label: typeof parsed.bgLabel === 'string' && parsed.bgLabel ? parsed.bgLabel.slice(0, 40) : 'Custom Studio',
-              centerRgb: [
-                clampByte(parsed.centerR, 116),
-                clampByte(parsed.centerG, 198),
-                clampByte(parsed.centerB, 240),
-              ] as [number, number, number],
-              edgeRgb: [
-                clampByte(parsed.edgeR, 88),
-                clampByte(parsed.edgeG, 174),
-                clampByte(parsed.edgeB, 224),
-              ] as [number, number, number],
+              centerRgb: [solidR, solidG, solidB] as [number, number, number],
+              edgeRgb: [solidR, solidG, solidB] as [number, number, number],
             }
           : undefined;
 
       res.json({
         faceBox: { ymin, xmin, ymax, xmax },
+        headTopY,
         subjectOutline,
-        exposureDelta: Math.max(-15, Math.min(30, Number(parsed.exposureDelta ?? 8))),
-        warmCast: Math.max(-18, Math.min(18, Number(parsed.warmCast ?? 0))),
+        exposureDelta: Math.max(-12, Math.min(24, Number(parsed.exposureDelta ?? 6))),
+        warmCast: Math.max(-14, Math.min(14, Number(parsed.warmCast ?? 0))),
         promptBg,
       });
     } catch (err) {

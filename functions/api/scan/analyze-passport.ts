@@ -64,7 +64,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  `Analyze this portrait photo for pro-studio passport background removal & backdrop replacement without changing the face. Return JSON with normalized 0..1000: ymin, xmin, ymax, xmax (head/face box from top of hair to chin), exposureDelta (-15 to 30), warmCast (-18 to 18), subjectOutline (32-44 {x, y} clockwise points tightly tracing hair, ears, neck, and shoulders down to bottom edge), plus studio background RGB for prompt "${bgPrompt || bgColor}": bgLabel, centerR, centerG, centerB, edgeR, edgeG, edgeB (0..255).`,
+                'Analyze THIS single portrait photo ONLY (never output collages or multiple copies) for precision passport segmentation, headroom framing, and uniform solid studio backdrop replacement while preserving 100% of the person face, eyes, nose, lips, expression, and proportions unchanged. Return JSON with normalized 0..1000: headTopY (topmost hair crown), ymin, xmin, ymax, xmax (face box forehead to chin), exposureDelta (-12 to 24), warmCast (-14 to 14), subjectOutline (44-58 {x, y} clockwise points tightly tracing hair, ears, neck, and shoulders down to bottom edge), plus uniform solid studio background RGB for prompt "' +
+                (bgPrompt || bgColor) +
+                '": bgLabel, centerR, centerG, centerB, edgeR, edgeG, edgeB (0..255).',
               },
             ],
           },
@@ -91,37 +93,34 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const xmin = Math.max(80, Math.min(700, Number(parsed.xmin ?? 260)));
   const ymax = Math.max(ymin + 120, Math.min(920, Number(parsed.ymax ?? 660)));
   const xmax = Math.max(xmin + 100, Math.min(920, Number(parsed.xmax ?? 740)));
+  const headTopY = Math.max(10, Math.min(ymin, Number(parsed.headTopY ?? Math.max(15, ymin - 40))));
 
   const subjectOutline = Array.isArray(parsed.subjectOutline)
-    ? (parsed.subjectOutline as Array<Record<string, unknown>>).slice(0, 48).map((pt) => ({
+    ? (parsed.subjectOutline as Array<Record<string, unknown>>).slice(0, 64).map((pt) => ({
         x: Math.max(0, Math.min(1000, Number(pt?.x ?? 500))),
         y: Math.max(0, Math.min(1000, Number(pt?.y ?? 500))),
       }))
     : [];
 
   const clampByte = (v: unknown, def: number) => Math.max(0, Math.min(255, Math.round(Number(v ?? def))));
+  const solidR = clampByte(parsed.centerR, 125);
+  const solidG = clampByte(parsed.centerG, 206);
+  const solidB = clampByte(parsed.centerB, 245);
   const promptBg =
     bgPrompt.length > 0 && parsed.centerR !== undefined
       ? {
           label: typeof parsed.bgLabel === 'string' && parsed.bgLabel ? parsed.bgLabel.slice(0, 40) : 'Custom Studio',
-          centerRgb: [
-            clampByte(parsed.centerR, 116),
-            clampByte(parsed.centerG, 198),
-            clampByte(parsed.centerB, 240),
-          ],
-          edgeRgb: [
-            clampByte(parsed.edgeR, 88),
-            clampByte(parsed.edgeG, 174),
-            clampByte(parsed.edgeB, 224),
-          ],
+          centerRgb: [solidR, solidG, solidB],
+          edgeRgb: [solidR, solidG, solidB],
         }
       : undefined;
 
   return jsonResponse({
     faceBox: { ymin, xmin, ymax, xmax },
+    headTopY,
     subjectOutline,
-    exposureDelta: Math.max(-15, Math.min(30, Number(parsed.exposureDelta ?? 8))),
-    warmCast: Math.max(-18, Math.min(18, Number(parsed.warmCast ?? 0))),
+    exposureDelta: Math.max(-12, Math.min(24, Number(parsed.exposureDelta ?? 6))),
+    warmCast: Math.max(-14, Math.min(14, Number(parsed.warmCast ?? 0))),
     promptBg,
   });
 }
