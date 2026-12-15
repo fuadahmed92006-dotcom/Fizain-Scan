@@ -357,21 +357,21 @@ async function startServer() {
             },
             {
               text:
-                `You are a fast strict scanner brain inspecting this camera frame (mode: ${mode === 'nid' ? 'NID / ID Card' : 'Paper Document'}). ` +
-                `Separate the physical ${mode === 'nid' ? 'inner opaque ID card edge' : 'inner paper sheet edge'} accurately from ANY surface underneath (white desk, wood table, patterned cloth, shadows, glare, or keyboard) AND strictly ignore any transparent/glossy lamination plastic pouch, clear sleeve rim, or sealed plastic border sticking out around it.\n` +
+                `You are a fast strict scanner brain inspecting this camera frame (mode: ${mode === 'nid' ? 'NID / ID Card' : 'Any Paper Document'}). ` +
+                `Separate the physical ${mode === 'nid' ? 'inner opaque ID card edge' : 'outer physical edges of ANY document (white or colored paper, folded/creased sheet, handwritten page, invoice, receipt, book page, certificate, or form)'} accurately from ANY surface underneath (white desk, wood table, patterned cloth, shadows, glare, or keyboard) AND strictly ignore any transparent/glossy lamination plastic pouch, clear sleeve rim, or sealed plastic border sticking out around it.\n` +
                 `1) visibleObjects: 1-4 simple object names (e.g. ["ID Card", "White Table"] or ["Document", "Desk"]).\n` +
                 `2) objectType: Primary object name (1-3 words).\n` +
                 `3) STRICT isDocument: ${
                   mode === 'nid'
                     ? 'true ONLY IF a physical ID/NID/driver/smart card is clearly visible; false for plain paper, tables, hands, screens.'
-                    : 'true ONLY IF a physical paper document/page/receipt/form is clearly visible; false for empty tables, walls, hands, keyboards.'
+                    : 'true ONLY IF ANY physical document/paper/page/receipt/notebook/form/certificate (even folded or colored) is clearly visible; false for empty tables, walls, hands, keyboards.'
                 }\n` +
                 `4) orientationDegrees: Exact clockwise rotation (0, 90, 180, or 270) needed so the document/card text & portrait face read upright right-side-up (0 = already upright, 90 = turn CW 90°, 180 = upside-down, 270 = turn CCW 90°).\n` +
                 `5) angleOk: true ONLY IF camera angle is fairly flat above subject.\n` +
                 `6) placementOk: true ONLY IF all 4 corners fit inside frame.\n` +
                 `7) poseReady: true ONLY IF isDocument && angleOk && placementOk.\n` +
                 `8) guidance: Short 2-5 word camera angle & placement subtitle.\n` +
-                `9) corners: 4 tight corners [TL, TR, BR, BL] normalized 0..1000 hugging ONLY the physical ${mode === 'nid' ? 'inner printed ID card' : 'inner paper document'} boundary (strictly EXCLUDE clear lamination plastic flaps, glossy plastic sleeves, cast shadows, table patterns, or desk background). Return [] if isDocument=false.\n` +
+                `9) corners: 4 tight corners [TL, TR, BR, BL] normalized 0..1000 hugging ONLY the physical ${mode === 'nid' ? 'inner printed ID card' : 'outer 4 corners of the document'} boundary (strictly EXCLUDE clear lamination plastic flaps, glossy plastic sleeves, cast shadows, table patterns, or desk background). Return [] if isDocument=false.\n` +
                 `10) liveText: Short verbatim text snippet in original language, and detectedName if Name field visible.`,
             },
           ],

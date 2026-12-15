@@ -476,3 +476,26 @@ export async function claimLocalProjectsForUser(uid: string): Promise<void> {
     // Ignore
   }
 }
+
+export function saveJobPageScales(jobId: string, scales: number[]): void {
+  if (!jobId) return;
+  try {
+    const clean = scales.map((s) => Math.max(50, Math.min(100, Math.round(Number(s) || 100))));
+    localStorage.setItem(`fizain_a4_scales_${jobId}`, JSON.stringify(clean));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadJobPageScales(jobId: string): number[] | null {
+  if (!jobId) return null;
+  try {
+    const raw = localStorage.getItem(`fizain_a4_scales_${jobId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    return parsed.map((s) => Math.max(50, Math.min(100, Math.round(Number(s) || 100))));
+  } catch {
+    return null;
+  }
+}

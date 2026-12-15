@@ -631,8 +631,9 @@ export function CameraScanner({
 
         // Strictly verify 4 corners are locked cleanly before auto-capturing
         const readyToSnap = usingStrictAi
-          ? aiConfirmed || (Boolean(localQuad) && lockedElapsed >= 780 && clearTicksRef.current >= 4 && sharpness >= 15.6)
-          : Boolean(localQuad) && clearTicksRef.current >= 3 && sharpness >= 15.0;
+          ? (aiConfirmed && clearTicksRef.current >= 3 && lockedElapsed >= 260) ||
+            (Boolean(localQuad) && lockedElapsed >= 720 && clearTicksRef.current >= 4 && sharpness >= 15.4)
+          : Boolean(localQuad) && clearTicksRef.current >= 3 && sharpness >= 14.8;
 
         if (autoCapture) {
           if (readyToSnap && detected) {

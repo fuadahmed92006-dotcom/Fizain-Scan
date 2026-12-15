@@ -15,6 +15,7 @@ export interface DocumentPdfPageInput {
   imageData: string;
   extractedText: string;
   exportMode?: ExportMode;
+  pageScale?: number; // 50..100, default 100 (large full-page A4)
 }
 
 export interface DocumentPdfOptions {
@@ -28,6 +29,7 @@ export interface DocumentPdfOptions {
   textAlign: TextAlignMode;
   colorMode: ColorMode;
   pickupCode: string;
+  pageScale?: number;
 }
 
 export interface GeneratedPdfResult {
@@ -247,7 +249,7 @@ export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<G
   const pageH = 297;
   let pageCount = 0;
 
-  const addScannedPage = async (imgData: string) => {
+  const addScannedPage = async (imgData: string, scalePercent = 100) => {
     if (!imgData) return;
     if (pageCount > 0) doc.addPage('a4', 'portrait');
     pageCount += 1;
@@ -256,8 +258,10 @@ export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<G
 
     const img = await loadImageElement(imgData);
     const ratio = (img.naturalWidth || 1000) / (img.naturalHeight || 1414);
-    const maxW = pageW - 14;
-    const maxH = pageH - 14;
+    // Big final A4 document layout at 100% (clean 2mm edge clearance); user can adjust smaller (50%..100%)
+    const scaleFactor = Math.max(45, Math.min(100, Number(scalePercent) || 100)) / 100;
+    const maxW = (pageW - 4) * scaleFactor;
+    const maxH = (pageH - 4) * scaleFactor;
     let drawW = maxW;
     let drawH = drawW / ratio;
     if (drawH > maxH) {
@@ -291,6 +295,7 @@ export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<G
             imageData: opts.imageData || '',
             extractedText: opts.extractedText || '',
             exportMode: opts.exportMode,
+            pageScale: opts.pageScale,
           },
         ];
 
@@ -298,13 +303,14 @@ export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<G
     const requestedMode = page.exportMode ?? opts.exportMode;
     const effectiveMode: ExportMode =
       requestedMode !== 'image' && !page.extractedText.trim() && page.imageData ? 'image' : requestedMode;
+    const scalePct = page.pageScale ?? opts.pageScale ?? 100;
 
     if (effectiveMode === 'image') {
-      await addScannedPage(page.imageData);
+      await addScannedPage(page.imageData, scalePct);
     } else if (effectiveMode === 'text') {
       addTextPages(page.extractedText);
     } else {
-      await addScannedPage(page.imageData);
+      await addScannedPage(page.imageData, scalePct);
       if (page.extractedText.trim()) {
         addTextPages(page.extractedText);
       }

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { CheckCircle2, Download, FolderOpen, Loader2, Printer, Share2, Trash2 } from 'lucide-react';
 import type { ScanJob } from '../types';
 import { deleteScanJob, getScanDocumentPages, markScanAsPrinted } from '../lib/firebase';
+import { loadJobPageScales } from '../lib/localDraftStore';
 import { generateDocumentA4Pdf, generateNidA4Pdf } from '../lib/pdfGenerator';
 
 interface SyncQueuePanelProps {
@@ -66,14 +67,16 @@ export function SyncQueuePanel({
         pickupCode: job.pickupCode,
       });
     }
+    const savedScales = loadJobPageScales(job.id);
     if ((job.pageCount ?? 1) > 1) {
       const syncedPages = await getScanDocumentPages(uid, job.id);
       if (syncedPages.length > 0) {
         return generateDocumentA4Pdf({
           title: job.title,
-          pages: syncedPages.map((p) => ({
+          pages: syncedPages.map((p, idx) => ({
             imageData: p.imageData,
             extractedText: p.extractedText,
+            pageScale: savedScales?.[idx] ?? 100,
           })),
           exportMode: job.exportMode,
           fontSize: job.fontSize,
@@ -94,6 +97,7 @@ export function SyncQueuePanel({
       textAlign: job.textAlign,
       colorMode: job.colorMode,
       pickupCode: job.pickupCode,
+      pageScale: savedScales?.[0] ?? 100,
     });
   };
 

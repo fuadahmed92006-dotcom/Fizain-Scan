@@ -13,6 +13,7 @@ import {
   FileText,
   Loader2,
   LogIn,
+  Maximize2,
   RotateCcw,
   RotateCw,
   Share2,
@@ -44,9 +45,11 @@ import { extractNameFromText } from '../lib/nameExtractor';
 import {
   clearStudioDraft,
   enqueuePendingSync,
+  loadJobPageScales,
   LOCAL_PROJECTS_UID,
   loadStudioDraft,
   removePendingSyncEntry,
+  saveJobPageScales,
   saveStudioDraft,
   TWO_HOURS_MS,
   upsertCachedScanLocally,
@@ -79,6 +82,7 @@ interface DocumentPageState {
   language: string;
   contrast: number;
   brightness: number;
+  pageScale?: number;
   extracting: boolean;
   loadedSynced?: boolean;
 }
@@ -212,7 +216,7 @@ export function DocumentStudio({
         const d = res.data;
         draftExpiresAtRef.current = res.expiresAtMs;
         if (Array.isArray(d.pages) && d.pages.length > 0) {
-          setPages(d.pages.map((p) => ({ ...p, extracting: false })));
+          setPages(d.pages.map((p) => ({ ...p, pageScale: p.pageScale ?? 100, extracting: false })));
           setActivePageIndex(Math.max(0, Math.min(d.pages.length - 1, d.activePageIndex || 0)));
           setTitle(d.title || 'Scanned Document');
           setTitleEditedManually(Boolean(d.titleEditedManually));
@@ -298,6 +302,7 @@ export function DocumentStudio({
     setCameraTarget(null);
     setActivePageIndex(0);
 
+    const savedScales = loadJobPageScales(editingJob.id);
     const fallbackSinglePage: DocumentPageState = {
       id: makePageId(),
       rawImage: editingJob.frontImageData,
@@ -312,6 +317,7 @@ export function DocumentStudio({
       language: editingJob.language,
       contrast: 1.18,
       brightness: 2,
+      pageScale: savedScales?.[0] ?? 100,
       extracting: false,
       loadedSynced: true,
     };
@@ -325,7 +331,7 @@ export function DocumentStudio({
           if (cancelled) return;
           if (syncedPages.length > 0) {
             setPages(
-              syncedPages.map((sp) => ({
+              syncedPages.map((sp, idx) => ({
                 id: sp.id || makePageId(),
                 rawImage: sp.imageData,
                 enhancedImage: sp.imageData,
@@ -339,6 +345,7 @@ export function DocumentStudio({
                 language: sp.language || editingJob.language,
                 contrast: 1.18,
                 brightness: 2,
+                pageScale: savedScales?.[idx] ?? 100,
                 extracting: false,
                 loadedSynced: true,
               }))
@@ -480,6 +487,7 @@ export function DocumentStudio({
       language: 'Auto-detected',
       contrast: 1.18,
       brightness: 2,
+      pageScale: 100,
       extracting: Boolean(user),
       loadedSynced: false,
     };
@@ -779,6 +787,18 @@ export function DocumentStudio({
     void reprocessPageImage(updatedPage);
   };
 
+  const handlePageScaleChange = (nextScale: number) => {
+    if (!activePage) return;
+    const clamped = Math.max(50, Math.min(100, Math.round(nextScale)));
+    const nextPages = pages.map((p) =>
+      p.id === activePage.id ? { ...p, pageScale: clamped } : p
+    );
+    updatePageById(activePage.id, (curr) => ({ ...curr, pageScale: clamped }));
+    if (savedIdRef.current) {
+      saveJobPageScales(savedIdRef.current, nextPages.map((p) => p.pageScale ?? 100));
+    }
+  };
+
   const handleMovePage = (direction: -1 | 1) => {
     const nextIdx = activePageIndex + direction;
     if (nextIdx < 0 || nextIdx >= pages.length) return;
@@ -836,6 +856,7 @@ export function DocumentStudio({
       .map((p) => ({
         imageData: getPageSheetImage(p) || '',
         extractedText: p.extractedText,
+        pageScale: p.pageScale ?? 100,
       }))
       .filter((p) => Boolean(p.imageData) || Boolean(p.extractedText.trim()));
 
@@ -914,6 +935,7 @@ export function DocumentStudio({
             savedIdRef.current = id;
             setSavedId(id);
           }
+          saveJobPageScales(id, pages.map((p) => p.pageScale ?? 100));
 
           try {
             await upsertProjectJob(jobPayload, compressedPages);
@@ -1001,6 +1023,7 @@ export function DocumentStudio({
       };
 
       await upsertCachedScanLocally(targetUid, jobPayload as ScanJob, compressedPages);
+      saveJobPageScales(id, snap.pages.map((p) => p.pageScale ?? 100));
       if (snap.user) {
         try {
           await upsertProjectJob(jobPayload, compressedPages);
@@ -1071,6 +1094,7 @@ export function DocumentStudio({
       try {
         await upsertProjectJob(jobPayload, compressedPages);
         await upsertCachedScanLocally(user.uid, jobPayload as ScanJob, compressedPages);
+        saveJobPageScales(id, pages.map((p) => p.pageScale ?? 100));
         await removePendingSyncEntry(user.uid, id);
         await clearStudioDraft('document', ownerUid);
         setSavedId(id);
@@ -1372,16 +1396,24 @@ export function DocumentStudio({
           )}
         </div>
 
-        <div className="bg-slate-100 dark:bg-slate-950 rounded-xl p-4 sm:p-5 flex justify-center">
+        <div className="bg-slate-100 dark:bg-slate-950 rounded-xl p-3 sm:p-4 flex justify-center">
           {previewTab === 'scan' ? (
-            <div className="w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 p-4 flex items-center justify-center overflow-hidden">
+            <div className="w-full max-w-[430px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 p-1 flex items-center justify-center overflow-hidden">
               {activeSheetImage ? (
-                <img
-                  src={activeSheetImage}
-                  alt={`Enhanced scanned document page ${activePageIndex + 1}`}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-contain"
-                />
+                <div
+                  className="flex items-center justify-center transition-all duration-150"
+                  style={{
+                    width: `${activePage?.pageScale ?? 100}%`,
+                    height: `${activePage?.pageScale ?? 100}%`,
+                  }}
+                >
+                  <img
+                    src={activeSheetImage}
+                    alt={`Enhanced scanned document page ${activePageIndex + 1}`}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-contain"
+                  />
+                </div>
               ) : (
                 <FileText className="w-10 h-10 text-slate-300" />
               )}
@@ -1389,7 +1421,7 @@ export function DocumentStudio({
           ) : (
             <div
               dir="auto"
-              className="w-full max-w-[380px] aspect-[210/297] bg-white text-slate-900 rounded-md shadow-sm border border-slate-200 p-6 overflow-y-auto whitespace-pre-wrap"
+              className="w-full max-w-[430px] aspect-[210/297] bg-white text-slate-900 rounded-md shadow-sm border border-slate-200 p-6 overflow-y-auto whitespace-pre-wrap"
               style={{
                 fontSize: `${Math.max(9, Math.round(fontSize * 0.85))}px`,
                 lineHeight,
@@ -1454,12 +1486,33 @@ export function DocumentStudio({
         </div>
 
         {activePage && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <div className="space-y-1">
+              <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  Size on A4
+                </span>
+                <span className="font-mono tabular-nums">
+                  {(activePage.pageScale ?? 100) >= 99 ? 'Full (100%)' : `${activePage.pageScale}%`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={50}
+                max={100}
+                step={2}
+                value={activePage.pageScale ?? 100}
+                onChange={(e) => handlePageScaleChange(Number(e.target.value))}
+                className="w-full accent-blue-600 cursor-pointer"
+              />
+            </div>
+
             <div className="space-y-1">
               <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">
                 <span className="inline-flex items-center gap-1.5">
                   <SlidersHorizontal className="w-3.5 h-3.5" />
-                  Text Contrast (Page {activePageIndex + 1})
+                  Text Contrast
                 </span>
                 <span className="font-mono tabular-nums">{Math.round(activePage.contrast * 100)}%</span>
               </div>
