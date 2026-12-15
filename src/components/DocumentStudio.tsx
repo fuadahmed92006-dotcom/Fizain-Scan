@@ -37,8 +37,12 @@ import {
   detectQuadFromImageUrl,
   processAndEnhanceScan,
   regenerateDetailedPlainDocument,
+  renderStructuredDocumentImage,
 } from '../lib/imageProcessor';
-import type { QuadPoints } from '../lib/perspectiveScanner';
+import {
+  refineQuadWithBoundingBox,
+  type QuadPoints,
+} from '../lib/perspectiveScanner';
 import { generateDocumentA4Pdf } from '../lib/pdfGenerator';
 import { getScanDocumentPages, updateScanJobFields, upsertProjectJob } from '../lib/firebase';
 import { extractNameFromText } from '../lib/nameExtractor';
@@ -389,16 +393,11 @@ export function DocumentStudio({
             contrast: p.contrast,
             brightness: p.brightness,
           });
-          const nextRegen = await regenerateDetailedPlainDocument(
-            nextEnhanced,
-            colorMode,
-            p.contrast,
-            p.brightness
-          );
           return {
             ...p,
             enhancedImage: nextEnhanced,
-            regeneratedImage: nextRegen,
+            regeneratedImage: null,
+            pageSourceMode: 'photo' as const,
             loadedSynced: false,
           };
         })
@@ -430,16 +429,11 @@ export function DocumentStudio({
         contrast: page.contrast,
         brightness: page.brightness,
       });
-      const nextRegen = await regenerateDetailedPlainDocument(
-        nextEnhanced,
-        activeMode,
-        page.contrast,
-        page.brightness
-      );
       updatePageById(page.id, (curr) => ({
         ...curr,
         enhancedImage: nextEnhanced,
-        regeneratedImage: nextRegen,
+        regeneratedImage: null,
+        pageSourceMode: 'photo',
         loadedSynced: false,
       }));
     },
@@ -459,7 +453,12 @@ export function DocumentStudio({
     const retakeTargetId = cameraTarget?.kind === 'retake' ? cameraTarget.pageId : null;
     const pageId = retakeTargetId ?? makePageId();
     const fullBox: BoundingBox = { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 };
-    const initialOrient: 0 | 90 | 180 | 270 = 0;
+    const hasLiveOrient =
+      liveMeta?.orientationDegrees === 0 ||
+      liveMeta?.orientationDegrees === 90 ||
+      liveMeta?.orientationDegrees === 180 ||
+      liveMeta?.orientationDegrees === 270;
+    const initialOrient: 0 | 90 | 180 | 270 = hasLiveOrient ? liveMeta!.orientationDegrees! : 0;
 
     const immediateText = liveMeta?.liveText?.trim() || '';
     const immediateName =
@@ -547,26 +546,13 @@ export function DocumentStudio({
         quad: resolvedQuad,
         uprightRotation: initialOrient,
         enhancedImage: enhanced,
+        regeneratedImage: null,
         pageSourceMode: 'photo',
         loadedSynced: false,
       }));
-      setStatusMessage('Document straightened with pure white paper & crisp photos/text.');
+      setStatusMessage('Document captured straight with pure white paper & razor-sharp text.');
 
-      // Stage 2: Optional high-detail crisp enhancement pass preserved in toggle
-      const regenerated = await regenerateDetailedPlainDocument(
-        enhanced,
-        colorModeRef.current,
-        1.18,
-        2
-      );
-
-      updatePageById(pageId, (curr) => ({
-        ...curr,
-        regeneratedImage: regenerated,
-        loadedSynced: false,
-      }));
-
-      // Flush Stage 1+2 pages to draft store
+      // Flush crisp single-pass page to draft store immediately
       const nextPagesSnapshot = retakeTargetId
         ? pages.map((p) =>
             p.id === retakeTargetId
@@ -574,7 +560,7 @@ export function DocumentStudio({
                   ...basePage,
                   quad: resolvedQuad,
                   enhancedImage: enhanced,
-                  regeneratedImage: regenerated,
+                  regeneratedImage: null,
                   pageSourceMode: 'photo' as const,
                 }
               : p
@@ -585,7 +571,7 @@ export function DocumentStudio({
               ...basePage,
               quad: resolvedQuad,
               enhancedImage: enhanced,
-              regeneratedImage: regenerated,
+              regeneratedImage: null,
               pageSourceMode: 'photo' as const,
             },
           ];
@@ -636,7 +622,6 @@ export function DocumentStudio({
             const contentType = res.headers.get('content-type') || '';
             if (res.ok && contentType.includes('application/json')) {
               const data = (await res.json()) as DocumentExtractResponse;
-              const nextBox = !resolvedQuad && data.boundingBox ? data.boundingBox : fullBox;
               const deltaOrient: 0 | 90 | 180 | 270 =
                 data.orientationDegrees === 90 ||
                 data.orientationDegrees === 180 ||
@@ -645,11 +630,24 @@ export function DocumentStudio({
                   : 0;
               const totalOrient = ((initialOrient + deltaOrient) % 360) as 0 | 90 | 180 | 270;
 
+              let finalQuad = resolvedQuad;
+              let trimmedByAi = false;
+              if (resolvedQuad && data.boundingBox) {
+                const b = data.boundingBox;
+                const trimsEdge = b.ymin >= 15 || b.xmin >= 15 || b.ymax <= 985 || b.xmax <= 985;
+                const saneSpan = b.xmax - b.xmin >= 720 && b.ymax - b.ymin >= 720;
+                if (trimsEdge && saneSpan) {
+                  finalQuad = refineQuadWithBoundingBox(resolvedQuad, b, initialOrient, false);
+                  trimmedByAi = true;
+                }
+              }
+
+              const nextBox = !finalQuad && data.boundingBox ? data.boundingBox : fullBox;
+
               let finalEnhanced = enhanced;
-              let finalRegenerated = regenerated;
-              if ((!resolvedQuad && data.boundingBox) || deltaOrient !== 0) {
+              if ((!finalQuad && data.boundingBox) || trimmedByAi || deltaOrient !== 0) {
                 finalEnhanced = await processAndEnhanceScan(dataUrl, {
-                  quad: resolvedQuad,
+                  quad: finalQuad,
                   boundingBox: nextBox,
                   uprightRotation: totalOrient,
                   disableAutoTurn: true,
@@ -658,12 +656,6 @@ export function DocumentStudio({
                   contrast: 1.18,
                   brightness: 2,
                 });
-                finalRegenerated = await regenerateDetailedPlainDocument(
-                  finalEnhanced,
-                  colorModeRef.current,
-                  1.18,
-                  2
-                );
               }
 
               const extractedName =
@@ -682,10 +674,11 @@ export function DocumentStudio({
 
               updatePageById(pageId, (curr) => ({
                 ...curr,
+                quad: finalQuad,
                 boundingBox: nextBox,
                 uprightRotation: totalOrient,
                 enhancedImage: finalEnhanced,
-                regeneratedImage: finalRegenerated,
+                regeneratedImage: null,
                 language: data.detectedLanguage || curr.language,
                 extractedText: nextText,
                 layoutBlocks: nextBlocks,
@@ -721,17 +714,11 @@ export function DocumentStudio({
       contrast: target.contrast,
       brightness: target.brightness,
     });
-    const regenerated = await regenerateDetailedPlainDocument(
-      enhanced,
-      colorMode,
-      target.contrast,
-      target.brightness
-    );
     updatePageById(pageId, (curr) => ({
       ...curr,
       quad: nextQuad,
       enhancedImage: enhanced,
-      regeneratedImage: regenerated,
+      regeneratedImage: null,
       pageSourceMode: 'photo',
       loadedSynced: false,
     }));
@@ -829,12 +816,19 @@ export function DocumentStudio({
         contrast: activePage.contrast,
         brightness: activePage.brightness,
       }));
-    const regen = await regenerateDetailedPlainDocument(
-      baseClean,
-      colorMode,
-      activePage.contrast,
-      activePage.brightness
-    );
+    const regen =
+      activePage.layoutBlocks.length > 0 || activePage.extractedText.trim().length > 0
+        ? renderStructuredDocumentImage(
+            activePage.layoutBlocks,
+            colorMode,
+            activePage.extractedText
+          )
+        : await regenerateDetailedPlainDocument(
+            baseClean,
+            colorMode,
+            activePage.contrast,
+            activePage.brightness
+          );
     updatePageById(activePage.id, (curr) => ({
       ...curr,
       enhancedImage: baseClean,
@@ -843,7 +837,7 @@ export function DocumentStudio({
       loadedSynced: false,
     }));
     setPreviewTab('scan');
-    setStatusMessage(`Regenerated plain high-detail Page ${activePageIndex + 1} keeping original design.`);
+    setStatusMessage(`Generated crisp typeset A4 Page ${activePageIndex + 1}.`);
   };
 
   const getPdfPageInputs = () =>

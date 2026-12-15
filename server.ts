@@ -137,16 +137,16 @@ async function startServer() {
             },
             {
               text:
-                `Locate and verify the orientation of the ${side} side of this physical ID / NID card. ` +
+                `Inspect the ${side} side of this physical ID / NID card like a careful human scanner. ` +
                 (alreadyCropped
-                  ? 'This image is ALREADY tightly cropped horizontally to the card rectangle. Determine ONLY whether it is right-side-up (0) or upside-down (180)! Never output 90 or 270. '
-                  : 'The user may have rotated their phone or camera to any angle (0°, 90°, 180°, or 270°). Return normalized bounding box coordinates from 0 to 1000 (ymin, xmin, ymax, xmax) tightly wrapping ONLY the inner opaque physical card edges — strictly EXCLUDE any clear/glossy lamination plastic pouch, sealed sleeve border, cast shadow, or table surface around the card, without cutting off any text, photo, barcode, or MRZ. ') +
+                  ? 'This image is pre-cropped around the card area. Look closely at all 4 borders: if ANY transparent, frosted, or glossy lamination plastic pouch rim, sealed plastic sleeve edge, shadow, or desk border is visible around the opaque printed card, set normalized (0 to 1000) ymin, xmin, ymax, xmax tightly INSIDE ONLY the clean opaque physical ID card (excluding 100% of lamination plastic edges and background, without clipping card text/photo/emblem/barcode). If the opaque card already fills the image cleanly edge-to-edge, return ymin=0, xmin=0, ymax=1000, xmax=1000. Also determine ONLY whether the card is right-side-up (0) or upside-down (180)! Never output 90 or 270. '
+                  : 'The user may have held their camera at any angle (0°, 90°, 180°, or 270°). Return normalized bounding box coordinates from 0 to 1000 (ymin, xmin, ymax, xmax) tightly wrapping ONLY the inner opaque physical card edges — strictly EXCLUDE any clear/frosted/glossy lamination plastic pouch, sealed plastic sleeve border, cast shadow, or table surface around the card, without cutting off any text, photo, barcode, or MRZ. ') +
                 `${
                   side === 'front'
                     ? 'Inspect the cardholder portrait photo (head/hair MUST be at the TOP and chin/shoulders below), national header/emblem (at the TOP), and text lines (MUST read upright left-to-right, NOT upside-down).'
                     : 'Inspect the back-side address/instructions/signature/blood-group text lines (MUST read upright left-to-right, NOT upside-down) and barcode/QR/MRZ (usually at the bottom).'
                 } ` +
-                `First write layoutObservation describing where the text top/bottom, header, portrait head (or barcode) currently appear in THIS image and whether the text is right-side-up or upside-down. ` +
+                `First write layoutObservation describing where the text top/bottom, header, portrait head (or barcode), and any outer lamination plastic rim appear in THIS image. ` +
                 `Then set orientationDegrees: the exact clockwise degrees (${alreadyCropped ? '0 or 180 ONLY' : '0, 90, 180, or 270'}) needed to rotate THIS image upright so it is NOT upside-down (0 = already upright, 180 = upside-down). ` +
                 `Also return fine rotationDegrees (-15 to 15), a brief 1-sentence clarity note, and ` +
                 `if a Name field (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. in any language — NOT father/mother/guardian name) is visible, extract that person's exact name into detectedName (or empty string if none).`,
@@ -159,11 +159,11 @@ async function startServer() {
           responseSchema: {
             type: Type.OBJECT,
             properties: {
-              layoutObservation: { type: Type.STRING, description: 'Observation of where portrait head, card header, barcode, and text baselines sit right now' },
-              ymin: { type: Type.INTEGER, description: 'Top edge 0-1000' },
-              xmin: { type: Type.INTEGER, description: 'Left edge 0-1000' },
-              ymax: { type: Type.INTEGER, description: 'Bottom edge 0-1000' },
-              xmax: { type: Type.INTEGER, description: 'Right edge 0-1000' },
+              layoutObservation: { type: Type.STRING, description: 'Observation of where portrait head, card header, barcode, plastic pouch rims, and text baselines sit right now' },
+              ymin: { type: Type.INTEGER, description: 'Top edge of opaque card 0-1000 (excluding lamination plastic)' },
+              xmin: { type: Type.INTEGER, description: 'Left edge of opaque card 0-1000 (excluding lamination plastic)' },
+              ymax: { type: Type.INTEGER, description: 'Bottom edge of opaque card 0-1000 (excluding lamination plastic)' },
+              xmax: { type: Type.INTEGER, description: 'Right edge of opaque card 0-1000 (excluding lamination plastic)' },
               orientationDegrees: { type: Type.INTEGER, description: 'Clockwise rotation needed (0, 90, 180, or 270) so text and face are upright' },
               rotationDegrees: { type: Type.NUMBER, description: 'Small fine rotation angle -15 to 15' },
               qualityNote: { type: Type.STRING, description: 'Short clarity assessment' },
@@ -185,10 +185,10 @@ async function startServer() {
         detectedName?: string;
       };
 
-      const ymin = Math.max(0, Math.min(900, Number(parsed.ymin ?? 60)));
-      const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? 60)));
-      const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 940)));
-      const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 940)));
+      const ymin = Math.max(0, Math.min(900, Number(parsed.ymin ?? (alreadyCropped ? 0 : 60))));
+      const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? (alreadyCropped ? 0 : 60))));
+      const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? (alreadyCropped ? 1000 : 940))));
+      const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? (alreadyCropped ? 1000 : 940))));
       const rawOrient = Number(parsed.orientationDegrees ?? 0);
       const orientationDegrees = (
         alreadyCropped
@@ -235,18 +235,18 @@ async function startServer() {
             },
             {
               text:
-                'Transcribe EVERY visible word, number, heading, date, and line from this document image verbatim in its original language(s), even if the phone/camera captured it sideways or upside-down. ' +
+                'Transcribe EVERY visible word, number, heading, date, and line from this document image verbatim in its original language(s) (any script: Latin, Bengali, Arabic, Devanagari, CJK, etc.), even if captured sideways or upside-down. ' +
                 'CRITICAL RULES: Do NOT translate, paraphrase, summarize, fix spelling, or alter any text. Preserve line breaks and paragraph structure faithfully. ' +
                 'Inspect text baselines and headers carefully to return orientationDegrees (0, 90, 180, or 270 clockwise rotation needed to turn THIS image upright right-side-up: 0 = already upright, 90 = turn 90° CW, 180 = upside-down, 270 = turn 270° CW). ' +
                 'If the document contains a Name field in ANY language (e.g. Name:, Full Name:, Applicant Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, Nama:, 姓名:, etc. — ignoring Father/Mother/Guardian fields), put that person\'s exact name in detectedName (empty string if none). ' +
                 'Also return blocks (ordered array of {type: "heading" | "subheading" | "paragraph" | "bullet", text, align: "left" | "center" | "right"}) reproducing the document layout verbatim so it can be rendered onto a crisp white A4 page. ' +
-                'Detect the paper page bounding box (0 to 1000), identify the primary language name, and provide suggestedTitle (use detectedName if present, otherwise a short 3-6 word document title).',
+                'Look closely at all 4 borders of this image: detect the EXACT opaque paper page bounding box (ymin, xmin, ymax, xmax from 0 to 1000) tightly hugging ONLY the physical paper edges — strictly EXCLUDE any clear/frosted lamination plastic pouch rim, sealed sleeve flap, cast fold shadow, finger, or dark desk sliver (return 0,0,1000,1000 ONLY if pure clean paper fills the image edge-to-edge without any background or plastic border). Identify the primary language name, and provide suggestedTitle (use detectedName if present, otherwise a short 3-6 word document title).',
             },
           ],
         },
         config: {
           systemInstruction:
-            'You are a high-accuracy multilingual optical character recognition engine. Never alter, translate, or omit source text. Output exact verbatim transcription and layout blocks.',
+            'You are a high-accuracy multilingual optical character recognition and document boundary engine. Never alter, translate, or omit source text. Output exact verbatim transcription, layout blocks, and tight paper-only bounds excluding lamination plastic or desk background.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
@@ -357,21 +357,23 @@ async function startServer() {
             },
             {
               text:
-                `You are a fast strict scanner brain inspecting this camera frame (mode: ${mode === 'nid' ? 'NID / ID Card' : 'Any Paper Document'}). ` +
-                `Separate the physical ${mode === 'nid' ? 'inner opaque ID card edge' : 'outer physical edges of ANY document (white or colored paper, folded/creased sheet, handwritten page, invoice, receipt, book page, certificate, or form)'} accurately from ANY surface underneath (white desk, wood table, patterned cloth, shadows, glare, or keyboard) AND strictly ignore any transparent/glossy lamination plastic pouch, clear sleeve rim, or sealed plastic border sticking out around it.\n` +
-                `1) visibleObjects: 1-4 simple object names (e.g. ["ID Card", "White Table"] or ["Document", "Desk"]).\n` +
+                `Look at this camera frame WITH HUMAN VISUAL PRECISION (mode: ${mode === 'nid' ? 'NID / ID Card' : 'Any Paper Document'}). ` +
+                `Understand the scene just like a human would:\n` +
+                `• Distinguish the true physical ${mode === 'nid' ? 'inner opaque printed ID card' : 'paper document sheet (white or colored paper, handwritten page, printed sheet, receipt, folded document, notebook, certificate, or form)'} from EVERYTHING around it (white table, wooden desk, cloth, hand/fingers holding an edge, cast shadows, glare, or keyboard).\n` +
+                `• CRITICAL FOR LAMINATION / PLASTIC SLEEVES: If the ${mode === 'nid' ? 'ID card' : 'document'} is inside a clear, cloudy, frosted, or glossy lamination plastic pouch/sleeve, DO NOT place corners on the outer plastic flap! Trace ONLY the 4 true corners of the INNER OPAQUE ${mode === 'nid' ? 'printed ID card' : 'paper sheet'} inside the plastic.\n` +
+                `1) visibleObjects: 1-4 simple object names (e.g. ["ID Card", "Plastic Sleeve", "Desk"] or ["Paper Document", "Table"]).\n` +
                 `2) objectType: Primary object name (1-3 words).\n` +
                 `3) STRICT isDocument: ${
                   mode === 'nid'
-                    ? 'true ONLY IF a physical ID/NID/driver/smart card is clearly visible; false for plain paper, tables, hands, screens.'
-                    : 'true ONLY IF ANY physical document/paper/page/receipt/notebook/form/certificate (even folded or colored) is clearly visible; false for empty tables, walls, hands, keyboards.'
+                    ? 'true ONLY IF a physical ID/NID/driver/smart card is genuinely visible; false for plain notebooks, blank white paper, tables, hands, or screens.'
+                    : 'true ONLY IF ANY real document/paper/page/receipt/notebook/form/certificate (including white-on-white or folded sheets) is genuinely visible; false for empty tables, desks, keyboards, walls, or hands.'
                 }\n` +
                 `4) orientationDegrees: Exact clockwise rotation (0, 90, 180, or 270) needed so the document/card text & portrait face read upright right-side-up (0 = already upright, 90 = turn CW 90°, 180 = upside-down, 270 = turn CCW 90°).\n` +
-                `5) angleOk: true ONLY IF camera angle is fairly flat above subject.\n` +
-                `6) placementOk: true ONLY IF all 4 corners fit inside frame.\n` +
+                `5) angleOk: true when camera angle is reasonably flat above the subject.\n` +
+                `6) placementOk: true when all 4 corners of the opaque card/paper are visible inside the frame.\n` +
                 `7) poseReady: true ONLY IF isDocument && angleOk && placementOk.\n` +
                 `8) guidance: Short 2-5 word camera angle & placement subtitle.\n` +
-                `9) corners: 4 tight corners [TL, TR, BR, BL] normalized 0..1000 hugging ONLY the physical ${mode === 'nid' ? 'inner printed ID card' : 'outer 4 corners of the document'} boundary (strictly EXCLUDE clear lamination plastic flaps, glossy plastic sleeves, cast shadows, table patterns, or desk background). Return [] if isDocument=false.\n` +
+                `9) corners: Exact 4 corners [TL, TR, BR, BL] normalized 0..1000 hugging ONLY the physical ${mode === 'nid' ? 'inner opaque printed ID card' : '4 true paper corners'} (strictly EXCLUDE clear/frosted lamination plastic borders, sealed plastic rims, fingers, shadows, and desk background). Return [] if isDocument=false.\n` +
                 `10) liveText: Short verbatim text snippet in original language, and detectedName if Name field visible.`,
             },
           ],

@@ -18,9 +18,14 @@ import { CornerAdjustModal } from './CornerAdjustModal';
 import {
   compressForCloudSync,
   detectQuadFromImageUrl,
+  loadImageElement,
   processAndEnhanceScan,
 } from '../lib/imageProcessor';
-import type { QuadPoints } from '../lib/perspectiveScanner';
+import {
+  quadPixelSize,
+  refineQuadWithBoundingBox,
+  type QuadPoints,
+} from '../lib/perspectiveScanner';
 import { generateNidA4Pdf } from '../lib/pdfGenerator';
 import { updateScanJobFields, upsertProjectJob } from '../lib/firebase';
 import {
@@ -492,11 +497,26 @@ export function NidStudio({
                   | 270;
               }
 
-              const nextBox = quad ? fullBox : data.boundingBox;
-              const nextRot = quad ? 0 : data.rotationDegrees;
-              const useDisableAutoTurn = Boolean(hasLiveOrient || !quad || finalOrient !== 0);
+              let finalQuad = quad;
+              if (quad && data.boundingBox) {
+                const b = data.boundingBox;
+                const trimsEdge = b.ymin >= 12 || b.xmin >= 12 || b.ymax <= 988 || b.xmax <= 988;
+                const saneSpan = b.xmax - b.xmin >= 720 && b.ymax - b.ymin >= 720;
+                if (trimsEdge && saneSpan) {
+                  const rawEl = await loadImageElement(rawDataUrl);
+                  const srcW = rawEl.naturalWidth || rawEl.width || 1000;
+                  const srcH = rawEl.naturalHeight || rawEl.height || 1000;
+                  const sz = quadPixelSize(quad, srcW, srcH);
+                  const autoTurnedQuarter = !hasLiveOrient && sz.height > sz.width;
+                  finalQuad = refineQuadWithBoundingBox(quad, b, initialOrient, autoTurnedQuarter);
+                }
+              }
+
+              const nextBox = finalQuad ? fullBox : data.boundingBox;
+              const nextRot = finalQuad ? 0 : data.rotationDegrees;
+              const useDisableAutoTurn = Boolean(hasLiveOrient || !finalQuad || finalOrient !== 0);
               const refined = await processAndEnhanceScan(rawDataUrl, {
-                quad,
+                quad: finalQuad,
                 boundingBox: nextBox,
                 rotationDegrees: nextRot,
                 uprightRotation: finalOrient,
@@ -512,6 +532,7 @@ export function NidStudio({
                 if (prev.aiOriented && prev.uprightRotation !== 0 && !hasLiveOrient) return prev;
                 return {
                   ...prev,
+                  quad: finalQuad,
                   enhanced: refined,
                   box: nextBox,
                   rotation: nextRot,
@@ -902,7 +923,7 @@ export function NidStudio({
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   {pageOrientation === 'portrait' ? 'Portrait A4' : 'Landscape A4'} ·{' '}
-                  {colorMode === 'bw' ? 'Black & White' : 'Full Color'} · 1296 × 1366 px NID layout
+                  {colorMode === 'bw' ? 'Black & White' : 'Full Color'} · Large A4 NID layout
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -977,15 +998,15 @@ export function NidStudio({
               <div
                 className={
                   pageOrientation === 'landscape'
-                    ? 'w-full max-w-[520px] aspect-[297/210] bg-white rounded-md shadow-sm border border-slate-200 flex items-center justify-center'
-                    : 'w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 flex items-center justify-center'
+                    ? 'w-full max-w-[540px] aspect-[297/210] bg-white rounded-md shadow-sm border border-slate-200 flex items-center justify-center'
+                    : 'w-full max-w-[400px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 flex items-center justify-center'
                 }
               >
                 <div
                   className={
                     pageOrientation === 'landscape'
-                      ? 'w-[63.77%] h-[26.33%] bg-white flex flex-row items-center justify-between'
-                      : 'w-[52.26%] h-[38.94%] bg-white flex flex-col items-center justify-between'
+                      ? 'w-[92.3%] h-[39.0%] bg-white flex flex-row items-center justify-between'
+                      : 'w-[73.3%] h-[69.4%] bg-white flex flex-col items-center justify-between'
                   }
                 >
                   {front ? (
@@ -993,14 +1014,14 @@ export function NidStudio({
                       className={
                         pageOrientation === 'landscape'
                           ? 'h-full aspect-[1.586/1] bg-white flex items-center justify-center overflow-hidden'
-                          : 'w-full h-[47.8%] bg-white flex items-center justify-center overflow-hidden'
+                          : 'w-full h-[47.1%] bg-white flex items-center justify-center overflow-hidden'
                       }
                     >
                       <img
                         src={front.enhanced}
                         alt="NID Front"
                         referrerPolicy="no-referrer"
-                        className="max-w-full max-h-full object-contain bg-white"
+                        className="w-full h-full object-contain bg-white"
                       />
                     </div>
                   ) : (
@@ -1009,8 +1030,8 @@ export function NidStudio({
                       onClick={() => setActiveCapture('front')}
                       className={
                         pageOrientation === 'landscape'
-                          ? 'h-full aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
-                          : 'h-[47.8%] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
+                          ? 'h-full aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-xs text-slate-400 hover:text-blue-600 text-center px-2 cursor-pointer transition-colors'
+                          : 'h-[47.1%] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-xs text-slate-400 hover:text-blue-600 text-center px-2 cursor-pointer transition-colors'
                       }
                     >
                       Tap to Scan Front
@@ -1022,14 +1043,14 @@ export function NidStudio({
                       className={
                         pageOrientation === 'landscape'
                           ? 'h-full aspect-[1.586/1] bg-white flex items-center justify-center overflow-hidden'
-                          : 'w-full h-[47.8%] bg-white flex items-center justify-center overflow-hidden'
+                          : 'w-full h-[47.1%] bg-white flex items-center justify-center overflow-hidden'
                       }
                     >
                       <img
                         src={back.enhanced}
                         alt="NID Back"
                         referrerPolicy="no-referrer"
-                        className="max-w-full max-h-full object-contain bg-white"
+                        className="w-full h-full object-contain bg-white"
                       />
                     </div>
                   ) : (
@@ -1038,8 +1059,8 @@ export function NidStudio({
                       onClick={() => setActiveCapture('back')}
                       className={
                         pageOrientation === 'landscape'
-                          ? 'h-full aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
-                          : 'h-[47.8%] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
+                          ? 'h-full aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-xs text-slate-400 hover:text-blue-600 text-center px-2 cursor-pointer transition-colors'
+                          : 'h-[47.1%] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-xs text-slate-400 hover:text-blue-600 text-center px-2 cursor-pointer transition-colors'
                       }
                     >
                       Tap to Scan Back

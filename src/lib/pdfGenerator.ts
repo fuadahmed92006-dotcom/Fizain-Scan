@@ -62,12 +62,11 @@ export async function generateNidA4Pdf(opts: NidPdfOptions): Promise<GeneratedPd
   doc.setFillColor(255, 255, 255);
   doc.rect(0, 0, pageW, pageH, 'F');
 
-  // 300 DPI conversion: 1296 px wide x 1366 px tall combined Back & Front NID block on A4 (2480 x 3508 px)
-  const pxToMm = 25.4 / 300;
-  const nidBoxW = 1296 * pxToMm; // 109.728 mm
-  const nidBoxH = 1366 * pxToMm; // 115.655 mm
-  const slotGapMm = 60 * pxToMm; // 5.08 mm
-  const slotH = (nidBoxH - slotGapMm) / 2; // 653 px = 55.287 mm per side
+  // Larger clean NID placement on A4 (210 x 297 mm): 154 mm wide x 97.1 mm per card stacked with 12 mm gap
+  const nidBoxW = 154; // 73.3% of A4 width for large crisp readability
+  const slotGapMm = 12;
+  const slotH = nidBoxW / 1.586; // ~97.1 mm per side
+  const nidBoxH = slotH * 2 + slotGapMm; // ~206.2 mm
 
   const placeCleanCard = async (
     imgData: string,
@@ -77,7 +76,7 @@ export async function generateNidA4Pdf(opts: NidPdfOptions): Promise<GeneratedPd
     maxH: number
   ) => {
     const img = await loadImageElement(imgData);
-    const ratio = (img.naturalWidth || 1296) / Math.max(1, img.naturalHeight || 817);
+    const ratio = (img.naturalWidth || 1600) / Math.max(1, img.naturalHeight || 1009);
     let drawH = maxH;
     let drawW = drawH * ratio;
     if (drawW > maxW) {
@@ -90,18 +89,19 @@ export async function generateNidA4Pdf(opts: NidPdfOptions): Promise<GeneratedPd
   };
 
   if (orientation === 'landscape') {
-    const landscapeSlotW = slotH * 1.586; // Identical physical NID card scale (87.69 x 55.29 mm)
+    const landscapeSlotW = 130;
+    const landscapeSlotH = landscapeSlotW / 1.586; // ~81.97 mm per card
     const landscapeGap = 14;
     const totalW = landscapeSlotW * 2 + landscapeGap;
     const frontX = (pageW - totalW) / 2;
     const backX = frontX + landscapeSlotW + landscapeGap;
-    const cardY = (pageH - slotH) / 2;
+    const cardY = (pageH - landscapeSlotH) / 2;
 
     if (opts.frontImageData) {
-      await placeCleanCard(opts.frontImageData, frontX, cardY, landscapeSlotW, slotH);
+      await placeCleanCard(opts.frontImageData, frontX, cardY, landscapeSlotW, landscapeSlotH);
     }
     if (opts.backImageData) {
-      await placeCleanCard(opts.backImageData, backX, cardY, landscapeSlotW, slotH);
+      await placeCleanCard(opts.backImageData, backX, cardY, landscapeSlotW, landscapeSlotH);
     }
   } else {
     const boxX = (pageW - nidBoxW) / 2;

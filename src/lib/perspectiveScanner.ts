@@ -1049,6 +1049,76 @@ export function detectDocumentQuad(
 }
 
 /**
+ * Refines an existing quad (e.g. from live preview or Gemini) against a high-res photo's
+ * physical edge gradients and strips any outer lamination plastic sleeve or desk sliver.
+ */
+export function snapQuadToDocumentEdges(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  seedQuad: QuadPoints,
+  mode: 'nid' | 'document' = 'document'
+): QuadPoints {
+  const n = w * h;
+  const sR = new Uint8Array(n);
+  const sG = new Uint8Array(n);
+  const sB = new Uint8Array(n);
+  const sLum = new Uint8Array(n);
+
+  for (let y = 0; y < h; y++) {
+    const ym = y > 0 ? y - 1 : 0;
+    const yp = y < h - 1 ? y + 1 : h - 1;
+    for (let x = 0; x < w; x++) {
+      const xm = x > 0 ? x - 1 : 0;
+      const xp = x < w - 1 ? x + 1 : w - 1;
+      const i = y * w + x;
+      const pts = [
+        (ym * w + xm) * 4, (ym * w + x) * 4, (ym * w + xp) * 4,
+        (y * w + xm) * 4,  i * 4,            (y * w + xp) * 4,
+        (yp * w + xm) * 4, (yp * w + x) * 4, (yp * w + xp) * 4,
+      ];
+      const r = (rgba[pts[0]] + 2 * rgba[pts[1]] + rgba[pts[2]] + 2 * rgba[pts[3]] + 4 * rgba[pts[4]] + 2 * rgba[pts[5]] + rgba[pts[6]] + 2 * rgba[pts[7]] + rgba[pts[8]]) >> 4;
+      const g = (rgba[pts[0] + 1] + 2 * rgba[pts[1] + 1] + rgba[pts[2] + 1] + 2 * rgba[pts[3] + 1] + 4 * rgba[pts[4] + 1] + 2 * rgba[pts[5] + 1] + rgba[pts[6] + 1] + 2 * rgba[pts[7] + 1] + rgba[pts[8] + 1]) >> 4;
+      const b = (rgba[pts[0] + 2] + 2 * rgba[pts[1] + 2] + rgba[pts[2] + 2] + 2 * rgba[pts[3] + 2] + 4 * rgba[pts[4] + 2] + 2 * rgba[pts[5] + 2] + rgba[pts[6] + 2] + 2 * rgba[pts[7] + 2] + rgba[pts[8] + 2]) >> 4;
+      sR[i] = r;
+      sG[i] = g;
+      sB[i] = b;
+      sLum[i] = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+    }
+  }
+
+  const gradVec = new Uint8Array(n);
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const i = row + x;
+      const tl = i - w - 1, t = i - w, tr = i - w + 1;
+      const l = i - 1,                 r = i + 1;
+      const bl = i + w - 1, b = i + w, br = i + w + 1;
+      const gxR = Math.abs(-sR[tl] + sR[tr] - 2 * sR[l] + 2 * sR[r] - sR[bl] + sR[br]);
+      const gyR = Math.abs(-sR[tl] - 2 * sR[t] - sR[tr] + sR[bl] + 2 * sR[b] + sR[br]);
+      const gxG = Math.abs(-sG[tl] + sG[tr] - 2 * sG[l] + 2 * sG[r] - sG[bl] + sG[br]);
+      const gyG = Math.abs(-sG[tl] - 2 * sG[t] - sG[tr] + sG[bl] + 2 * sG[b] + sG[br]);
+      const gxB = Math.abs(-sB[tl] + sB[tr] - 2 * sB[l] + 2 * sB[r] - sB[bl] + sB[br]);
+      const gyB = Math.abs(-sB[tl] - 2 * sB[t] - sB[tr] + sB[bl] + 2 * sB[b] + sB[br]);
+      const mag = Math.max(gxR + gyR, gxG + gyG, gxB + gyB) * 0.25;
+      gradVec[i] = mag > 255 ? 255 : Math.round(mag);
+    }
+  }
+
+  const snapped = snapQuadToPeakEdges(seedQuad, gradVec, w, h);
+  const trimmed = trimLaminationPlasticRim(snapped, gradVec, sR, sG, sB, sLum, w, h, mode);
+
+  // Guard against overly aggressive jump away from user/live quad
+  for (let i = 0; i < 4; i++) {
+    if (Math.hypot(trimmed[i].x - seedQuad[i].x, trimmed[i].y - seedQuad[i].y) > 0.14) {
+      return seedQuad;
+    }
+  }
+  return trimmed;
+}
+
+/**
  * Strips transparent/glossy lamination plastic pouches or sealed sleeve flaps
  * protruding outside the opaque physical ID card or paper sheet edges.
  */
@@ -1139,6 +1209,10 @@ function trimLaminationPlasticRim(
       const stripDiffs: number[] = [];
       const stripLumDiffs: number[] = [];
       const innerJumps: number[] = [];
+      const midLums: number[] = [];
+      const midSats: number[] = [];
+      const insideLums: number[] = [];
+      const insideSats: number[] = [];
 
       const midStripD = Math.max(1, Math.floor(d * 0.5));
       for (const t of sampleTs) {
@@ -1166,6 +1240,17 @@ function trimLaminationPlasticRim(
             Math.abs(sB[insideIdx] - sB[midIdx])) *
           0.3333;
         innerJumps.push(jump);
+
+        midLums.push(sLum[midIdx]);
+        midSats.push(
+          Math.max(sR[midIdx], sG[midIdx], sB[midIdx]) -
+            Math.min(sR[midIdx], sG[midIdx], sB[midIdx])
+        );
+        insideLums.push(sLum[insideIdx]);
+        insideSats.push(
+          Math.max(sR[insideIdx], sG[insideIdx], sB[insideIdx]) -
+            Math.min(sR[insideIdx], sG[insideIdx], sB[insideIdx])
+        );
       }
 
       if (stripDiffs.length < 8) continue;
@@ -1174,15 +1259,19 @@ function trimLaminationPlasticRim(
       const medDeskDiff = medianOf(stripDiffs);
       const medLumDiff = medianOf(stripLumDiffs);
       const medInnerJump = medianOf(innerJumps);
+      const midLum = medianOf(midLums);
+      const midSat = medianOf(midSats);
+      const insideLum = medianOf(insideLums);
+      const insideSat = medianOf(insideSats);
 
-      // Clear lamination sleeve signature:
-      // Outer band [1..d-1] resembles table/glare through plastic while d marks crisp opaque card start
+      // Clear lamination sleeve OR frosted/cloudy white plastic rim signature:
       const isTranslucentRim =
-        (medDeskDiff <= 26 && medLumDiff <= 28 && medInnerJump >= 10) ||
-        (medDeskDiff <= 15 && coverage >= 0.56 && meanGrad >= 15);
+        (medDeskDiff <= 28 && medLumDiff <= 30 && medInnerJump >= 9) ||
+        (medDeskDiff <= 18 && coverage >= 0.52 && meanGrad >= 14) ||
+        (midLum >= 165 && midSat <= 32 && medInnerJump >= 11 && (insideSat >= 22 || insideLum < 120));
 
-      if (coverage >= 0.5 && meanGrad >= 14 && isTranslucentRim) {
-        const score = coverage * 40 + meanGrad + medInnerJump * 0.7 - medDeskDiff * 0.35;
+      if (coverage >= 0.48 && meanGrad >= 13 && isTranslucentRim) {
+        const score = coverage * 40 + meanGrad + medInnerJump * 0.7 - medDeskDiff * 0.3;
         if (score > bestInwardScore) {
           bestInwardScore = score;
           // Preserve crisp black border if it sits right at d
@@ -1220,6 +1309,55 @@ function trimLaminationPlasticRim(
   }
 
   return quad;
+}
+
+/**
+ * Maps a normalized (0..1000) inner bounding box detected on a warped/oriented scan
+ * cleanly back into the source image's perspective QuadPoints without losing orientation.
+ */
+export function refineQuadWithBoundingBox(
+  quad: QuadPoints,
+  box: { ymin: number; xmin: number; ymax: number; xmax: number },
+  uprightRotation: 0 | 90 | 180 | 270 = 0,
+  autoRotatedQuarter = false
+): QuadPoints {
+  const shiftCount = ((autoRotatedQuarter ? 1 : 0) + Math.round(uprightRotation / 90)) % 4;
+  const oriented: QuadPoints = [
+    quad[(0 - shiftCount + 4) % 4],
+    quad[(1 - shiftCount + 4) % 4],
+    quad[(2 - shiftCount + 4) % 4],
+    quad[(3 - shiftCount + 4) % 4],
+  ];
+
+  const u0 = Math.max(0, Math.min(0.35, box.xmin / 1000));
+  const u1 = Math.max(u0 + 0.45, Math.min(1, box.xmax / 1000));
+  const v0 = Math.max(0, Math.min(0.35, box.ymin / 1000));
+  const v1 = Math.max(v0 + 0.45, Math.min(1, box.ymax / 1000));
+
+  const sampleQuad = (u: number, v: number): Point2D => {
+    const topX = oriented[0].x + (oriented[1].x - oriented[0].x) * u;
+    const topY = oriented[0].y + (oriented[1].y - oriented[0].y) * u;
+    const botX = oriented[3].x + (oriented[2].x - oriented[3].x) * u;
+    const botY = oriented[3].y + (oriented[2].y - oriented[3].y) * u;
+    return {
+      x: Math.max(0.005, Math.min(0.995, topX + (botX - topX) * v)),
+      y: Math.max(0.005, Math.min(0.995, topY + (botY - topY) * v)),
+    };
+  };
+
+  const trimmedOriented: QuadPoints = [
+    sampleQuad(u0, v0),
+    sampleQuad(u1, v0),
+    sampleQuad(u1, v1),
+    sampleQuad(u0, v1),
+  ];
+
+  return [
+    trimmedOriented[(0 + shiftCount) % 4],
+    trimmedOriented[(1 + shiftCount) % 4],
+    trimmedOriented[(2 + shiftCount) % 4],
+    trimmedOriented[(3 + shiftCount) % 4],
+  ];
 }
 
 /**
@@ -1340,7 +1478,8 @@ function solveHomographyInverse(
 
 /**
  * Warps a perspective-skewed document/ID quad from a full-resolution source image
- * into a straight, rectangular canvas with bilinear interpolation.
+ * into a straight, rectangular canvas with sharp Catmull-Rom bicubic interpolation
+ * so text edges and fine strokes never get blurred.
  */
 export function warpPerspectiveToCanvas(
   sourceImg: HTMLImageElement,
@@ -1380,6 +1519,8 @@ export function warpPerspectiveToCanvas(
   const h0 = H[0], h1 = H[1], h2 = H[2];
   const h3 = H[3], h4 = H[4], h5 = H[5];
   const h6 = H[6], h7 = H[7], h8 = H[8];
+  const maxX = srcW - 1;
+  const maxY = srcH - 1;
 
   for (let y = 0; y < outH; y++) {
     const rowBaseX = h1 * y + h2;
@@ -1391,27 +1532,68 @@ export function warpPerspectiveToCanvas(
       const sx = (h0 * x + rowBaseX) / denom;
       const sy = (h3 * x + rowBaseY) / denom;
 
-      const x0 = sx < 0 ? 0 : sx >= srcW - 1 ? srcW - 2 : Math.floor(sx);
-      const y0 = sy < 0 ? 0 : sy >= srcH - 1 ? srcH - 2 : Math.floor(sy);
-      const wx = Math.max(0, Math.min(1, sx - x0));
-      const wy = Math.max(0, Math.min(1, sy - y0));
+      const ix = sx < 0 ? 0 : sx >= maxX ? maxX : Math.floor(sx);
+      const iy = sy < 0 ? 0 : sy >= maxY ? maxY : Math.floor(sy);
+      const fx = sx <= 0 ? 0 : sx >= maxX ? 0 : sx - ix;
+      const fy = sy <= 0 ? 0 : sy >= maxY ? 0 : sy - iy;
 
-      const i00 = (y0 * srcW + x0) * 4;
-      const i10 = i00 + 4;
-      const i01 = i00 + srcW * 4;
-      const i11 = i01 + 4;
+      // Catmull-Rom bicubic weights (a = -0.5) preserve sharp character edges without blur
+      const fx2 = fx * fx;
+      const fx3 = fx2 * fx;
+      const wx0 = -0.5 * fx3 + fx2 - 0.5 * fx;
+      const wx1 = 1.5 * fx3 - 2.5 * fx2 + 1.0;
+      const wx2 = -1.5 * fx3 + 2.0 * fx2 + 0.5 * fx;
+      const wx3 = 0.5 * fx3 - 0.5 * fx2;
 
-      const w00 = (1 - wx) * (1 - wy);
-      const w10 = wx * (1 - wy);
-      const w01 = (1 - wx) * wy;
-      const w11 = wx * wy;
+      const fy2 = fy * fy;
+      const fy3 = fy2 * fy;
+      const wy0 = -0.5 * fy3 + fy2 - 0.5 * fy;
+      const wy1 = 1.5 * fy3 - 2.5 * fy2 + 1.0;
+      const wy2 = -1.5 * fy3 + 2.0 * fy2 + 0.5 * fy;
+      const wy3 = 0.5 * fy3 - 0.5 * fy2;
+
+      const xm1 = ix > 0 ? ix - 1 : 0;
+      const x0 = ix;
+      const xp1 = ix + 1 <= maxX ? ix + 1 : maxX;
+      const xp2 = ix + 2 <= maxX ? ix + 2 : maxX;
+
+      const ym1 = iy > 0 ? iy - 1 : 0;
+      const y0 = iy;
+      const yp1 = iy + 1 <= maxY ? iy + 1 : maxY;
+      const yp2 = iy + 2 <= maxY ? iy + 2 : maxY;
+
+      const r0 = ym1 * srcW;
+      const r1 = y0 * srcW;
+      const r2 = yp1 * srcW;
+      const r3 = yp2 * srcW;
+
+      const p00 = (r0 + xm1) * 4, p01 = (r0 + x0) * 4, p02 = (r0 + xp1) * 4, p03 = (r0 + xp2) * 4;
+      const p10 = (r1 + xm1) * 4, p11 = (r1 + x0) * 4, p12 = (r1 + xp1) * 4, p13 = (r1 + xp2) * 4;
+      const p20 = (r2 + xm1) * 4, p21 = (r2 + x0) * 4, p22 = (r2 + xp1) * 4, p23 = (r2 + xp2) * 4;
+      const p30 = (r3 + xm1) * 4, p31 = (r3 + x0) * 4, p32 = (r3 + xp1) * 4, p33 = (r3 + xp2) * 4;
+
+      const rr =
+        wy0 * (srcData[p00] * wx0 + srcData[p01] * wx1 + srcData[p02] * wx2 + srcData[p03] * wx3) +
+        wy1 * (srcData[p10] * wx0 + srcData[p11] * wx1 + srcData[p12] * wx2 + srcData[p13] * wx3) +
+        wy2 * (srcData[p20] * wx0 + srcData[p21] * wx1 + srcData[p22] * wx2 + srcData[p23] * wx3) +
+        wy3 * (srcData[p30] * wx0 + srcData[p31] * wx1 + srcData[p32] * wx2 + srcData[p33] * wx3);
+
+      const gg =
+        wy0 * (srcData[p00 + 1] * wx0 + srcData[p01 + 1] * wx1 + srcData[p02 + 1] * wx2 + srcData[p03 + 1] * wx3) +
+        wy1 * (srcData[p10 + 1] * wx0 + srcData[p11 + 1] * wx1 + srcData[p12 + 1] * wx2 + srcData[p13 + 1] * wx3) +
+        wy2 * (srcData[p20 + 1] * wx0 + srcData[p21 + 1] * wx1 + srcData[p22 + 1] * wx2 + srcData[p23 + 1] * wx3) +
+        wy3 * (srcData[p30 + 1] * wx0 + srcData[p31 + 1] * wx1 + srcData[p32 + 1] * wx2 + srcData[p33 + 1] * wx3);
+
+      const bb =
+        wy0 * (srcData[p00 + 2] * wx0 + srcData[p01 + 2] * wx1 + srcData[p02 + 2] * wx2 + srcData[p03 + 2] * wx3) +
+        wy1 * (srcData[p10 + 2] * wx0 + srcData[p11 + 2] * wx1 + srcData[p12 + 2] * wx2 + srcData[p13 + 2] * wx3) +
+        wy2 * (srcData[p20 + 2] * wx0 + srcData[p21 + 2] * wx1 + srcData[p22 + 2] * wx2 + srcData[p23 + 2] * wx3) +
+        wy3 * (srcData[p30 + 2] * wx0 + srcData[p31 + 2] * wx1 + srcData[p32 + 2] * wx2 + srcData[p33 + 2] * wx3);
 
       const outIdx = (y * outW + x) * 4;
-      dst[outIdx] = (srcData[i00] * w00 + srcData[i10] * w10 + srcData[i01] * w01 + srcData[i11] * w11 + 0.5) | 0;
-      dst[outIdx + 1] =
-        (srcData[i00 + 1] * w00 + srcData[i10 + 1] * w10 + srcData[i01 + 1] * w01 + srcData[i11 + 1] * w11 + 0.5) | 0;
-      dst[outIdx + 2] =
-        (srcData[i00 + 2] * w00 + srcData[i10 + 2] * w10 + srcData[i01 + 2] * w01 + srcData[i11 + 2] * w11 + 0.5) | 0;
+      dst[outIdx] = rr < 0 ? 0 : rr > 255 ? 255 : Math.round(rr);
+      dst[outIdx + 1] = gg < 0 ? 0 : gg > 255 ? 255 : Math.round(gg);
+      dst[outIdx + 2] = bb < 0 ? 0 : bb > 255 ? 255 : Math.round(bb);
       dst[outIdx + 3] = 255;
     }
   }
