@@ -94,9 +94,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                     : 'The user may rotate phone to 0°, 90°, 180°, or 270°. Return bounding box (ymin, xmin, ymax, xmax) tightly wrapping ONLY the inner opaque card edges — strictly EXCLUDE any clear lamination plastic sleeve, glare rim, or desk around it. ') +
                   `${
                     side === 'front'
-                      ? 'Inspect the cardholder portrait photo (head/hair MUST be at top, chin below), header/emblem (at top), and text direction.'
-                      : 'Inspect the back-side text lines (must read upright left-to-right, NOT upside-down), signature, and barcode/QR.'
-                  } First observe layoutObservation (where top header/portrait head and text orientation are right now), then set orientationDegrees (${alreadyCropped ? '0 or 180 ONLY' : '0, 90, 180, or 270'}) to turn THIS image upright. Return JSON: layoutObservation, ymin, xmin, ymax, xmax, orientationDegrees, rotationDegrees (-15 to 15), qualityNote, detectedName.`,
+                      ? 'Inspect the cardholder portrait photo (head/hair MUST be at TOP, chin/shoulders below), national emblem/header (at TOP), and text baselines. For Bengali/Indic scripts, the horizontal top bar (মাত্রা / matra) ALWAYS sits at the TOP of characters with loops hanging down — if the horizontal bar is at the bottom, it is UPSIDE-DOWN (180).'
+                      : 'Inspect the back-side notice paragraph ("এই কার্ডটি..."), Address ("ঠিকানা:"), Blood Group, Signature, and thick PDF417 BARCODE / QR / MRZ. CRITICAL: On a Bangladeshi / South Asian NID BACK side, the notice & address sit at the TOP, signature in the middle, and the thick striped BARCODE sits at the BOTTOM! If the thick barcode sits near the TOP and text hangs inverted, it is UPSIDE-DOWN -> orientationDegrees MUST be 180! Also check Bengali horizontal top bars (মাত্রা): they sit on TOP of letters when upright, at bottom when upside-down.'
+                  } First observe layoutObservation (explicitly state whether barcode/emblem/head is at top or bottom and whether letter top bars face up or down), then set orientationDegrees (${alreadyCropped ? '0 or 180 ONLY' : '0, 90, 180, or 270'}) to turn THIS image upright. Return JSON: layoutObservation, ymin, xmin, ymax, xmax, orientationDegrees, rotationDegrees (-15 to 15), qualityNote, detectedName.`,
               },
             ],
           },
@@ -119,12 +119,12 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const text = result.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
   const parsed = JSON.parse(text) as Record<string, unknown>;
 
-  const ymin = Math.max(0, Math.min(900, Number(parsed.ymin ?? 60)));
-  const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? 60)));
-  const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 940)));
-  const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 940)));
+  const ymin = Math.max(0, Math.min(900, Number(parsed.ymin ?? (alreadyCropped ? 0 : 60))));
+  const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? (alreadyCropped ? 0 : 60))));
+  const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? (alreadyCropped ? 1000 : 940))));
+  const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? (alreadyCropped ? 1000 : 940))));
   const rawOrient = Number(parsed.orientationDegrees ?? 0);
-  const orientationDegrees = (
+  let orientationDegrees = (
     alreadyCropped
       ? rawOrient === 180
         ? 180
@@ -133,6 +133,20 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         ? rawOrient
         : 0
   ) as 0 | 90 | 180 | 270;
+
+  if (alreadyCropped) {
+    if (side === 'front' && vision?.face && vision.face.confidence >= 0.72) {
+      if (Math.abs(vision.face.rollAngle) >= 135) orientationDegrees = 180;
+      else if (Math.abs(vision.face.rollAngle) <= 40) orientationDegrees = 0;
+    } else if (
+      vision?.textOrientationDegrees !== null &&
+      vision?.textOrientationDegrees !== undefined &&
+      vision.textOrientationConfidence >= 0.86 &&
+      (vision.textOrientationDegrees === 0 || vision.textOrientationDegrees === 180)
+    ) {
+      orientationDegrees = vision.textOrientationDegrees;
+    }
+  }
   const detectedName = typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '';
 
   return jsonResponse({

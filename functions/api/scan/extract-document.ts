@@ -140,7 +140,15 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     }));
 
   const rawOrient = Number(parsed.orientationDegrees ?? 0);
-  const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+  let orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+  if (
+    orientationDegrees === 0 &&
+    vision?.textOrientationDegrees !== null &&
+    vision?.textOrientationDegrees !== undefined &&
+    vision.textOrientationConfidence >= 0.88
+  ) {
+    orientationDegrees = vision.textOrientationDegrees;
+  }
 
   const geminiText = typeof parsed.extractedText === 'string' ? parsed.extractedText.trim() : '';
   return jsonResponse({

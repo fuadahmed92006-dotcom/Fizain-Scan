@@ -165,10 +165,10 @@ async function startServer() {
                   : 'The user may have held their camera at any angle (0°, 90°, 180°, or 270°). Return normalized bounding box coordinates from 0 to 1000 (ymin, xmin, ymax, xmax) tightly wrapping ONLY the inner opaque physical card edges — strictly EXCLUDE any clear/frosted/glossy lamination plastic pouch, sealed plastic sleeve border, cast shadow, or table surface around the card, without cutting off any text, photo, barcode, or MRZ. ') +
                 `${
                   side === 'front'
-                    ? 'Inspect the cardholder portrait photo (head/hair MUST be at the TOP and chin/shoulders below), national header/emblem (at the TOP), and text lines (MUST read upright left-to-right, NOT upside-down).'
-                    : 'Inspect the back-side address/instructions/signature/blood-group text lines (MUST read upright left-to-right, NOT upside-down) and barcode/QR/MRZ (usually at the bottom).'
+                    ? 'Inspect the cardholder portrait photo (head/hair MUST be at the TOP and chin/shoulders below), national header/emblem (at the TOP), and text lines. For Bengali/Indic scripts, the horizontal top bar (মাত্রা / matra) ALWAYS sits at the TOP of characters with loops hanging down — if the top bar sits at the bottom, it is UPSIDE-DOWN (180).'
+                    : 'Inspect the back-side notice paragraph ("এই কার্ডটি..."), address ("ঠিকানা:"), signature, blood group, and thick vertical-striped PDF417 BARCODE / QR / MRZ. CRITICAL: On a Bangladeshi / South Asian NID BACK side, notice & address sit at the TOP, signature in the middle, and the thick striped BARCODE sits at the BOTTOM! If the thick barcode sits near the TOP and text hangs inverted, it is UPSIDE-DOWN -> orientationDegrees MUST be 180! Also check Bengali top bars (মাত্রা): they sit on TOP of letters when upright, at bottom when upside-down.'
                 } ` +
-                `First write layoutObservation describing where the text top/bottom, header, portrait head (or barcode), and any outer lamination plastic rim appear in THIS image. ` +
+                `First write layoutObservation explicitly stating where the barcode/emblem/head sits (top or bottom) and whether text top-bars face up or down in THIS image. ` +
                 `Then set orientationDegrees: the exact clockwise degrees (${alreadyCropped ? '0 or 180 ONLY' : '0, 90, 180, or 270'}) needed to rotate THIS image upright so it is NOT upside-down (0 = already upright, 180 = upside-down). ` +
                 `Also return fine rotationDegrees (-15 to 15), a brief 1-sentence clarity note, and ` +
                 `if a Name field (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. in any language — NOT father/mother/guardian name) is visible, extract that person's exact name into detectedName (or empty string if none).`,
@@ -212,7 +212,7 @@ async function startServer() {
       const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? (alreadyCropped ? 1000 : 940))));
       const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? (alreadyCropped ? 1000 : 940))));
       const rawOrient = Number(parsed.orientationDegrees ?? 0);
-      const orientationDegrees = (
+      let orientationDegrees = (
         alreadyCropped
           ? rawOrient === 180
             ? 180
@@ -221,6 +221,20 @@ async function startServer() {
             ? rawOrient
             : 0
       ) as 0 | 90 | 180 | 270;
+
+      if (alreadyCropped) {
+        if (side === 'front' && vision?.face && vision.face.confidence >= 0.72) {
+          if (Math.abs(vision.face.rollAngle) >= 135) orientationDegrees = 180;
+          else if (Math.abs(vision.face.rollAngle) <= 40) orientationDegrees = 0;
+        } else if (
+          vision?.textOrientationDegrees !== null &&
+          vision?.textOrientationDegrees !== undefined &&
+          vision.textOrientationConfidence >= 0.86 &&
+          (vision.textOrientationDegrees === 0 || vision.textOrientationDegrees === 180)
+        ) {
+          orientationDegrees = vision.textOrientationDegrees;
+        }
+      }
       const detectedName = typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '';
 
       res.json({
@@ -350,7 +364,15 @@ async function startServer() {
         : [];
 
       const rawOrient = Number(parsed.orientationDegrees ?? 0);
-      const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+      let orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+      if (
+        orientationDegrees === 0 &&
+        vision?.textOrientationDegrees !== null &&
+        vision?.textOrientationDegrees !== undefined &&
+        vision.textOrientationConfidence >= 0.88
+      ) {
+        orientationDegrees = vision.textOrientationDegrees;
+      }
       const geminiText = typeof parsed.extractedText === 'string' ? parsed.extractedText.trim() : '';
       const mergedExtractedText = geminiText || vision?.ocrText || driveOcr?.ocrText || '';
       const resolvedLanguage =

@@ -67,6 +67,7 @@ interface CapturedSide {
   rotation: number;
   uprightRotation: 0 | 90 | 180 | 270;
   aiOriented?: boolean;
+  userRotated?: boolean;
   loadedSynced?: boolean;
 }
 
@@ -360,19 +361,30 @@ export function NidStudio({
 
     try {
       const quad = detectedQuad ?? (await detectQuadFromImageUrl(rawDataUrl, 'nid'));
-      const hasLiveOrient =
-        liveMeta?.orientationDegrees === 0 ||
-        liveMeta?.orientationDegrees === 90 ||
-        liveMeta?.orientationDegrees === 180 ||
-        liveMeta?.orientationDegrees === 270;
-      const initialOrient: 0 | 90 | 180 | 270 = hasLiveOrient ? liveMeta!.orientationDegrees! : 0;
+      const rawLiveOrient = liveMeta?.orientationDegrees;
+      const hasLiveQuarterOrient =
+        rawLiveOrient === 90 || rawLiveOrient === 270;
+      const hasLiveAnyOrient =
+        rawLiveOrient === 0 ||
+        rawLiveOrient === 90 ||
+        rawLiveOrient === 180 ||
+        rawLiveOrient === 270;
+      // When 4 card corners are locked, avoid low-res 180° guesses; wait for full-res analyze-nid!
+      const initialOrient: 0 | 90 | 180 | 270 = quad
+        ? hasLiveQuarterOrient
+          ? rawLiveOrient
+          : 0
+        : hasLiveAnyOrient
+          ? rawLiveOrient
+          : 0;
+      const initialDisableAutoTurn = Boolean(quad ? hasLiveQuarterOrient : hasLiveAnyOrient);
 
       const enhanced = await processAndEnhanceScan(rawDataUrl, {
         quad,
         boundingBox: fullBox,
         rotationDegrees: 0,
         uprightRotation: initialOrient,
-        disableAutoTurn: hasLiveOrient,
+        disableAutoTurn: initialDisableAutoTurn,
         colorMode,
         scanType: 'nid',
         contrast,
@@ -386,7 +398,8 @@ export function NidStudio({
         box: fullBox,
         rotation: 0,
         uprightRotation: initialOrient,
-        aiOriented: hasLiveOrient,
+        aiOriented: initialDisableAutoTurn,
+        userRotated: false,
         loadedSynced: false,
       };
       const nextFront = side === 'front' ? sideData : front;
@@ -439,10 +452,10 @@ export function NidStudio({
                   boundingBox: fullBox,
                   rotationDegrees: 0,
                   uprightRotation: initialOrient,
-                  disableAutoTurn: hasLiveOrient,
+                  disableAutoTurn: initialDisableAutoTurn,
                   colorMode: 'color',
                   scanType: 'nid',
-                  contrast: 1.08,
+                  contrast: 1.06,
                   brightness: 4,
                 })
               : rawDataUrl;
@@ -495,13 +508,8 @@ export function NidStudio({
               const rawOrient = data.orientationDegrees ?? 0;
               let finalOrient: 0 | 90 | 180 | 270;
               if (quad) {
-                if (hasLiveOrient) {
-                  const delta = rawOrient === 180 ? 180 : 0;
-                  finalOrient = (((initialOrient + delta) % 360) as 0 | 90 | 180 | 270);
-                } else {
-                  const flipped = rawOrient === 180 ? 180 : 0;
-                  finalOrient = flipped;
-                }
+                const delta = rawOrient === 180 ? 180 : 0;
+                finalOrient = (((initialOrient + delta) % 360) as 0 | 90 | 180 | 270);
               } else {
                 finalOrient = (rawOrient === 90 || rawOrient === 180 || rawOrient === 270 ? rawOrient : 0) as
                   | 0
@@ -513,21 +521,21 @@ export function NidStudio({
               let finalQuad = quad;
               if (quad && data.boundingBox) {
                 const b = data.boundingBox;
-                const trimsEdge = b.ymin >= 12 || b.xmin >= 12 || b.ymax <= 988 || b.xmax <= 988;
-                const saneSpan = b.xmax - b.xmin >= 720 && b.ymax - b.ymin >= 720;
+                const trimsEdge = b.ymin >= 14 || b.xmin >= 14 || b.ymax <= 986 || b.xmax <= 986;
+                const saneSpan = b.xmax - b.xmin >= 740 && b.ymax - b.ymin >= 740;
                 if (trimsEdge && saneSpan) {
                   const rawEl = await loadImageElement(rawDataUrl);
                   const srcW = rawEl.naturalWidth || rawEl.width || 1000;
                   const srcH = rawEl.naturalHeight || rawEl.height || 1000;
                   const sz = quadPixelSize(quad, srcW, srcH);
-                  const autoTurnedQuarter = !hasLiveOrient && sz.height > sz.width;
+                  const autoTurnedQuarter = !initialDisableAutoTurn && sz.height > sz.width;
                   finalQuad = refineQuadWithBoundingBox(quad, b, initialOrient, autoTurnedQuarter);
                 }
               }
 
               const nextBox = finalQuad ? fullBox : data.boundingBox;
               const nextRot = finalQuad ? 0 : data.rotationDegrees;
-              const useDisableAutoTurn = Boolean(hasLiveOrient || !finalQuad || finalOrient !== 0);
+              const useDisableAutoTurn = Boolean(initialDisableAutoTurn || !finalQuad || finalOrient !== 0);
               const refined = await processAndEnhanceScan(rawDataUrl, {
                 quad: finalQuad,
                 boundingBox: nextBox,
@@ -541,8 +549,7 @@ export function NidStudio({
               });
 
               const applyUpdate = (prev: CapturedSide | null): CapturedSide | null => {
-                if (!prev || prev.raw !== rawDataUrl) return prev;
-                if (prev.aiOriented && prev.uprightRotation !== 0 && !hasLiveOrient) return prev;
+                if (!prev || prev.raw !== rawDataUrl || prev.userRotated) return prev;
                 return {
                   ...prev,
                   quad: finalQuad,
@@ -607,6 +614,7 @@ export function NidStudio({
         ...prev,
         uprightRotation: nextRot,
         aiOriented: true,
+        userRotated: true,
         loadedSynced: false,
       };
     });

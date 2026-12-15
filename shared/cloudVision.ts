@@ -29,6 +29,8 @@ export interface CloudVisionSummary {
   ocrText: string;
   textRegionBox: NormalizedBox | null;
   detectedLanguage: string;
+  textOrientationDegrees: 0 | 90 | 180 | 270 | null;
+  textOrientationConfidence: number;
   localizedObjects: VisionLocalizedObject[];
   labels: string[];
   face: VisionFaceInfo | null;
@@ -101,6 +103,11 @@ export async function analyzeWithCloudVision(
             };
             blocks?: Array<{
               boundingBox?: { vertices?: Array<{ x?: number; y?: number }> };
+              paragraphs?: Array<{
+                words?: Array<{
+                  boundingBox?: { vertices?: Array<{ x?: number; y?: number }> };
+                }>;
+              }>;
             }>;
           }>;
         };
@@ -132,6 +139,9 @@ export async function analyzeWithCloudVision(
     const pageH = page0?.height || 0;
 
     let textRegionBox: NormalizedBox | null = null;
+    const orientVotes: Record<0 | 90 | 180 | 270, number> = { 0: 0, 90: 0, 180: 0, 270: 0 };
+    let orientSamples = 0;
+
     if (pageW > 0 && pageH > 0 && Array.isArray(page0?.blocks) && page0.blocks.length > 0) {
       let minX = 1000;
       let minY = 1000;
@@ -141,22 +151,92 @@ export async function analyzeWithCloudVision(
 
       for (const blk of page0.blocks) {
         const verts = blk.boundingBox?.vertices;
-        if (!Array.isArray(verts)) continue;
-        for (const v of verts) {
-          if (typeof v.x === 'number' && typeof v.y === 'number') {
-            foundVerts = true;
-            const nx = clamp1000((v.x / pageW) * 1000);
-            const ny = clamp1000((v.y / pageH) * 1000);
-            if (nx < minX) minX = nx;
-            if (nx > maxX) maxX = nx;
-            if (ny < minY) minY = ny;
-            if (ny > maxY) maxY = ny;
+        if (Array.isArray(verts)) {
+          for (const v of verts) {
+            if (typeof v.x === 'number' && typeof v.y === 'number') {
+              foundVerts = true;
+              const nx = clamp1000((v.x / pageW) * 1000);
+              const ny = clamp1000((v.y / pageH) * 1000);
+              if (nx < minX) minX = nx;
+              if (nx > maxX) maxX = nx;
+              if (ny < minY) minY = ny;
+              if (ny > maxY) maxY = ny;
+            }
+          }
+        }
+
+        if (Array.isArray(blk.paragraphs)) {
+          for (const para of blk.paragraphs) {
+            if (!Array.isArray(para.words)) continue;
+            for (const word of para.words) {
+              const wv = word.boundingBox?.vertices;
+              if (!Array.isArray(wv) || wv.length < 4) continue;
+              const x0 = wv[0]?.x;
+              const y0 = wv[0]?.y;
+              const x1 = wv[1]?.x;
+              const y1 = wv[1]?.y;
+              const x3 = wv[3]?.x;
+              const y3 = wv[3]?.y;
+              if (
+                typeof x0 !== 'number' ||
+                typeof y0 !== 'number' ||
+                typeof x1 !== 'number' ||
+                typeof y1 !== 'number' ||
+                typeof x3 !== 'number' ||
+                typeof y3 !== 'number'
+              ) {
+                continue;
+              }
+              const dx = x1 - x0;
+              const dy = y1 - y0;
+              const gx = x3 - x0;
+              const gy = y3 - y0;
+              const wLen = Math.hypot(dx, dy);
+              const hLen = Math.hypot(gx, gy);
+              if (wLen < 8 || hLen < 6) continue;
+
+              if (Math.abs(dx) > Math.abs(dy) * 1.35 && Math.abs(gy) > Math.abs(gx) * 1.35) {
+                if (dx > 0 && gy > 0) {
+                  orientVotes[0] += 1;
+                  orientSamples += 1;
+                } else if (dx < 0 && gy < 0) {
+                  orientVotes[180] += 1;
+                  orientSamples += 1;
+                }
+              } else if (Math.abs(dy) > Math.abs(dx) * 1.35 && Math.abs(gx) > Math.abs(gy) * 1.35) {
+                if (dy < 0 && gx > 0) {
+                  orientVotes[90] += 1;
+                  orientSamples += 1;
+                } else if (dy > 0 && gx < 0) {
+                  orientVotes[270] += 1;
+                  orientSamples += 1;
+                }
+              }
+            }
           }
         }
       }
 
       if (foundVerts && maxX > minX && maxY > minY) {
         textRegionBox = { ymin: minY, xmin: minX, ymax: maxY, xmax: maxX };
+      }
+    }
+
+    let textOrientationDegrees: 0 | 90 | 180 | 270 | null = null;
+    let textOrientationConfidence = 0;
+    if (orientSamples >= 2) {
+      const entries: Array<[0 | 90 | 180 | 270, number]> = [
+        [0, orientVotes[0]],
+        [90, orientVotes[90]],
+        [180, orientVotes[180]],
+        [270, orientVotes[270]],
+      ];
+      entries.sort((a, b) => b[1] - a[1]);
+      const [bestDeg, bestCount] = entries[0];
+      const conf = bestCount / orientSamples;
+      if (conf >= 0.7) {
+        textOrientationDegrees = bestDeg;
+        textOrientationConfidence = Number(conf.toFixed(2));
       }
     }
 
@@ -243,6 +323,11 @@ export async function analyzeWithCloudVision(
         `Cloud Vision OCR (${detectedLanguage || 'auto'}):\n"""\n${fullText.slice(0, 2200)}\n"""`
       );
     }
+    if (textOrientationDegrees !== null) {
+      parts.push(
+        `Cloud Vision Geometric Reading Orientation: ${textOrientationDegrees}deg CW rotation needed (confidence=${textOrientationConfidence}, samples=${orientSamples})`
+      );
+    }
     if (face) {
       parts.push(
         `Cloud Vision Face Box: ymin=${face.box.ymin}, xmin=${face.box.xmin}, ymax=${face.box.ymax}, xmax=${face.box.xmax}, rollAngle=${face.rollAngle.toFixed(1)}deg`
@@ -254,6 +339,8 @@ export async function analyzeWithCloudVision(
       ocrText: fullText,
       textRegionBox,
       detectedLanguage,
+      textOrientationDegrees,
+      textOrientationConfidence,
       localizedObjects,
       labels,
       face,

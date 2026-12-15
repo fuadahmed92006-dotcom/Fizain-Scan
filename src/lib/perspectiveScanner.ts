@@ -610,9 +610,11 @@ function scoreQuadCandidate(
       }
       totalEdgeSamples++;
 
-      // Sample 4px inside vs 4px outside to measure surface boundary contrast jump
+      // Sample 4px and 7px inside vs 4px outside to catch plastic sleeves & crooked pouches immediately
       const ix = Math.round(sx * (w - 1) - nx * 4);
       const iy = Math.round(sy * (h - 1) - ny * 4);
+      const ix2 = Math.round(sx * (w - 1) - nx * 7);
+      const iy2 = Math.round(sy * (h - 1) - ny * 7);
       const ox = Math.round(sx * (w - 1) + nx * 4);
       const oy = Math.round(sy * (h - 1) + ny * 4);
       if (ix >= 0 && ix < w && iy >= 0 && iy < h && ox >= 0 && ox < w && oy >= 0 && oy < h) {
@@ -623,12 +625,22 @@ function scoreQuadCandidate(
           0.3333;
         if (delta >= 10) contrastJumps++;
 
-        // Inspect perimeter band inside edge (around 4px-7px inward) for plastic sleeve tint vs white paper
+        // Inspect perimeter band inside edge (4px and 7px inward) for plastic sleeve tint vs white card/paper
         rimSamples++;
-        if (chromaArr[ii] <= 28 && sLum[ii] >= 122) {
+        if (chromaArr[ii] <= 28 && sLum[ii] >= 120) {
           rimNeutralWhite++;
-        } else if (chromaArr[ii] >= 25 && sLum[ii] >= 65) {
+        } else if (chromaArr[ii] >= 22 && sLum[ii] >= 55) {
           rimTintedPlastic++;
+        }
+
+        if (ix2 >= 0 && ix2 < w && iy2 >= 0 && iy2 < h) {
+          const ii2 = iy2 * w + ix2;
+          rimSamples++;
+          if (chromaArr[ii2] <= 28 && sLum[ii2] >= 120) {
+            rimNeutralWhite++;
+          } else if (chromaArr[ii2] >= 22 && sLum[ii2] >= 55) {
+            rimTintedPlastic++;
+          }
         }
       }
     }
@@ -689,7 +701,8 @@ function scoreQuadCandidate(
     if (whiteRatio < 0.24 && textInkRatio < 0.06) return -1;
   }
   if (tintedRatio > 0.52 && textInkRatio < 0.06 && whiteRatio < 0.32) return -1;
-  if (rimPlasticRatio >= 0.42 && rimWhiteRatio < 0.34 && whiteRatio < 0.68) return -1;
+  // Strictly reject outer lamination sleeves / colored plastic borders even when white card fills center
+  if (rimPlasticRatio >= 0.24 && rimWhiteRatio < 0.5) return -1;
 
   const edgeSupportScore = (supportedSamples / Math.max(1, totalEdgeSamples)) * 46;
   const contrastScore = (contrastJumps / Math.max(1, totalEdgeSamples)) * 16;
@@ -699,7 +712,11 @@ function scoreQuadCandidate(
   const whitePaperScore = Math.min(1, whiteRatio / 0.58) * 22;
   const textInkScore = Math.min(1, textInkRatio / 0.14) * 16;
   const cleanRimBonus =
-    rimWhiteRatio >= 0.48 && textInkRatio >= 0.03 ? 10 : rimPlasticRatio >= 0.35 ? -28 : 0;
+    rimWhiteRatio >= 0.58 && rimPlasticRatio <= 0.12 && textInkRatio >= 0.03
+      ? 14
+      : rimPlasticRatio >= 0.14
+        ? -Math.min(55, rimPlasticRatio * 85)
+        : 0;
 
   // Aspect ratio alignment check (supports all document shapes: A4, Letter, Receipts, Folded halves, Notebooks)
   const sz = quadPixelSize(quad, w, h);
@@ -1373,9 +1390,9 @@ export function snapQuadToDocumentEdges(
   const snapped = snapQuadToPeakEdges(seedQuad, gradVec, w, h);
   const trimmed = trimLaminationPlasticRim(snapped, gradVec, sR, sG, sB, sLum, w, h, mode);
 
-  // Guard against overly aggressive jump away from user/live quad while allowing full plastic pouch trim
+  // Allow full plastic pouch trim while protecting against wild outlier jumps
   for (let i = 0; i < 4; i++) {
-    if (Math.hypot(trimmed[i].x - seedQuad[i].x, trimmed[i].y - seedQuad[i].y) > 0.26) {
+    if (Math.hypot(trimmed[i].x - seedQuad[i].x, trimmed[i].y - seedQuad[i].y) > 0.36) {
       return seedQuad;
     }
   }
@@ -1385,6 +1402,7 @@ export function snapQuadToDocumentEdges(
 /**
  * Strips transparent, frosted, or green/tinted lamination plastic pouches and polythene sleeves
  * protruding outside the opaque white physical ID card or paper sheet edges.
+ * Fits independent true straight inner lines per side (so angled pouches produce level card crops).
  */
 function trimLaminationPlasticRim(
   quad: QuadPoints,
@@ -1407,6 +1425,9 @@ function trimLaminationPlasticRim(
   const edgeLines: Array<{ a: number; b: number; c: number } | null> = [];
   let trimmedAnySide = false;
 
+  const pixelSat = (idx: number) =>
+    Math.max(sR[idx], sG[idx], sB[idx]) - Math.min(sR[idx], sG[idx], sB[idx]);
+
   for (let e = 0; e < 4; e++) {
     const a = quad[e];
     const b = quad[(e + 1) % 4];
@@ -1420,10 +1441,10 @@ function trimLaminationPlasticRim(
 
     const perpSpanPx = Math.hypot((oppMidX - midX) * w, (oppMidY - midY) * h);
     const maxInwardPx = Math.max(
-      6,
+      8,
       Math.min(
         Math.round(Math.max(w, h) * 0.34),
-        Math.round(perpSpanPx * (mode === 'nid' ? 0.34 : 0.24))
+        Math.round(perpSpanPx * (mode === 'nid' ? 0.32 : 0.22))
       )
     );
 
@@ -1434,10 +1455,10 @@ function trimLaminationPlasticRim(
     const nx = mx / mLen;
     const ny = my / mLen;
 
-    const samples = 16;
+    const samples = 24;
     const sampleTs: number[] = [];
     for (let s = 0; s < samples; s++) {
-      sampleTs.push(0.14 + (0.72 * s) / (samples - 1));
+      sampleTs.push(0.1 + (0.8 * s) / (samples - 1));
     }
 
     const sampleAtOffset = (t: number, inwardPx: number) => {
@@ -1447,18 +1468,26 @@ function trimLaminationPlasticRim(
       return py * w + px;
     };
 
-    // Baseline desk appearance 4px outside the detected perimeter
+    // Baseline appearance 4px outside & 2px inside the initial quad perimeter
     const deskR: number[] = [];
     const deskG: number[] = [];
     const deskB: number[] = [];
     const deskL: number[] = [];
+    const edgeSatVals: number[] = [];
+    const edgeLumVals: number[] = [];
+
     for (const t of sampleTs) {
-      const idx = sampleAtOffset(t, -4);
-      if (idx !== null) {
-        deskR.push(sR[idx]);
-        deskG.push(sG[idx]);
-        deskB.push(sB[idx]);
-        deskL.push(sLum[idx]);
+      const outIdx = sampleAtOffset(t, -4);
+      if (outIdx !== null) {
+        deskR.push(sR[outIdx]);
+        deskG.push(sG[outIdx]);
+        deskB.push(sB[outIdx]);
+        deskL.push(sLum[outIdx]);
+      }
+      const in2Idx = sampleAtOffset(t, 2);
+      if (in2Idx !== null) {
+        edgeSatVals.push(pixelSat(in2Idx));
+        edgeLumVals.push(sLum[in2Idx]);
       }
     }
     const baseDeskR = medianOf(deskR);
@@ -1466,9 +1495,90 @@ function trimLaminationPlasticRim(
     const baseDeskB = medianOf(deskB);
     const baseDeskL = medianOf(deskL);
 
+    // Per-ray inner card boundary scan (handles angled green/clear pouches without trapezoid skew!)
+    const rayHits: Array<{ x: number; y: number; d: number }> = [];
+    for (const t of sampleTs) {
+      const idx2 = sampleAtOffset(t, 2);
+      if (idx2 === null) continue;
+      const sat2 = pixelSat(idx2);
+      const lum2 = sLum[idx2];
+      const deskDiff2 =
+        (Math.abs(sR[idx2] - baseDeskR) +
+          Math.abs(sG[idx2] - baseDeskG) +
+          Math.abs(sB[idx2] - baseDeskB)) *
+        0.3333;
+
+      const startsOnPlasticOrDesk =
+        sat2 >= 22 ||
+        lum2 < 118 ||
+        (deskDiff2 <= 24 && Math.abs(lum2 - baseDeskL) <= 26);
+
+      if (!startsOnPlasticOrDesk) continue;
+
+      let hitD = -1;
+      for (let d = 3; d <= maxInwardPx - 6; d++) {
+        const idxD = sampleAtOffset(t, d);
+        const idxPrev = sampleAtOffset(t, Math.max(0, d - 3));
+        const idxInA = sampleAtOffset(t, d + 3);
+        const idxInB = sampleAtOffset(t, d + 6);
+        if (idxD === null || idxPrev === null || idxInA === null || idxInB === null) break;
+
+        const inLumA = sLum[idxInA];
+        const inSatA = pixelSat(idxInA);
+        const inLumB = sLum[idxInB];
+        const inSatB = pixelSat(idxInB);
+        const prevSat = pixelSat(idxPrev);
+        const prevLum = sLum[idxPrev];
+
+        const entersNeutralPaper =
+          inLumA >= 122 &&
+          inLumB >= 122 &&
+          inSatA <= 28 &&
+          inSatB <= 28;
+        if (!entersNeutralPaper) continue;
+
+        const edgeGrad = gradVec[idxD];
+        const satDrop = prevSat - Math.min(inSatA, inSatB);
+        const lumRise = Math.min(inLumA, inLumB) - prevLum;
+        const darkPrintedBorder = sLum[idxD] < 85 && pixelSat(idxD) <= 32;
+
+        if (edgeGrad >= 11 || satDrop >= 10 || lumRise >= 14 || darkPrintedBorder) {
+          hitD = darkPrintedBorder ? Math.max(0, d - 1) : d;
+          break;
+        }
+      }
+
+      if (hitD >= 2) {
+        rayHits.push({
+          x: a.x + (b.x - a.x) * t - (nx * hitD) / Math.max(1, w - 1),
+          y: a.y + (b.y - a.y) * t - (ny * hitD) / Math.max(1, h - 1),
+          d: hitD,
+        });
+      }
+    }
+
+    let fittedInnerLine: { a: number; b: number; c: number } | null = null;
+    if (rayHits.length >= 8) {
+      const medD = medianOf(rayHits.map((r) => r.d));
+      const tol = Math.max(6, Math.round(maxInwardPx * 0.25));
+      const inliers = rayHits.filter((r) => Math.abs(r.d - medD) <= tol);
+      if (medD >= 2.5 && inliers.length >= 6) {
+        const line = fitLine(inliers);
+        if (line) {
+          fittedInnerLine = line;
+          trimmedAnySide = true;
+        }
+      }
+    }
+
+    if (fittedInnerLine) {
+      edgeLines.push(fittedInnerLine);
+      continue;
+    }
+
+    // Fallback uniform shift check when edge transition is ultra-subtle
     let bestInwardShift = 0;
     let bestInwardScore = 0;
-
     for (let d = 3; d <= maxInwardPx; d++) {
       let edgeHits = 0;
       let gradSum = 0;
@@ -1509,18 +1619,12 @@ function trimLaminationPlasticRim(
         innerJumps.push(jump);
 
         midLums.push(sLum[midIdx]);
-        midSats.push(
-          Math.max(sR[midIdx], sG[midIdx], sB[midIdx]) -
-            Math.min(sR[midIdx], sG[midIdx], sB[midIdx])
-        );
+        midSats.push(pixelSat(midIdx));
         insideLums.push(sLum[insideIdx]);
-        insideSats.push(
-          Math.max(sR[insideIdx], sG[insideIdx], sB[insideIdx]) -
-            Math.min(sR[insideIdx], sG[insideIdx], sB[insideIdx])
-        );
+        insideSats.push(pixelSat(insideIdx));
       }
 
-      if (stripDiffs.length < 8) continue;
+      if (stripDiffs.length < 10) continue;
       const coverage = edgeHits / sampleTs.length;
       const meanGrad = gradSum / sampleTs.length;
       const medDeskDiff = medianOf(stripDiffs);
@@ -1531,12 +1635,11 @@ function trimLaminationPlasticRim(
       const insideLum = medianOf(insideLums);
       const insideSat = medianOf(insideSats);
 
-      // Clear/translucent sleeve OR frosted/cloudy polythene rim OR green/tinted lamination sleeve into neutral white card
       const isTintedPlasticToWhiteCard =
-        midSat >= 24 &&
+        midSat >= 22 &&
         insideSat <= 28 &&
         insideLum >= 122 &&
-        (medInnerJump >= 9 || insideLum - midLum >= 8);
+        (medInnerJump >= 8 || insideLum - midLum >= 8);
 
       const isTranslucentRim =
         (medDeskDiff <= 28 && medLumDiff <= 30 && medInnerJump >= 9) ||
@@ -1549,8 +1652,7 @@ function trimLaminationPlasticRim(
         const score = coverage * 40 + meanGrad + medInnerJump * 0.7 - medDeskDiff * 0.3 + plasticBonus;
         if (score > bestInwardScore) {
           bestInwardScore = score;
-          // Preserve crisp black border if it sits right at d
-          bestInwardShift = innerBlackHits >= 5 ? Math.max(0, d - 1) : d;
+          bestInwardShift = innerBlackHits >= 7 ? Math.max(0, d - 1) : d;
         }
       }
     }
