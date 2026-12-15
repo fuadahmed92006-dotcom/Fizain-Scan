@@ -461,11 +461,13 @@ async function startServer() {
             },
             {
               text:
-                'Analyze THIS single portrait photo ONLY (never output grids or multiple copies) for precision passport segmentation, head-and-shoulders headroom framing, and uniform solid studio backdrop replacement while preserving 100% of the person face, eyes, nose, lips, expression, and proportions unchanged. ' +
-                '1) Return normalized 0..1000 faceBox (ymin forehead/hairline, xmin left ear/cheek, ymax bottom of chin, xmax right ear/cheek) and headTopY (exact topmost pixel of hair/head crown in 0..1000). ' +
-                '2) Return subjectOutline: 44 to 58 {x, y} points (0..1000) ordered clockwise tracing tightly around the exact outer boundary of hair crown & hair volume -> right ear/hair -> right neck -> right shoulder & sleeve -> bottom edge -> left sleeve & shoulder -> left neck/ear/hair -> hair crown, excluding ALL wall/room/chair background gaps. ' +
-                '3) Estimate subtle exposureDelta (-12 to 24) and warmCast (-14 to 14) for clean even studio softbox lighting without distorting skin tone. ' +
-                `4) Choose a smooth uniform solid studio background RGB matching "${bgPrompt || bgColor}" (presets: skyblue=[125,206,245], blue=[32,86,204], white=[255,255,255], lightgray=[226,232,240], or custom color description): return bgLabel (short studio name), and identical uniform solid RGB centerR/G/B and edgeR/G/B (0..255).`,
+                'Analyze THIS single portrait photo ONLY using Free Gemini (never output collages or multiple copies) for precision passport segmentation, upright pose leveling, headroom framing, dark-spot & shadow cleanup, and uniform solid studio backdrop replacement while keeping 100% of the person facial identity unchanged. ' +
+                `User Studio Instruction: "${bgPrompt || `Make me appear in ${bgColor} color background removing current full background and making me pose properly and shot in 4K HD in studio lighting removing dark spots and adding more details in the image properly`}". ` +
+                '1) Return normalized 0..1000 faceBox (ymin forehead/hairline, xmin left ear/cheek, ymax bottom of chin, xmax right ear/cheek) and headTopY (exact topmost pixel of hair crown in 0..1000). ' +
+                '2) Estimate headRollDegrees (-15 to +15): clockwise angle in degrees needed to level the eyes/shoulders horizontally so the person poses straight. ' +
+                '3) Return subjectOutline: 44 to 58 {x, y} points (0..1000) ordered clockwise tracing tightly around the exact outer boundary of hair crown & hair volume -> right ear/hair -> right neck -> right shoulder & sleeve -> bottom edge -> left sleeve & shoulder -> left neck/ear/hair -> hair crown, excluding ALL wall/room/chair background gaps. ' +
+                '4) Estimate exposureDelta (-12 to 26) and warmCast (-14 to 14) for bright, shadow-free 4K HD studio softbox lighting removing dark spots while keeping natural skin tone. ' +
+                `5) Choose a smooth uniform solid studio background RGB matching "${bgPrompt || bgColor}" (presets: skyblue=[125,206,245], blue=[32,86,204], white=[255,255,255], lightgray=[226,232,240], or custom color description): return bgLabel (short studio name), and identical uniform solid RGB centerR/G/B and edgeR/G/B (0..255).`,
             },
           ],
         },
@@ -476,6 +478,7 @@ async function startServer() {
             type: Type.OBJECT,
             properties: {
               headTopY: { type: Type.INTEGER },
+              headRollDegrees: { type: Type.NUMBER },
               ymin: { type: Type.INTEGER },
               xmin: { type: Type.INTEGER },
               ymax: { type: Type.INTEGER },
@@ -503,6 +506,7 @@ async function startServer() {
             },
             required: [
               'headTopY',
+              'headRollDegrees',
               'ymin',
               'xmin',
               'ymax',
@@ -524,6 +528,7 @@ async function startServer() {
 
       const parsed = JSON.parse((response.text ?? '{}').trim()) as {
         headTopY?: number;
+        headRollDegrees?: number;
         ymin?: number;
         xmin?: number;
         ymax?: number;
@@ -545,6 +550,7 @@ async function startServer() {
       const ymax = Math.max(ymin + 120, Math.min(920, Number(parsed.ymax ?? 660)));
       const xmax = Math.max(xmin + 100, Math.min(920, Number(parsed.xmax ?? 740)));
       const headTopY = Math.max(10, Math.min(ymin, Number(parsed.headTopY ?? Math.max(15, ymin - 40))));
+      const headRollDegrees = Math.max(-15, Math.min(15, Number(parsed.headRollDegrees ?? 0)));
 
       const subjectOutline = Array.isArray(parsed.subjectOutline)
         ? parsed.subjectOutline
@@ -571,8 +577,9 @@ async function startServer() {
       res.json({
         faceBox: { ymin, xmin, ymax, xmax },
         headTopY,
+        headRollDegrees,
         subjectOutline,
-        exposureDelta: Math.max(-12, Math.min(24, Number(parsed.exposureDelta ?? 6))),
+        exposureDelta: Math.max(-12, Math.min(26, Number(parsed.exposureDelta ?? 8))),
         warmCast: Math.max(-14, Math.min(14, Number(parsed.warmCast ?? 0))),
         promptBg,
       });

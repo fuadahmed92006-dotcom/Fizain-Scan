@@ -102,6 +102,7 @@ export interface PassportPromptPalette {
 export interface PassportAnalyzeResponse {
   faceBox: BoundingBox;
   headTopY?: number;
+  headRollDegrees?: number;
   subjectOutline: Array<{ x: number; y: number }>;
   exposureDelta: number;
   warmCast: number;

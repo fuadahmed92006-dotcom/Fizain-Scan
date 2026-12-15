@@ -64,9 +64,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                'Analyze THIS single portrait photo ONLY (never output collages or multiple copies) for precision passport segmentation, headroom framing, and uniform solid studio backdrop replacement while preserving 100% of the person face, eyes, nose, lips, expression, and proportions unchanged. Return JSON with normalized 0..1000: headTopY (topmost hair crown), ymin, xmin, ymax, xmax (face box forehead to chin), exposureDelta (-12 to 24), warmCast (-14 to 14), subjectOutline (44-58 {x, y} clockwise points tightly tracing hair, ears, neck, and shoulders down to bottom edge), plus uniform solid studio background RGB for prompt "' +
-                (bgPrompt || bgColor) +
-                '": bgLabel, centerR, centerG, centerB, edgeR, edgeG, edgeB (0..255).',
+                'Analyze THIS single portrait photo ONLY using Free Gemini (never output collages or multiple copies) for precision passport segmentation, upright pose leveling, headroom framing, dark-spot & shadow cleanup, and uniform solid studio backdrop replacement while keeping 100% of the person facial identity unchanged. ' +
+                `User Studio Instruction: "${bgPrompt || `Make me appear in ${bgColor} color background removing current full background and making me pose properly and shot in 4K HD in studio lighting removing dark spots and adding more details in the image properly`}". ` +
+                'Return JSON with normalized 0..1000: headTopY (topmost hair crown), headRollDegrees (-15 to +15 clockwise degrees to level head/eyes), ymin, xmin, ymax, xmax (face box forehead to chin), exposureDelta (-12 to 26), warmCast (-14 to 14), subjectOutline (44-58 {x, y} clockwise points tightly tracing hair, ears, neck, and shoulders down to bottom edge), plus uniform solid studio background RGB matching instruction: bgLabel, centerR, centerG, centerB, edgeR, edgeG, edgeB (0..255).',
               },
             ],
           },
@@ -94,6 +94,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const ymax = Math.max(ymin + 120, Math.min(920, Number(parsed.ymax ?? 660)));
   const xmax = Math.max(xmin + 100, Math.min(920, Number(parsed.xmax ?? 740)));
   const headTopY = Math.max(10, Math.min(ymin, Number(parsed.headTopY ?? Math.max(15, ymin - 40))));
+  const headRollDegrees = Math.max(-15, Math.min(15, Number(parsed.headRollDegrees ?? 0)));
 
   const subjectOutline = Array.isArray(parsed.subjectOutline)
     ? (parsed.subjectOutline as Array<Record<string, unknown>>).slice(0, 64).map((pt) => ({
@@ -118,8 +119,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   return jsonResponse({
     faceBox: { ymin, xmin, ymax, xmax },
     headTopY,
+    headRollDegrees,
     subjectOutline,
-    exposureDelta: Math.max(-12, Math.min(24, Number(parsed.exposureDelta ?? 6))),
+    exposureDelta: Math.max(-12, Math.min(26, Number(parsed.exposureDelta ?? 8))),
     warmCast: Math.max(-14, Math.min(14, Number(parsed.warmCast ?? 0))),
     promptBg,
   });

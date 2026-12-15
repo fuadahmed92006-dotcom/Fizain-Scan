@@ -26,6 +26,7 @@ import {
   A4_DPI,
   A4_HEIGHT_PX,
   A4_WIDTH_PX,
+  buildPassportStudioPrompt,
   computePassportSheetLayout,
   cropQuadToDataUrl,
   getPassportSizePreset,
@@ -132,7 +133,7 @@ export function PassportStudio({
 }: PassportStudioProps) {
   const [draftHydrated, setDraftHydrated] = useState(Boolean(editingJob));
   const [bgColor, setBgColor] = useState<PassportBgColor>('skyblue');
-  const [bgPrompt, setBgPrompt] = useState('');
+  const [bgPrompt, setBgPrompt] = useState(() => buildPassportStudioPrompt('Sky Blue'));
   const [bgChosen, setBgChosen] = useState(false);
   const [sizeId, setSizeId] = useState<PassportSizeId>('45x55');
   const [showBorders, setShowBorders] = useState(true);
@@ -403,12 +404,13 @@ export function PassportStudio({
     setQuad(detectedQuad);
     setAnalysis(null);
     setErrorMessage(null);
-    setStatusMessage('Single studio portrait created. Top-left A4 sheet updated.');
+    const activePrompt = bgPrompt.trim() || buildPassportStudioPrompt(PASSPORT_BG_PALETTE[bgColor].label);
+    setStatusMessage('Single 4K HD studio portrait created. Top-left A4 sheet updated.');
 
     try {
       const processed = await processPassportPortrait(dataUrl, {
         bgColor,
-        bgPrompt,
+        bgPrompt: activePrompt,
         sizeId,
         quad: detectedQuad,
         zoom,
@@ -423,7 +425,7 @@ export function PassportStudio({
       setA4SheetImage(sheet);
 
       if (user) {
-        void runPassportAnalysis(dataUrl, detectedQuad, bgPrompt, bgColor, sizeId);
+        void runPassportAnalysis(dataUrl, detectedQuad, activePrompt, bgColor, sizeId);
       }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Could not process passport photo.');
@@ -685,7 +687,7 @@ export function PassportStudio({
                 type="button"
                 onClick={() => {
                   setBgColor(option);
-                  setBgPrompt('');
+                  setBgPrompt(buildPassportStudioPrompt(meta.label));
                   setBgChosen(true);
                 }}
                 className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-2.5 cursor-pointer"
@@ -701,7 +703,7 @@ export function PassportStudio({
                     {meta.label}
                   </p>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Solid uniform BG
+                    4K studio prompt · Free
                   </p>
                 </div>
               </button>
@@ -712,7 +714,13 @@ export function PassportStudio({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            if (bgPrompt.trim()) setBgChosen(true);
+            const trimmed = bgPrompt.trim();
+            if (!trimmed) return;
+            const formatted = trimmed.toLowerCase().includes('make me appear')
+              ? trimmed
+              : buildPassportStudioPrompt(trimmed);
+            setBgPrompt(formatted);
+            setBgChosen(true);
           }}
           className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2"
         >
@@ -720,16 +728,16 @@ export function PassportStudio({
             htmlFor="passport-bg-prompt-init"
             className="block text-xs font-medium text-slate-600 dark:text-slate-300"
           >
-            Or describe uniform studio background (Free Gemini)
+            Or enter any background color / prompt (Free Gemini Studio)
           </label>
           <div className="flex items-center gap-2">
             <input
               id="passport-bg-prompt-init"
               type="text"
-              maxLength={120}
+              maxLength={240}
               value={bgPrompt}
               onChange={(e) => setBgPrompt(e.target.value)}
-              placeholder="e.g. light gray, sky blue, pure white, ivory..."
+              placeholder="e.g. sky blue, light gray, pure white, emerald..."
               className="flex-1 min-h-[42px] px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
             />
             <button
@@ -741,6 +749,9 @@ export function PassportStudio({
               <span>Open Camera</span>
             </button>
           </div>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Prompt template: “Make me appear in ___ color background removing current full background and making me pose properly and shot in 4K HD in studio lighting removing dark spots and adding more details in the image properly”
+          </p>
         </form>
       </section>
     );
@@ -948,8 +959,8 @@ export function PassportStudio({
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {analyzing
-                ? 'Segmenting hair, flyaways & shoulders...'
-                : `True 300 DPI A4 (${A4_WIDTH_PX}×${A4_HEIGHT_PX} px) · Top-left grid (${sheetLayout.maxCols}×${sheetLayout.maxRows} per page)`}
+                ? 'Segmenting hair, leveling pose & removing dark spots...'
+                : `True 300 DPI A4 (${A4_WIDTH_PX}×${A4_HEIGHT_PX} px) · 1px left/top margin · 4 across + 1 space after 4th`}
             </p>
           </div>
 
@@ -1064,23 +1075,28 @@ export function PassportStudio({
           </div>
         </div>
 
-        {/* Background Color Switcher & Custom Prompt */}
+        {/* Background Color Switcher & Custom Studio Prompt */}
         <div className="space-y-2.5">
           <span className="block text-xs font-medium text-slate-600 dark:text-slate-300">
-            Uniform Solid Studio Background
+            Studio Color Background &amp; Retouch Prompt (Free)
           </span>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
             {BG_OPTIONS.map((option) => {
               const meta = PASSPORT_BG_PALETTE[option];
-              const active = bgColor === option && !bgPrompt.trim();
+              const presetPrompt = buildPassportStudioPrompt(meta.label);
+              const active =
+                bgColor === option && (!bgPrompt.trim() || bgPrompt.trim() === presetPrompt);
               return (
                 <button
                   key={option}
                   type="button"
                   onClick={() => {
                     setBgColor(option);
-                    setBgPrompt('');
+                    setBgPrompt(presetPrompt);
                     setAnalysis((prev) => (prev ? { ...prev, promptBg: undefined } : prev));
+                    if (rawImage && user) {
+                      void runPassportAnalysis(rawImage, quad, presetPrompt, option, sizeId);
+                    }
                   }}
                   className={`min-h-[44px] px-2.5 py-2 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
                     active
@@ -1101,18 +1117,24 @@ export function PassportStudio({
           <form
             onSubmit={(e) => {
               e.preventDefault();
+              const trimmed = bgPrompt.trim();
+              if (!trimmed) return;
+              const formatted = trimmed.toLowerCase().includes('make me appear')
+                ? trimmed
+                : buildPassportStudioPrompt(trimmed);
+              setBgPrompt(formatted);
               if (rawImage && user) {
-                void runPassportAnalysis(rawImage, quad, bgPrompt, bgColor, sizeId);
+                void runPassportAnalysis(rawImage, quad, formatted, bgColor, sizeId);
               }
             }}
             className="flex items-center gap-2"
           >
             <input
               type="text"
-              maxLength={120}
+              maxLength={240}
               value={bgPrompt}
               onChange={(e) => setBgPrompt(e.target.value)}
-              placeholder="Custom BG color prompt (e.g. soft sky blue, ivory, light gray)..."
+              placeholder="Color or full studio prompt (e.g. ivory, soft sky blue, light gray)..."
               className="flex-1 min-h-[38px] px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
             />
             <button
@@ -1121,7 +1143,7 @@ export function PassportStudio({
               className="min-h-[38px] px-3 py-1.5 text-xs font-medium rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40 inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-40"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              <span>Apply BG</span>
+              <span>Apply Studio</span>
             </button>
           </form>
         </div>

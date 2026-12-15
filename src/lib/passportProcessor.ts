@@ -119,19 +119,21 @@ export function computePassportSheetLayout(
   const preset = getPassportSizePreset(sizeId);
   const { widthPx: photoWidthPx, heightPx: photoHeightPx } = passportDimensionsToPixels(preset, A4_DPI);
 
-  // Clean physical margins & spacing at 300 DPI (~6.1mm left/right, ~5.1mm top/bottom, ~4.06mm X gap, ~2.71mm Y gap)
-  const pageMarginLeft = 72;
-  const pageMarginRight = 72;
-  const pageMarginTop = 60;
-  const pageMarginBottom = 60;
-  const gapX = 48;
-  const gapY = 32;
+  // 1 pixel space on left and top edges as requested; crisp cutting gaps between photos
+  const pageMarginLeft = 1;
+  const pageMarginTop = 1;
+  const pageMarginRight = 16;
+  const pageMarginBottom = 16;
+  const gapX = 20;
+  const gapY = 24;
 
   const printableW = A4_WIDTH_PX - pageMarginLeft - pageMarginRight;
   const printableH = A4_HEIGHT_PX - pageMarginTop - pageMarginBottom;
 
-  const maxCols = Math.max(1, Math.floor((printableW + gapX) / (photoWidthPx + gapX)));
-  const maxRows = Math.max(1, Math.floor((printableH + gapY) / (photoHeightPx + gapY)));
+  // Row 1 holds up to 4 copies; leave one full image-height space after the 4th copy before Row 2
+  const maxCols = Math.min(4, Math.max(1, Math.floor((printableW + gapX) / (photoWidthPx + gapX))));
+  const maxVisualRows = Math.max(1, Math.floor((printableH + gapY) / (photoHeightPx + gapY)));
+  const maxRows = maxVisualRows >= 3 ? maxVisualRows - 1 : maxVisualRows;
   const maxCopiesPerPage = maxCols * maxRows;
 
   const startX = pageMarginLeft;
@@ -142,8 +144,10 @@ export function computePassportSheetLayout(
   for (let i = 0; i < count; i++) {
     const col = i % maxCols;
     const row = Math.floor(i / maxCols);
+    // Keep 1 empty image-height row gap after copy #4 (after data row 0)
+    const visualRow = row >= 1 && maxVisualRows >= 3 ? row + 1 : row;
     const x = startX + col * (photoWidthPx + gapX);
-    const y = startY + row * (photoHeightPx + gapY);
+    const y = startY + visualRow * (photoHeightPx + gapY);
     if (x + photoWidthPx <= A4_WIDTH_PX - pageMarginRight && y + photoHeightPx <= A4_HEIGHT_PX - pageMarginBottom) {
       placements.push({
         x,
@@ -220,6 +224,11 @@ export interface PassportProcessOptions {
   colorMode?: ColorMode;
 }
 
+export function buildPassportStudioPrompt(colorName: string): string {
+  const cleanColor = (colorName || 'Sky Blue').trim() || 'Sky Blue';
+  return `Make me appear in ${cleanColor} color background removing current full background and making me pose properly and shot in 4K HD in studio lighting removing dark spots and adding more details in the image properly`;
+}
+
 export function resolvePromptPaletteFallback(
   bgPrompt: string | undefined,
   bgColor: PassportBgColor
@@ -236,14 +245,14 @@ export function resolvePromptPaletteFallback(
   if (clean.includes('navy') || clean.includes('dark blue') || clean.includes('deep blue')) {
     return { label: 'Navy Blue Studio', centerRgb: [26, 56, 128], edgeRgb: [26, 56, 128] };
   }
-  if (clean.includes('royal') || clean.includes('cobalt') || clean === 'blue') {
-    return { label: 'Royal Blue Studio', centerRgb: [32, 86, 204], edgeRgb: [32, 86, 204] };
-  }
-  if (clean.includes('pure white') || clean === 'white' || clean.includes('bright white')) {
-    return { label: 'Pure White Studio', centerRgb: [255, 255, 255], edgeRgb: [255, 255, 255] };
+  if (clean.includes('royal') || clean.includes('cobalt') || clean.includes('blue')) {
+    return { label: 'Blue Studio', centerRgb: [32, 86, 204], edgeRgb: [32, 86, 204] };
   }
   if (clean.includes('off-white') || clean.includes('off white') || clean.includes('cream') || clean.includes('ivory')) {
     return { label: 'Warm Off-White Studio', centerRgb: [248, 244, 236], edgeRgb: [248, 244, 236] };
+  }
+  if (clean.includes('white')) {
+    return { label: 'White Studio', centerRgb: [255, 255, 255], edgeRgb: [255, 255, 255] };
   }
   if (clean.includes('gray') || clean.includes('grey') || clean.includes('silver')) {
     return { label: 'Light Gray Studio', centerRgb: [226, 232, 240], edgeRgb: [226, 232, 240] };
@@ -253,6 +262,15 @@ export function resolvePromptPaletteFallback(
   }
   if (clean.includes('red') || clean.includes('crimson') || clean.includes('maroon')) {
     return { label: 'Crimson Studio', centerRgb: [188, 44, 56], edgeRgb: [188, 44, 56] };
+  }
+  if (clean.includes('pink') || clean.includes('rose')) {
+    return { label: 'Rose Studio', centerRgb: [244, 194, 204], edgeRgb: [244, 194, 204] };
+  }
+  if (clean.includes('purple') || clean.includes('violet') || clean.includes('lavender')) {
+    return { label: 'Lavender Studio', centerRgb: [188, 174, 232], edgeRgb: [188, 174, 232] };
+  }
+  if (clean.includes('beige') || clean.includes('sand') || clean.includes('tan')) {
+    return { label: 'Warm Beige Studio', centerRgb: [232, 220, 202], edgeRgb: [232, 220, 202] };
   }
   if (clean.includes('green') || clean.includes('emerald')) {
     return { label: 'Emerald Studio', centerRgb: [68, 162, 122], edgeRgb: [68, 162, 122] };
@@ -533,7 +551,8 @@ function buildCroppedPortraitCanvas(
   faceBox: BoundingBox | null | undefined,
   headTopY: number | undefined,
   zoom: number,
-  offsetY: number
+  offsetY: number,
+  headRollDegrees = 0
 ): CroppedPortraitResult {
   const aspect = outW / outH;
 
@@ -608,7 +627,27 @@ function buildCroppedPortraitCanvas(
   if (!ctx) throw new Error('Canvas 2D context unavailable.');
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(img, sx, sy, cropW, cropH, 0, 0, outW, outH);
+
+  const clampedRoll = Math.max(-12, Math.min(12, headRollDegrees));
+  if (Math.abs(clampedRoll) > 0.4) {
+    // Level head/shoulders upright around face pivot without leaving exposed corners
+    const angleRad = (clampedRoll * Math.PI) / 180;
+    const overscan = 1 + Math.abs(Math.sin(angleRad)) * 0.88;
+    const pivotOutX = outW * 0.5;
+    const pivotOutY = outH * 0.42;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.save();
+    ctx.translate(pivotOutX, pivotOutY);
+    ctx.rotate(angleRad);
+    ctx.scale(overscan, overscan);
+    ctx.translate(-pivotOutX, -pivotOutY);
+    ctx.drawImage(img, sx, sy, cropW, cropH, 0, 0, outW, outH);
+    ctx.restore();
+  } else {
+    ctx.drawImage(img, sx, sy, cropW, cropH, 0, 0, outW, outH);
+  }
+
   return {
     canvas: out,
     cropNorm: { x0: sx / srcW, y0: sy / srcH, w: cropW / srcW, h: cropH / srcH },
@@ -1309,6 +1348,7 @@ export async function processPassportPortrait(
   const { widthPx: outW, heightPx: outH } = passportDimensionsToPixels(preset, 600);
 
   const analysis = options.analysis ?? null;
+  const headRollDegrees = options.quad ? 0 : (analysis?.headRollDegrees ?? 0);
   const { canvas, cropNorm } = buildCroppedPortraitCanvas(
     img,
     outW,
@@ -1317,7 +1357,8 @@ export async function processPassportPortrait(
     options.quad ? null : analysis?.faceBox,
     options.quad ? undefined : analysis?.headTopY,
     zoom,
-    offsetY
+    offsetY,
+    headRollDegrees
   );
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Canvas 2D context unavailable.');
@@ -1343,7 +1384,7 @@ export async function processPassportPortrait(
     lumOrig[p] = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
   }
 
-  const autoExpDelta = Math.max(-6, Math.min(20, (148 - faceLight.avgSkinLum) * 0.4));
+  const autoExpDelta = Math.max(-4, Math.min(24, (152 - faceLight.avgSkinLum) * 0.45));
   const expBoost = (analysis?.exposureDelta ?? autoExpDelta) + brightnessOffset;
   const warmCast = analysis?.warmCast ?? faceLight.autoWarmCast;
   const rWb = -warmCast * 0.4;
@@ -1388,52 +1429,69 @@ export async function processPassportPortrait(
         }
       }
 
-      // Natural skin retouch preserving natural pore micro-texture (never waxy or over-smoothed)
+      // Natural skin retouch & dark-spot removal while keeping natural pore micro-texture
       const curLum = lumOrig[p];
       let skinWeight = 0;
       if (retouchStrength > 0.01 && x > 0 && x < w - 1 && y > 0 && y < h - 1 && alpha > 0.78) {
         const cb = 128 - 0.1687 * r - 0.3313 * g + 0.5 * b;
         const cr = 128 + 0.5 * r - 0.4187 * g - 0.0813 * b;
-        if (curLum > 55 && cb >= 76 && cb <= 132 && cr >= 132 && cr <= 178) {
+        if (curLum > 52 && cb >= 76 && cb <= 134 && cr >= 130 && cr <= 180) {
           const edgeMag =
             Math.abs(lumOrig[p + 1] - lumOrig[p - 1]) +
             Math.abs(lumOrig[p + w] - lumOrig[p - w]);
-          const edgeKeep = Math.max(0, 1 - edgeMag / 44);
-          skinWeight = retouchStrength * edgeKeep * 0.62;
+          const edgeKeep = Math.max(0, 1 - edgeMag / 46);
+          skinWeight = retouchStrength * edgeKeep * 0.65;
         }
       }
 
       if (skinWeight > 0.02) {
-        // Keep 18% subtle natural skin micro-texture from original pixels
-        const smoothMix = skinWeight * 0.82;
+        const smoothLum = 0.299 * smoothR[p] + 0.587 * smoothG[p] + 0.114 * smoothB[p];
+        const spotDarkness = smoothLum - curLum;
+        // Detect localized dark spots / blemishes / uneven shadows while protecting eye/brow/lip contours
+        const spotClean =
+          spotDarkness > 4 && retouchStrength > 0.05
+            ? Math.min(1, ((spotDarkness - 4) / 24) * (0.45 + retouchStrength * 0.55))
+            : 0;
+        const smoothMix = Math.min(0.95, skinWeight * 0.78 + spotClean * 0.82 * Math.min(1, skinWeight * 1.4));
         r = r * (1 - smoothMix) + smoothR[p] * smoothMix;
         g = g * (1 - smoothMix) + smoothG[p] * smoothMix;
         b = b * (1 - smoothMix) + smoothB[p] * smoothMix;
+        if (spotClean > 0.04) {
+          const lift = spotDarkness * spotClean * 0.45;
+          r += lift;
+          g += lift;
+          b += lift;
+        }
       }
 
       const sideFactor = Math.max(-1, Math.min(1, (x - faceLight.faceCxPx) / faceLight.faceWpx));
       const sideFill =
         faceLight.leftRightDelta > 0
-          ? Math.max(0, -sideFactor) * faceLight.leftRightDelta * 0.5
-          : Math.max(0, sideFactor) * -faceLight.leftRightDelta * 0.5;
+          ? Math.max(0, -sideFactor) * faceLight.leftRightDelta * 0.54
+          : Math.max(0, sideFactor) * -faceLight.leftRightDelta * 0.54;
 
       r += rWb;
       b += bWb;
 
-      const shadowFill = curLum < 126 ? (1 - curLum / 126) * (8 + Math.max(0, expBoost) * 0.44) : 0;
-      const shineRoll = skinWeight > 0.1 && curLum > 224 ? -(curLum - 224) * 0.32 : 0;
+      const shadowFill = curLum < 134 ? (1 - curLum / 134) * (10 + Math.max(0, expBoost) * 0.48) : 0;
+      const shineRoll = skinWeight > 0.1 && curLum > 224 ? -(curLum - 224) * 0.34 : 0;
       const shift = expBoost + shadowFill + sideFill + shineRoll;
 
-      r = (r - 128) * 1.05 + 128 + shift;
-      g = (g - 128) * 1.05 + 128 + shift;
-      b = (b - 128) * 1.05 + 128 + shift;
+      r = (r - 128) * 1.06 + 128 + shift;
+      g = (g - 128) * 1.06 + 128 + shift;
+      b = (b - 128) * 1.06 + 128 + shift;
 
-      // Crisp eye, eyelash, brow & hair clarity without sharpening skin pores
+      // 4K-style crisp eye, eyelash, brow, hair & fabric clarity without adding skin grain
       if (x > 0 && x < w - 1 && y > 0 && y < h - 1 && alpha > 0.72) {
         const avgNeighbor =
-          (lumOrig[p - w] + lumOrig[p + w] + lumOrig[p - 1] + lumOrig[p + 1]) * 0.25;
-        const localSharpness = detailStrength * (1 - skinWeight * 0.88);
-        const deltaLum = Math.max(-18, Math.min(18, (curLum - avgNeighbor) * localSharpness));
+          (lumOrig[p - w] +
+            lumOrig[p + w] +
+            lumOrig[p - 1] +
+            lumOrig[p + 1] +
+            0.5 * (lumOrig[p - w - 1] + lumOrig[p - w + 1] + lumOrig[p + w - 1] + lumOrig[p + w + 1])) /
+          6;
+        const localSharpness = (detailStrength + 0.14) * (1 - skinWeight * 0.85);
+        const deltaLum = Math.max(-22, Math.min(22, (curLum - avgNeighbor) * localSharpness));
         r += deltaLum;
         g += deltaLum;
         b += deltaLum;
