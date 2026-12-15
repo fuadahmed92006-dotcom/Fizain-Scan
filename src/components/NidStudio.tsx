@@ -22,13 +22,15 @@ import {
 } from '../lib/imageProcessor';
 import type { QuadPoints } from '../lib/perspectiveScanner';
 import { generateNidA4Pdf } from '../lib/pdfGenerator';
-import { createScanJob, updateScanJobFields } from '../lib/firebase';
+import { updateScanJobFields, upsertProjectJob } from '../lib/firebase';
 import {
   clearStudioDraft,
   enqueuePendingSync,
   loadStudioDraft,
+  removePendingSyncEntry,
   saveStudioDraft,
   TWO_HOURS_MS,
+  upsertCachedScanLocally,
 } from '../lib/localDraftStore';
 
 interface NidStudioProps {
@@ -57,6 +59,7 @@ interface CapturedSide {
 interface NidDraftPayload {
   title: string;
   titleEditedManually: boolean;
+  colorMode?: ColorMode;
   copies: number;
   contrast: number;
   brightness: number;
@@ -169,6 +172,7 @@ export function NidStudio({
       const payload: NidDraftPayload = {
         title,
         titleEditedManually,
+        colorMode,
         copies,
         contrast,
         brightness,
@@ -182,12 +186,13 @@ export function NidStudio({
       void saveStudioDraft('nid', payload, draftExpiresAtRef.current).then((exp) => {
         draftExpiresAtRef.current = exp;
       });
-    }, 180);
+    }, 50);
     return () => window.clearTimeout(timer);
   }, [
     draftHydrated,
     title,
     titleEditedManually,
+    colorMode,
     copies,
     contrast,
     brightness,
@@ -205,29 +210,41 @@ export function NidStudio({
       setCopies(editingJob.copies);
       setPickupCode(editingJob.pickupCode);
       setSavedId(editingJob.id);
-      setFront({
-        raw: editingJob.frontImageData,
-        enhanced: editingJob.frontImageData,
-        quad: null,
-        box: { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
-        rotation: 0,
-        uprightRotation: 0,
-        aiOriented: true,
-        loadedSynced: true,
-      });
-      setBack({
-        raw: editingJob.backImageData,
-        enhanced: editingJob.backImageData,
-        quad: null,
-        box: { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
-        rotation: 0,
-        uprightRotation: 0,
-        aiOriented: true,
-        loadedSynced: true,
-      });
+      setFront(
+        editingJob.frontImageData
+          ? {
+              raw: editingJob.frontImageData,
+              enhanced: editingJob.frontImageData,
+              quad: null,
+              box: { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
+              rotation: 0,
+              uprightRotation: 0,
+              aiOriented: true,
+              loadedSynced: true,
+            }
+          : null
+      );
+      setBack(
+        editingJob.backImageData
+          ? {
+              raw: editingJob.backImageData,
+              enhanced: editingJob.backImageData,
+              quad: null,
+              box: { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
+              rotation: 0,
+              uprightRotation: 0,
+              aiOriented: true,
+              loadedSynced: true,
+            }
+          : null
+      );
       setActiveCapture(null);
       setDraftHydrated(true);
-      setStatusMessage('Loaded synced NID sheet.');
+      setStatusMessage(
+        editingJob.backImageData
+          ? 'Opened NID project.'
+          : 'Opened NID project — tap Scan Back to continue.'
+      );
     }
   }, [editingJob]);
 
@@ -321,15 +338,40 @@ export function NidStudio({
         uprightRotation: 0,
         loadedSynced: false,
       };
+      const nextFront = side === 'front' ? sideData : front;
+      const nextBack = side === 'back' ? sideData : back;
+      const nextActiveCapture = side === 'front' ? (back ? null : 'back') : null;
+
       if (side === 'front') {
         setFront(sideData);
-        setActiveCapture(back ? null : 'back');
+        setActiveCapture(nextActiveCapture);
         setStatusMessage(back ? 'A4 NID ready.' : 'Front scanned. Align back side.');
       } else {
         setBack(sideData);
         setActiveCapture(null);
         setStatusMessage('Both sides straightened and aligned on A4.');
       }
+
+      void saveStudioDraft(
+        'nid',
+        {
+          title,
+          titleEditedManually,
+          colorMode,
+          copies,
+          contrast,
+          brightness,
+          pageOrientation,
+          front: nextFront,
+          back: nextBack,
+          activeCapture: nextActiveCapture,
+          pickupCode,
+          savedId,
+        } satisfies NidDraftPayload,
+        draftExpiresAtRef.current
+      ).then((exp) => {
+        draftExpiresAtRef.current = exp;
+      });
 
       if (user) {
         void (async () => {
@@ -505,68 +547,46 @@ export function NidStudio({
       ]);
       const id = savedId || `nid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const expiresAtMs = Date.now() + TWO_HOURS_MS;
+      const jobPayload: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
+        id,
+        ownerId: user.uid,
+        title,
+        scanType: 'nid',
+        colorMode,
+        pickupCode,
+        copies,
+        paperSize: 'A4',
+        language: 'ID Card',
+        extractedText: '',
+        exportMode: 'image',
+        fontSize: 12,
+        lineHeight: 1.4,
+        textAlign: 'left',
+        frontImageData: syncFront,
+        backImageData: syncBack,
+        pageCount: 1,
+        printStatus: 'ready',
+        expiresAtMs,
+      };
 
       try {
-        if (savedId) {
-          await updateScanJobFields(user.uid, savedId, {
-            title,
-            colorMode,
-            copies,
-            frontImageData: syncFront,
-          });
-          setStatusMessage('Updated synced NID sheet on your Google account.');
-          onSaved(savedId, pickupCode);
-        } else {
-          await createScanJob({
-            id,
-            ownerId: user.uid,
-            title,
-            scanType: 'nid',
-            colorMode,
-            pickupCode,
-            copies,
-            paperSize: 'A4',
-            language: 'ID Card',
-            extractedText: '',
-            exportMode: 'image',
-            fontSize: 12,
-            lineHeight: 1.4,
-            textAlign: 'left',
-            frontImageData: syncFront,
-            backImageData: syncBack,
-            pageCount: 1,
-            printStatus: 'ready',
-            expiresAtMs,
-          });
-          setSavedId(id);
-          setStatusMessage('Saved to your Google account. Synced across devices for 2 hours.');
-          onSaved(id, pickupCode);
-        }
-      } catch (err) {
-        const offlineJob: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
-          id,
-          ownerId: user.uid,
-          title,
-          scanType: 'nid',
-          colorMode,
-          pickupCode,
-          copies,
-          paperSize: 'A4',
-          language: 'ID Card',
-          extractedText: '',
-          exportMode: 'image',
-          fontSize: 12,
-          lineHeight: 1.4,
-          textAlign: 'left',
-          frontImageData: syncFront,
-          backImageData: syncBack,
-          pageCount: 1,
-          printStatus: 'ready',
-          expiresAtMs,
-        };
-        await enqueuePendingSync(user.uid, offlineJob);
+        await upsertProjectJob(jobPayload);
+        await upsertCachedScanLocally(user.uid, jobPayload as ScanJob);
+        await removePendingSyncEntry(user.uid, id);
+        await clearStudioDraft('nid');
         setSavedId(id);
-        onOfflineSaved?.(offlineJob as ScanJob);
+        setStatusMessage(
+          savedId
+            ? 'Updated synced NID project on your Google account.'
+            : 'Saved to your Google account. Synced across devices for 2 hours.'
+        );
+        onSaved(id, pickupCode);
+      } catch (err) {
+        await upsertCachedScanLocally(user.uid, jobPayload as ScanJob);
+        await enqueuePendingSync(user.uid, jobPayload);
+        await clearStudioDraft('nid');
+        setSavedId(id);
+        onOfflineSaved?.(jobPayload as ScanJob);
         setStatusMessage('Network unavailable — kept saved locally for 2 hours and will sync when online.');
         if (err instanceof Error && err.message.includes('PERMISSION_DENIED')) {
           setErrorMessage(err.message);
@@ -696,7 +716,7 @@ export function NidStudio({
               label={activeCapture === 'front' ? 'Scan Front Side of NID' : 'Scan Back Side of NID'}
               getAuthToken={user ? getAuthToken : undefined}
               onCapture={(url, quad, liveMeta) => void handleCaptureSide(activeCapture, url, quad, liveMeta)}
-              onCancel={front && back ? () => setActiveCapture(null) : onExitScanner}
+              onCancel={front || back ? () => setActiveCapture(null) : onExitScanner}
             />
           </div>
         ) : (
@@ -799,15 +819,17 @@ export function NidStudio({
                     }
                   />
                 ) : (
-                  <div
+                  <button
+                    type="button"
+                    onClick={() => setActiveCapture('front')}
                     className={
                       pageOrientation === 'landscape'
-                        ? 'w-[29%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1'
-                        : 'w-[41%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1'
+                        ? 'w-[29%] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
+                        : 'w-[41%] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
                     }
                   >
-                    Front pending
-                  </div>
+                    Tap to Scan Front
+                  </button>
                 )}
 
                 {back ? (
@@ -822,15 +844,17 @@ export function NidStudio({
                     }
                   />
                 ) : (
-                  <div
+                  <button
+                    type="button"
+                    onClick={() => setActiveCapture('back')}
                     className={
                       pageOrientation === 'landscape'
-                        ? 'w-[29%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1'
-                        : 'w-[41%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1'
+                        ? 'w-[29%] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
+                        : 'w-[41%] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
                     }
                   >
-                    Back pending
-                  </div>
+                    Tap to Scan Back
+                  </button>
                 )}
               </div>
             </div>

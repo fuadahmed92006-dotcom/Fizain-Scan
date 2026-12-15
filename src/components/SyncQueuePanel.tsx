@@ -1,15 +1,17 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Download, Edit3, Loader2, Printer, Share2, Trash2 } from 'lucide-react';
+import { CheckCircle2, Download, FolderOpen, Loader2, Printer, Share2, Trash2 } from 'lucide-react';
 import type { ScanJob } from '../types';
 import { deleteScanJob, getScanDocumentPages, markScanAsPrinted } from '../lib/firebase';
-import { generateDocumentA4Pdf, generateNidA4Pdf, generatePassportA4Pdf } from '../lib/pdfGenerator';
+import { generateDocumentA4Pdf, generateNidA4Pdf } from '../lib/pdfGenerator';
 
 interface SyncQueuePanelProps {
   uid: string;
+  isSignedIn: boolean;
   scans: ScanJob[];
   loading: boolean;
   onEditJob: (job: ScanJob) => void;
   onStartNewScan: () => void;
+  onProjectsChanged?: () => void;
 }
 
 function formatRemaining(expiresAtMs: number, nowMs: number): string {
@@ -22,10 +24,12 @@ function formatRemaining(expiresAtMs: number, nowMs: number): string {
 
 export function SyncQueuePanel({
   uid,
+  isSignedIn,
   scans,
   loading,
   onEditJob,
   onStartNewScan,
+  onProjectsChanged,
 }: SyncQueuePanelProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [filter, setFilter] = useState<'all' | 'ready' | 'printed'>('all');
@@ -36,15 +40,17 @@ export function SyncQueuePanel({
     const timer = window.setInterval(() => {
       const current = Date.now();
       setNowMs(current);
-      // Clean up any scan whose 2-hour TTL just elapsed
+      // Clean up any project whose 2-hour TTL just elapsed
       for (const item of scans) {
         if (item.expiresAtMs <= current) {
-          void deleteScanJob(uid, item.id).catch(() => {});
+          void deleteScanJob(uid, item.id)
+            .then(() => onProjectsChanged?.())
+            .catch(() => {});
         }
       }
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [scans, uid]);
+  }, [scans, uid, onProjectsChanged]);
 
   const buildPdf = async (job: ScanJob) => {
     if (job.scanType === 'nid') {
@@ -54,21 +60,6 @@ export function SyncQueuePanel({
         backImageData: job.backImageData,
         colorMode: job.colorMode,
         pickupCode: job.pickupCode,
-      });
-    }
-    if (job.language.startsWith('Passport') && job.backImageData) {
-      const lower = job.language.toLowerCase();
-      const sizeId = lower.includes('35x45')
-        ? '35x45'
-        : lower.includes('51x51')
-          ? '51x51'
-          : '45x55';
-      return generatePassportA4Pdf({
-        title: job.title,
-        passportImageData: job.backImageData,
-        copies: job.copies || 8,
-        sizeId,
-        showBorders: !lower.includes('noborder'),
       });
     }
     if ((job.pageCount ?? 1) > 1) {
@@ -172,6 +163,7 @@ export function SyncQueuePanel({
     setBusyId(job.id);
     try {
       await markScanAsPrinted(uid, job.id);
+      onProjectsChanged?.();
       setFeedback(`Marked ${job.title} (${job.pickupCode}) as printed.`);
     } finally {
       setBusyId(null);
@@ -182,7 +174,8 @@ export function SyncQueuePanel({
     setBusyId(job.id);
     try {
       await deleteScanJob(uid, job.id);
-      setFeedback(`Removed ${job.title} from synced queue.`);
+      onProjectsChanged?.();
+      setFeedback(`Removed ${job.title} from Projects.`);
     } finally {
       setBusyId(null);
     }
@@ -196,10 +189,12 @@ export function SyncQueuePanel({
       <div className="p-5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-            Synced Print Queue
+            Projects
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Automatically synced across all devices logged into your Google account · Auto-deletes after 2 hours
+            {isSignedIn
+              ? 'Saved across refreshes & devices · Open any project to continue scanning · Auto-deletes after 2 hours'
+              : 'Saved across refreshes for 2 hours · Open any project to continue scanning · Sign in to sync across devices'}
           </p>
         </div>
 
@@ -215,7 +210,7 @@ export function SyncQueuePanel({
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
-              {tab === 'all' ? 'All Scans' : tab === 'ready' ? 'Scanned Documents' : 'Printed'}
+              {tab === 'all' ? 'Projects' : tab === 'ready' ? 'Scanned Documents' : 'Printed'}
             </button>
           ))}
         </div>
@@ -230,15 +225,15 @@ export function SyncQueuePanel({
       {loading ? (
         <div className="p-10 flex items-center justify-center gap-2 text-sm text-slate-500 dark:text-slate-400">
           <Loader2 className="w-4 h-4 animate-spin" />
-          <span>Syncing saved documents...</span>
+          <span>Loading saved projects...</span>
         </div>
       ) : filtered.length === 0 ? (
         <div className="p-12 text-center space-y-3">
           <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
-            {filter === 'all' ? 'No active scans in your 2-hour cloud queue.' : `No ${filter} print jobs right now.`}
+            {filter === 'all' ? 'No active projects right now.' : `No ${filter} projects right now.`}
           </p>
           <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-            Scan an NID card or plain paper document, save it to your Google account, and open Fizain Scan on any print counter device to download or print.
+            Scan an NID card or document — after refreshing or saving, it stays here in Projects for 2 hours so you can reopen and continue scanning anytime.
           </p>
           <button
             type="button"
@@ -271,16 +266,12 @@ export function SyncQueuePanel({
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
                     <span>
                       {job.scanType === 'nid'
-                        ? 'NID Front & Back'
-                        : job.language.startsWith('Passport')
-                          ? job.language.includes('35x45')
-                            ? 'Passport Photo (35×45 mm)'
-                            : job.language.includes('51x51')
-                              ? 'Passport Photo (2×2 in)'
-                              : 'Passport Photo (1.77×2.17 in)'
-                          : (job.pageCount ?? 1) > 1
-                            ? `A4 Document · ${job.pageCount} pages`
-                            : 'A4 Document'}
+                        ? job.backImageData
+                          ? 'NID Front & Back'
+                          : 'NID Front (Back pending)'
+                        : (job.pageCount ?? 1) > 1
+                          ? `A4 Document · ${job.pageCount} pages`
+                          : 'A4 Document'}
                     </span>
                     <span aria-hidden="true">·</span>
                     <span>{job.colorMode === 'bw' ? 'Black & White' : 'Color'}</span>
@@ -301,7 +292,7 @@ export function SyncQueuePanel({
                           : 'text-blue-600 dark:text-blue-400 font-medium'
                       }
                     >
-                      {job.printStatus === 'printed' ? 'Printed' : 'Scanned Document'}
+                      {job.printStatus === 'printed' ? 'Printed' : 'Project Ready'}
                     </span>
                     <span aria-hidden="true" className="text-slate-400">
                       ·
@@ -314,17 +305,15 @@ export function SyncQueuePanel({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {job.printStatus !== 'printed' && (
-                  <button
-                    type="button"
-                    disabled={busyId === job.id}
-                    onClick={() => onEditJob(job)}
-                    className="min-h-[40px] px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                  >
-                    <Edit3 className="w-3.5 h-3.5" />
-                    <span>Edit</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  disabled={busyId === job.id}
+                  onClick={() => onEditJob(job)}
+                  className="min-h-[40px] px-3 py-2 text-xs font-medium rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>Open Project</span>
+                </button>
 
                 <button
                   type="button"

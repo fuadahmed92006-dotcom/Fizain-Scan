@@ -49,7 +49,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     return jsonResponse({ error: 'Invalid image.' }, 400);
   }
 
-  const mode = body.mode === 'nid' ? 'nid' : body.mode === 'passport' ? 'passport' : 'document';
+  const mode = body.mode === 'nid' ? 'nid' : 'document';
 
   const geminiRes = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${encodeURIComponent(apiKey)}`,
@@ -63,11 +63,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  mode === 'passport'
-                    ? 'Act as a careful human portrait photographer inspecting a live camera frame for a 1.77x2.17 passport photo. Return JSON with: objectType, isDocument (true ONLY if single person is centered facing straight forward, upright, eyes open, sharp/not blurred), poseReady (boolean), guidance (short 2-5 word cue like "Perfect pose — hold steady", "Look straight forward", "Hold still — focusing"), liveText (empty string), detectedName (empty string), corners (4 objects {x, y} in 0..1000 framing a tight 1.77:2.17 portrait around head & upper shoulders, or []).'
-                    : `Act as an intelligent human scanner inspecting this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in ANY rotation — 0°, 90°, 180°, or 270° as user rotates their phone' : 'looking for a document or white sheet in any orientation'}). ` +
-                      `Return JSON with: objectType (recognized object label or "No Document" regardless of orientation), isDocument (true ONLY if an actual physical card or paper sheet is clearly visible), poseReady (true when crisp/in-focus and all 4 corners clear), guidance (short 2-5 word cue), liveText (verbatim visible text in original language regardless of orientation), ` +
-                      `detectedName (name from any Name field or empty string), corners (array of 4 objects {x, y} in 0..1000 tracing tight paper/card edges [Top-Left, Top-Right, Bottom-Right, Bottom-Left] in image coordinates INCLUDING any printed black card/document border while EXCLUDING clear plastic pouches or desk shadows, or [] if none).`,
+                  `Act as an intelligent human scanner inspecting this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in ANY rotation — 0°, 90°, 180°, or 270° as user rotates their phone' : 'looking for a document or white sheet in any orientation'}). ` +
+                  `Return JSON with: objectType (recognized object label or "No Document" regardless of orientation), isDocument (true ONLY if an actual physical card or paper sheet is clearly visible), poseReady (true when crisp/in-focus and all 4 corners clear), guidance (short 2-5 word cue), liveText (verbatim visible text in original language regardless of orientation), ` +
+                  `detectedName (name from any Name field or empty string), corners (array of 4 objects {x, y} in 0..1000 tracing tight paper/card edges [Top-Left, Top-Right, Bottom-Right, Bottom-Left] in image coordinates INCLUDING any printed black card/document border while EXCLUDING clear plastic pouches or desk shadows, or [] if none).`,
               },
             ],
           },

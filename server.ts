@@ -341,7 +341,7 @@ async function startServer() {
     }
 
     const rawMode = (req.body as Record<string, unknown>).mode;
-    const mode = rawMode === 'nid' ? 'nid' : rawMode === 'passport' ? 'passport' : 'document';
+    const mode = rawMode === 'nid' ? 'nid' : 'document';
 
     try {
       const ai = getGeminiClient();
@@ -357,19 +357,12 @@ async function startServer() {
             },
             {
               text:
-                mode === 'passport'
-                  ? 'Act as a careful human portrait photographer inspecting a live camera frame for a 1.77x2.17 passport photo. ' +
-                    '1) Set objectType ("Perfect Pose", "Look Straight", "Center Face", "Camera Blurred", or "No Face"). ' +
-                    '2) Set poseReady=true AND isDocument=true ONLY if a single person is clearly centered facing straight forward, head upright (not tilted), eyes open, head+shoulders well framed, and image is sharp/in-focus (NOT motion-blurred). ' +
-                    '3) Write a short 2-5 word guidance message (e.g. "Perfect pose — hold steady", "Look straight at camera", "Hold still — focusing", "Move back slightly"). ' +
-                    '4) Return 4 corners [Top-Left, Top-Right, Bottom-Right, Bottom-Left] in 0..1000 framing a tight 1.77:2.17 crop around head and upper shoulders (or [] if no person). ' +
-                    '5) Return empty string for liveText and detectedName.'
-                  : `Act as an intelligent human scanner inspecting this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in ANY rotation — 0°, 90°, 180°, or 270° as user turns their phone' : 'looking for a document or white paper sheet in any orientation'}). ` +
-                    `1) Recognize the exact primary object in view regardless of rotation (e.g. "National ID Card", "Printed Document", "Handwritten Paper", "Receipt", or "No Document"). ` +
-                    `2) Set isDocument=true ONLY if an actual physical card or paper sheet is clearly visible (false for empty desk, hand, keyboard, wall). Set poseReady=true only when the document is crisp/in-focus and all 4 corners are clear. ` +
-                    `3) Return a short 2-5 word guidance note (e.g. "Sharp & aligned", "Hold still — blurred", "Show all 4 corners"). ` +
-                    `4) Return its 4 tight paper/card corners in corners as [Top-Left, Top-Right, Bottom-Right, Bottom-Left] in image coordinates using 0..1000. IMPORTANT: Include any printed black border line on the paper/card itself, while excluding clear plastic lamination pouches or desk shadows! Return [] if no card/sheet is visible. ` +
-                    `5) Read visible live text verbatim in original language(s) into liveText regardless of orientation, and detectedName if a Name field is visible.`,
+                `Act as an intelligent human scanner inspecting this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in ANY rotation — 0°, 90°, 180°, or 270° as user turns their phone' : 'looking for a document or white paper sheet in any orientation'}). ` +
+                `1) Recognize the exact primary object in view regardless of rotation (e.g. "National ID Card", "Printed Document", "Handwritten Paper", "Receipt", or "No Document"). ` +
+                `2) Set isDocument=true ONLY if an actual physical card or paper sheet is clearly visible (false for empty desk, hand, keyboard, wall). Set poseReady=true only when the document is crisp/in-focus and all 4 corners are clear. ` +
+                `3) Return a short 2-5 word guidance note (e.g. "Sharp & aligned", "Hold still — blurred", "Show all 4 corners"). ` +
+                `4) Return its 4 tight paper/card corners in corners as [Top-Left, Top-Right, Bottom-Right, Bottom-Left] in image coordinates using 0..1000. IMPORTANT: Include any printed black border line on the paper/card itself, while excluding clear plastic lamination pouches or desk shadows! Return [] if no card/sheet is visible. ` +
+                `5) Read visible live text verbatim in original language(s) into liveText regardless of orientation, and detectedName if a Name field is visible.`,
             },
           ],
         },
@@ -429,159 +422,6 @@ async function startServer() {
         liveText: typeof parsed.liveText === 'string' ? parsed.liveText.slice(0, 2000) : '',
         detectedName: typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '',
         corners,
-      });
-    } catch (err) {
-      const formatted = formatGeminiError(err);
-      res.status(formatted.status).json({ error: formatted.message });
-    }
-  });
-
-  app.post('/api/scan/analyze-passport', verifyBearerToken, async (req, res) => {
-    const validated = validateImagePayload(req.body);
-    if ('error' in validated) {
-      res.status(400).json({ error: validated.error });
-      return;
-    }
-
-    const record = req.body as Record<string, unknown>;
-    const bgPrompt = typeof record.bgPrompt === 'string' ? record.bgPrompt.trim().slice(0, 160) : '';
-    const bgColor = typeof record.bgColor === 'string' ? record.bgColor.trim() : 'skyblue';
-
-    try {
-      const ai = getGeminiClient();
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: validated.mimeType,
-                data: validated.imageBase64,
-              },
-            },
-            {
-              text:
-                'Analyze THIS single portrait photo ONLY using Free Gemini (never output collages or multiple copies) for precision passport segmentation, upright pose leveling, headroom framing, dark-spot & shadow cleanup, and uniform solid studio backdrop replacement while keeping 100% of the person facial identity unchanged. ' +
-                `User Studio Instruction: "${bgPrompt || `Make me appear in ${bgColor} color background removing current full background and making me pose properly and shot in 4K HD in studio lighting removing dark spots and adding more details in the image properly`}". ` +
-                '1) Return normalized 0..1000 faceBox (ymin forehead/hairline, xmin left ear/cheek, ymax bottom of chin, xmax right ear/cheek) and headTopY (exact topmost pixel of hair crown in 0..1000). ' +
-                '2) Estimate headRollDegrees (-15 to +15): clockwise angle in degrees needed to level the eyes/shoulders horizontally so the person poses straight. ' +
-                '3) Return subjectOutline: 44 to 58 {x, y} points (0..1000) ordered clockwise tracing tightly around the exact outer boundary of hair crown & hair volume -> right ear/hair -> right neck -> right shoulder & sleeve -> bottom edge -> left sleeve & shoulder -> left neck/ear/hair -> hair crown, excluding ALL wall/room/chair background gaps. ' +
-                '4) Estimate exposureDelta (-12 to 26) and warmCast (-14 to 14) for bright, shadow-free 4K HD studio softbox lighting removing dark spots while keeping natural skin tone. ' +
-                `5) Choose a smooth uniform solid studio background RGB matching "${bgPrompt || bgColor}" (presets: skyblue=[125,206,245], blue=[32,86,204], white=[255,255,255], lightgray=[226,232,240], or custom color description): return bgLabel (short studio name), and identical uniform solid RGB centerR/G/B and edgeR/G/B (0..255).`,
-            },
-          ],
-        },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              headTopY: { type: Type.INTEGER },
-              headRollDegrees: { type: Type.NUMBER },
-              ymin: { type: Type.INTEGER },
-              xmin: { type: Type.INTEGER },
-              ymax: { type: Type.INTEGER },
-              xmax: { type: Type.INTEGER },
-              exposureDelta: { type: Type.INTEGER },
-              warmCast: { type: Type.INTEGER },
-              bgLabel: { type: Type.STRING },
-              centerR: { type: Type.INTEGER },
-              centerG: { type: Type.INTEGER },
-              centerB: { type: Type.INTEGER },
-              edgeR: { type: Type.INTEGER },
-              edgeG: { type: Type.INTEGER },
-              edgeB: { type: Type.INTEGER },
-              subjectOutline: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    x: { type: Type.INTEGER },
-                    y: { type: Type.INTEGER },
-                  },
-                  required: ['x', 'y'],
-                },
-              },
-            },
-            required: [
-              'headTopY',
-              'headRollDegrees',
-              'ymin',
-              'xmin',
-              'ymax',
-              'xmax',
-              'exposureDelta',
-              'warmCast',
-              'bgLabel',
-              'centerR',
-              'centerG',
-              'centerB',
-              'edgeR',
-              'edgeG',
-              'edgeB',
-              'subjectOutline',
-            ],
-          },
-        },
-      });
-
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-        headTopY?: number;
-        headRollDegrees?: number;
-        ymin?: number;
-        xmin?: number;
-        ymax?: number;
-        xmax?: number;
-        exposureDelta?: number;
-        warmCast?: number;
-        bgLabel?: string;
-        centerR?: number;
-        centerG?: number;
-        centerB?: number;
-        edgeR?: number;
-        edgeG?: number;
-        edgeB?: number;
-        subjectOutline?: Array<{ x?: number; y?: number }>;
-      };
-
-      const ymin = Math.max(20, Math.min(700, Number(parsed.ymin ?? 110)));
-      const xmin = Math.max(80, Math.min(700, Number(parsed.xmin ?? 260)));
-      const ymax = Math.max(ymin + 120, Math.min(920, Number(parsed.ymax ?? 660)));
-      const xmax = Math.max(xmin + 100, Math.min(920, Number(parsed.xmax ?? 740)));
-      const headTopY = Math.max(10, Math.min(ymin, Number(parsed.headTopY ?? Math.max(15, ymin - 40))));
-      const headRollDegrees = Math.max(-15, Math.min(15, Number(parsed.headRollDegrees ?? 0)));
-
-      const subjectOutline = Array.isArray(parsed.subjectOutline)
-        ? parsed.subjectOutline
-            .slice(0, 64)
-            .map((pt) => ({
-              x: Math.max(0, Math.min(1000, Number(pt?.x ?? 500))),
-              y: Math.max(0, Math.min(1000, Number(pt?.y ?? 500))),
-            }))
-        : [];
-
-      const clampByte = (v: unknown, def: number) => Math.max(0, Math.min(255, Math.round(Number(v ?? def))));
-      const solidR = clampByte(parsed.centerR, 125);
-      const solidG = clampByte(parsed.centerG, 206);
-      const solidB = clampByte(parsed.centerB, 245);
-      const promptBg =
-        bgPrompt.length > 0 && parsed.centerR !== undefined
-          ? {
-              label: typeof parsed.bgLabel === 'string' && parsed.bgLabel ? parsed.bgLabel.slice(0, 40) : 'Custom Studio',
-              centerRgb: [solidR, solidG, solidB] as [number, number, number],
-              edgeRgb: [solidR, solidG, solidB] as [number, number, number],
-            }
-          : undefined;
-
-      res.json({
-        faceBox: { ymin, xmin, ymax, xmax },
-        headTopY,
-        headRollDegrees,
-        subjectOutline,
-        exposureDelta: Math.max(-12, Math.min(26, Number(parsed.exposureDelta ?? 8))),
-        warmCast: Math.max(-14, Math.min(14, Number(parsed.warmCast ?? 0))),
-        promptBg,
       });
     } catch (err) {
       const formatted = formatGeminiError(err);

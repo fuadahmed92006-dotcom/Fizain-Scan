@@ -39,14 +39,17 @@ import {
 } from '../lib/imageProcessor';
 import type { QuadPoints } from '../lib/perspectiveScanner';
 import { generateDocumentA4Pdf } from '../lib/pdfGenerator';
-import { createScanJob, getScanDocumentPages, saveScanDocumentPages, updateScanJobFields } from '../lib/firebase';
+import { getScanDocumentPages, updateScanJobFields, upsertProjectJob } from '../lib/firebase';
 import { extractNameFromText } from '../lib/nameExtractor';
 import {
   clearStudioDraft,
   enqueuePendingSync,
+  LOCAL_PROJECTS_UID,
   loadStudioDraft,
+  removePendingSyncEntry,
   saveStudioDraft,
   TWO_HOURS_MS,
+  upsertCachedScanLocally,
 } from '../lib/localDraftStore';
 
 interface DocumentStudioProps {
@@ -106,6 +109,7 @@ interface DocumentDraftPayload {
   activePageIndex: number;
   title: string;
   titleEditedManually: boolean;
+  colorMode?: ColorMode;
   exportMode: ExportMode;
   fontSize: number;
   lineHeight: number;
@@ -207,6 +211,7 @@ export function DocumentStudio({
         activePageIndex,
         title,
         titleEditedManually,
+        colorMode,
         exportMode,
         fontSize,
         lineHeight,
@@ -218,7 +223,7 @@ export function DocumentStudio({
       void saveStudioDraft('document', payload, draftExpiresAtRef.current).then((exp) => {
         draftExpiresAtRef.current = exp;
       });
-    }, 220);
+    }, 50);
     return () => window.clearTimeout(timer);
   }, [
     draftHydrated,
@@ -226,6 +231,7 @@ export function DocumentStudio({
     activePageIndex,
     title,
     titleEditedManually,
+    colorMode,
     exportMode,
     fontSize,
     lineHeight,
@@ -244,7 +250,7 @@ export function DocumentStudio({
   }, [activePageIndex, pages.length]);
 
   useEffect(() => {
-    if (!editingJob || editingJob.scanType !== 'document' || editingJob.language.startsWith('Passport')) {
+    if (!editingJob || editingJob.scanType !== 'document') {
       return;
     }
 
@@ -278,10 +284,11 @@ export function DocumentStudio({
       loadedSynced: true,
     };
 
-    if ((editingJob.pageCount ?? 1) > 1 && user) {
+    const lookupUid = user ? user.uid : LOCAL_PROJECTS_UID;
+    if ((editingJob.pageCount ?? 1) > 1) {
       setPages([fallbackSinglePage]);
-      setStatusMessage(`Loading ${editingJob.pageCount} synced pages...`);
-      void getScanDocumentPages(user.uid, editingJob.id)
+      setStatusMessage(`Loading ${editingJob.pageCount} pages from project...`);
+      void getScanDocumentPages(lookupUid, editingJob.id)
         .then((syncedPages) => {
           if (cancelled) return;
           if (syncedPages.length > 0) {
@@ -460,6 +467,36 @@ export function DocumentStudio({
           ? 'Straightened & paper background cleaned.'
           : 'Document enhanced. Tap Adjust Corners if you want to refine edges.'
       );
+
+      // Flush updated pages immediately so an instant browser refresh keeps this captured page
+      const nextPagesSnapshot = retakeTargetId
+        ? pages.map((p) =>
+            p.id === retakeTargetId ? { ...basePage, quad: resolvedQuad, enhancedImage: enhanced } : p
+          )
+        : [...pages, { ...basePage, quad: resolvedQuad, enhancedImage: enhanced }];
+      const nextIdxSnapshot = retakeTargetId
+        ? activePageIndex
+        : Math.max(0, nextPagesSnapshot.length - 1);
+      void saveStudioDraft(
+        'document',
+        {
+          pages: nextPagesSnapshot,
+          activePageIndex: nextIdxSnapshot,
+          title,
+          titleEditedManually,
+          colorMode: colorModeRef.current,
+          exportMode,
+          fontSize,
+          lineHeight,
+          textAlign,
+          copies,
+          pickupCode,
+          savedId,
+        } satisfies DocumentDraftPayload,
+        draftExpiresAtRef.current
+      ).then((exp) => {
+        draftExpiresAtRef.current = exp;
+      });
 
       if (user) {
         void (async () => {
@@ -695,84 +732,47 @@ export function DocumentStudio({
         .slice(0, 25000);
       const id = savedId || `doc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const expiresAtMs = Date.now() + TWO_HOURS_MS;
+      const jobPayload: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
+        id,
+        ownerId: user.uid,
+        title,
+        scanType: 'document',
+        colorMode,
+        pickupCode,
+        copies,
+        paperSize: 'A4',
+        language: activePage?.language || firstPage.language,
+        extractedText: pages.length === 1 ? firstPage.extractedText : combinedTextSnippet,
+        exportMode,
+        fontSize,
+        lineHeight,
+        textAlign,
+        frontImageData: firstPage.imageData,
+        backImageData: '',
+        pageCount: compressedPages.length,
+        printStatus: 'ready',
+        expiresAtMs,
+      };
 
       try {
-        if (savedId) {
-          await updateScanJobFields(user.uid, savedId, {
-            title,
-            colorMode,
-            copies,
-            language: activePage?.language || firstPage.language,
-            extractedText: pages.length === 1 ? firstPage.extractedText : combinedTextSnippet,
-            exportMode,
-            fontSize,
-            lineHeight,
-            textAlign,
-            frontImageData: firstPage.imageData,
-            pageCount: compressedPages.length,
-          });
-          await saveScanDocumentPages(user.uid, savedId, compressedPages);
-          setStatusMessage(
-            `Updated synced ${compressedPages.length === 1 ? 'document' : `${compressedPages.length}-page document`} on your Google account.`
-          );
-          onSaved(savedId, pickupCode);
-        } else {
-          await createScanJob({
-            id,
-            ownerId: user.uid,
-            title,
-            scanType: 'document',
-            colorMode,
-            pickupCode,
-            copies,
-            paperSize: 'A4',
-            language: firstPage.language,
-            extractedText: pages.length === 1 ? firstPage.extractedText : combinedTextSnippet,
-            exportMode,
-            fontSize,
-            lineHeight,
-            textAlign,
-            frontImageData: firstPage.imageData,
-            backImageData: '',
-            pageCount: compressedPages.length,
-            printStatus: 'ready',
-            expiresAtMs,
-          });
-          if (compressedPages.length > 1) {
-            await saveScanDocumentPages(user.uid, id, compressedPages);
-          }
-          setSavedId(id);
-          setStatusMessage(
-            `Saved ${compressedPages.length === 1 ? 'document' : `${compressedPages.length}-page document`} to your Google account. Synced for 2 hours.`
-          );
-          onSaved(id, pickupCode);
-        }
-      } catch (err) {
-        const offlineJob: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
-          id,
-          ownerId: user.uid,
-          title,
-          scanType: 'document',
-          colorMode,
-          pickupCode,
-          copies,
-          paperSize: 'A4',
-          language: activePage?.language || firstPage.language,
-          extractedText: pages.length === 1 ? firstPage.extractedText : combinedTextSnippet,
-          exportMode,
-          fontSize,
-          lineHeight,
-          textAlign,
-          frontImageData: firstPage.imageData,
-          backImageData: '',
-          pageCount: compressedPages.length,
-          printStatus: 'ready',
-          expiresAtMs,
-        };
-        await enqueuePendingSync(user.uid, offlineJob, compressedPages);
+        await upsertProjectJob(jobPayload, compressedPages);
+        await upsertCachedScanLocally(user.uid, jobPayload as ScanJob, compressedPages);
+        await removePendingSyncEntry(user.uid, id);
+        await clearStudioDraft('document');
         setSavedId(id);
-        onOfflineSaved?.(offlineJob as ScanJob);
-        setStatusMessage('Network unavailable — kept saved locally for 2 hours and will sync when online.');
+        setStatusMessage(
+          savedId
+            ? `Updated synced ${compressedPages.length === 1 ? 'document' : `${compressedPages.length}-page document`} in Projects.`
+            : `Saved ${compressedPages.length === 1 ? 'document' : `${compressedPages.length}-page document`} to Projects. Synced for 2 hours.`
+        );
+        onSaved(id, pickupCode);
+      } catch (err) {
+        await upsertCachedScanLocally(user.uid, jobPayload as ScanJob, compressedPages);
+        await enqueuePendingSync(user.uid, jobPayload, compressedPages);
+        await clearStudioDraft('document');
+        setSavedId(id);
+        onOfflineSaved?.(jobPayload as ScanJob);
+        setStatusMessage('Network unavailable — kept saved in Projects locally for 2 hours.');
         if (err instanceof Error && err.message.includes('PERMISSION_DENIED')) {
           setErrorMessage(err.message);
         }

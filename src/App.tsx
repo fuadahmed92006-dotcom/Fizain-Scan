@@ -1,29 +1,82 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
-import { Camera, CreditCard, FileText, LogOut, Moon, RefreshCw, Sun, User, X } from 'lucide-react';
-import type { ColorMode, ScanJob, WorkspaceMode } from './types';
+import { Camera, CreditCard, FileText, LogOut, Moon, RefreshCw, Sun, X } from 'lucide-react';
+import type { ColorMode, DocumentBlock, ExportMode, ScanJob, TextAlignMode, WorkspaceMode } from './types';
 import {
   auth,
-  createScanJob,
   ensureUserProfile,
-  saveScanDocumentPages,
   signInWithGoogle,
   signOutUser,
   subscribeUserScans,
   updateUserPreferences,
+  upsertProjectJob,
 } from './lib/firebase';
+import { compressForCloudSync } from './lib/imageProcessor';
 import {
+  claimLocalProjectsForUser,
+  clearStudioDraft,
+  enqueuePendingSync,
   getPendingSyncEntries,
+  LOCAL_PROJECTS_UID,
   loadCachedScansLocally,
+  loadStudioDraft,
   loadWorkspaceState,
   removePendingSyncEntry,
   saveWorkspaceState,
+  TWO_HOURS_MS,
+  upsertCachedScanLocally,
 } from './lib/localDraftStore';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { NidStudio } from './components/NidStudio';
 import { DocumentStudio } from './components/DocumentStudio';
-import { PassportStudio } from './components/PassportStudio';
 import { SyncQueuePanel } from './components/SyncQueuePanel';
+
+interface StoredNidSide {
+  raw?: string;
+  enhanced?: string;
+}
+
+interface StoredNidDraft {
+  title?: string;
+  colorMode?: ColorMode;
+  copies?: number;
+  front?: StoredNidSide | null;
+  back?: StoredNidSide | null;
+  pickupCode?: string;
+  savedId?: string | null;
+}
+
+interface StoredDocumentPage {
+  rawImage?: string;
+  enhancedImage?: string | null;
+  layoutBlocks?: DocumentBlock[];
+  regeneratedImage?: string | null;
+  pageSourceMode?: 'regenerated' | 'photo';
+  extractedText?: string;
+  language?: string;
+}
+
+interface StoredDocumentDraft {
+  pages?: StoredDocumentPage[];
+  title?: string;
+  colorMode?: ColorMode;
+  exportMode?: ExportMode;
+  fontSize?: number;
+  lineHeight?: number;
+  textAlign?: TextAlignMode;
+  copies?: number;
+  pickupCode?: string;
+  savedId?: string | null;
+}
+
+function makePickupCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = 'FZ-';
+  for (let i = 0; i < 4; i++) {
+    code += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return code;
+}
 
 function FizainScanWorkspace() {
   const [authReady, setAuthReady] = useState(false);
@@ -39,20 +92,19 @@ function FizainScanWorkspace() {
   });
 
   const initialWorkspaceRef = useRef(loadWorkspaceState());
-  const [cameraOpen, setCameraOpen] = useState<boolean>(() => Boolean(initialWorkspaceRef.current?.cameraOpen));
+  // On page refresh, always land outside Camera Options so refreshed scans appear under Projects.
+  const [cameraOpen, setCameraOpen] = useState<boolean>(false);
   const [colorMode, setColorMode] = useState<ColorMode>(() => initialWorkspaceRef.current?.colorMode ?? 'bw');
-  const [colorSelected, setColorSelected] = useState<boolean>(
-    () => Boolean(initialWorkspaceRef.current?.colorSelected)
-  );
-  const [scanType, setScanType] = useState<WorkspaceMode | null>(
-    () => initialWorkspaceRef.current?.scanType ?? null
-  );
+  const [colorSelected, setColorSelected] = useState<boolean>(false);
+  const [scanType, setScanType] = useState<WorkspaceMode | null>(null);
 
   const [scans, setScans] = useState<ScanJob[]>([]);
   const [scansLoading, setScansLoading] = useState(false);
   const [editingJob, setEditingJob] = useState<ScanJob | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+
+  const promotionPromiseRef = useRef<Promise<number> | null>(null);
 
   const mergeWithLocalFallback = useCallback(async (uid: string, cloudItems: ScanJob[]) => {
     const now = Date.now();
@@ -61,8 +113,9 @@ function FizainScanWorkspace() {
     for (const item of cloudItems) {
       if (item.expiresAtMs > now) byId.set(item.id, item);
     }
+    // Pending local updates take precedence over stale cloud snapshots until flushed
     for (const entry of pending) {
-      if (entry.expiresAtMs > now && !byId.has(entry.job.id)) {
+      if (entry.expiresAtMs > now) {
         byId.set(entry.job.id, entry.job as ScanJob);
       }
     }
@@ -70,18 +123,161 @@ function FizainScanWorkspace() {
     setScans(merged);
   }, []);
 
+  const refreshLocalProjects = useCallback(
+    async (uid: string) => {
+      const [cached, pending] = await Promise.all([
+        loadCachedScansLocally(uid),
+        getPendingSyncEntries(uid),
+      ]);
+      const now = Date.now();
+      const combined = [...cached, ...pending.map((p) => p.job as ScanJob)].filter(
+        (item) => item.expiresAtMs > now
+      );
+      await mergeWithLocalFallback(uid, combined);
+    },
+    [mergeWithLocalFallback]
+  );
+
+  const promoteDraftsToProjects = useCallback(
+    async (preferredUid?: string | null): Promise<number> => {
+      const targetUid = preferredUid || auth.currentUser?.uid || LOCAL_PROJECTS_UID;
+      const now = Date.now();
+      let promotedCount = 0;
+
+      const nidDraft = await loadStudioDraft<StoredNidDraft>('nid');
+      if (nidDraft && nidDraft.expiresAtMs > now && (nidDraft.data.front || nidDraft.data.back)) {
+        const d = nidDraft.data;
+        const frontSrc = d.front?.enhanced || d.front?.raw || '';
+        const backSrc = d.back?.enhanced || d.back?.raw || '';
+        const [syncFront, syncBack] = await Promise.all([
+          frontSrc ? compressForCloudSync(frontSrc, 310_000) : Promise.resolve(''),
+          backSrc ? compressForCloudSync(backSrc, 310_000) : Promise.resolve(''),
+        ]);
+        if (syncFront || syncBack) {
+          const id = d.savedId || `nid_${now}_${Math.random().toString(36).slice(2, 7)}`;
+          const job: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
+            id,
+            ownerId: targetUid,
+            title: (d.title || 'National ID Card').trim().slice(0, 140) || 'National ID Card',
+            scanType: 'nid',
+            colorMode: d.colorMode || colorMode,
+            pickupCode: d.pickupCode || makePickupCode(),
+            copies: Math.max(1, Math.min(50, Math.round(d.copies || 1))),
+            paperSize: 'A4',
+            language: 'ID Card',
+            extractedText: '',
+            exportMode: 'image',
+            fontSize: 12,
+            lineHeight: 1.4,
+            textAlign: 'left',
+            frontImageData: syncFront || syncBack,
+            backImageData: syncFront ? syncBack : '',
+            pageCount: 1,
+            printStatus: 'ready',
+            expiresAtMs: Math.min(nidDraft.expiresAtMs, now + TWO_HOURS_MS),
+          };
+          await upsertCachedScanLocally(targetUid, job as ScanJob);
+          await enqueuePendingSync(targetUid, job);
+          await clearStudioDraft('nid');
+          promotedCount += 1;
+        }
+      }
+
+      const docDraft = await loadStudioDraft<StoredDocumentDraft>('document');
+      if (
+        docDraft &&
+        docDraft.expiresAtMs > now &&
+        Array.isArray(docDraft.data.pages) &&
+        docDraft.data.pages.length > 0
+      ) {
+        const d = docDraft.data;
+        const draftPages = d.pages ?? [];
+        const compressedPages = await Promise.all(
+          draftPages.map(async (p) => {
+            const src =
+              p.pageSourceMode === 'regenerated' && p.regeneratedImage
+                ? p.regeneratedImage
+                : p.enhancedImage || p.rawImage || '';
+            const img = src ? await compressForCloudSync(src, 310_000) : '';
+            return {
+              imageData: img,
+              extractedText: p.extractedText || '',
+              language: (p.language || 'Auto-detected').slice(0, 60),
+            };
+          })
+        );
+        const validPages = compressedPages.filter((p) => Boolean(p.imageData));
+        if (validPages.length > 0) {
+          const first = validPages[0];
+          const combinedText = validPages
+            .map((p) => p.extractedText.trim())
+            .filter(Boolean)
+            .join('\n\n---\n\n')
+            .slice(0, 25000);
+          const id = d.savedId || `doc_${now}_${Math.random().toString(36).slice(2, 7)}`;
+          const job: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
+            id,
+            ownerId: targetUid,
+            title: (d.title || 'Scanned Document').trim().slice(0, 140) || 'Scanned Document',
+            scanType: 'document',
+            colorMode: d.colorMode || colorMode,
+            pickupCode: d.pickupCode || makePickupCode(),
+            copies: Math.max(1, Math.min(50, Math.round(d.copies || 1))),
+            paperSize: 'A4',
+            language: first.language || 'Auto-detected',
+            extractedText: validPages.length === 1 ? first.extractedText : combinedText,
+            exportMode: d.exportMode || 'image',
+            fontSize: Math.max(8, Math.min(24, Number(d.fontSize || 12))),
+            lineHeight: Math.max(1.0, Math.min(2.5, Number(d.lineHeight || 1.5))),
+            textAlign: d.textAlign || 'left',
+            frontImageData: first.imageData,
+            backImageData: '',
+            pageCount: validPages.length,
+            printStatus: 'ready',
+            expiresAtMs: Math.min(docDraft.expiresAtMs, now + TWO_HOURS_MS),
+          };
+          await upsertCachedScanLocally(targetUid, job as ScanJob, validPages);
+          await enqueuePendingSync(targetUid, job, validPages);
+          await clearStudioDraft('document');
+          promotedCount += 1;
+        }
+      }
+
+      if (promotedCount > 0) {
+        await refreshLocalProjects(targetUid);
+      }
+      return promotedCount;
+    },
+    [colorMode, refreshLocalProjects]
+  );
+
+  const ensureDraftsPromoted = useCallback(
+    async (preferredUid?: string | null): Promise<number> => {
+      if (promotionPromiseRef.current) {
+        await promotionPromiseRef.current;
+      }
+      const p = promoteDraftsToProjects(preferredUid);
+      promotionPromiseRef.current = p;
+      try {
+        return await p;
+      } finally {
+        if (promotionPromiseRef.current === p) {
+          promotionPromiseRef.current = null;
+        }
+      }
+    },
+    [promoteDraftsToProjects]
+  );
+
   const flushPendingSync = useCallback(async (uid: string) => {
-    if (!navigator.onLine) return;
+    if (!navigator.onLine || !uid || uid === LOCAL_PROJECTS_UID) return;
     const pending = await getPendingSyncEntries(uid);
     if (pending.length === 0) return;
 
     let syncedCount = 0;
     for (const entry of pending) {
       try {
-        await createScanJob(entry.job);
-        if (entry.pages && entry.pages.length > 1) {
-          await saveScanDocumentPages(uid, entry.job.id, entry.pages);
-        }
+        await upsertProjectJob(entry.job, entry.pages);
         await removePendingSyncEntry(uid, entry.job.id);
         syncedCount += 1;
       } catch {
@@ -89,19 +285,21 @@ function FizainScanWorkspace() {
       }
     }
     if (syncedCount > 0) {
-      setNotice(`Synced ${syncedCount} locally saved ${syncedCount === 1 ? 'scan' : 'scans'} back to your Google account.`);
+      setNotice(
+        `Synced ${syncedCount} ${syncedCount === 1 ? 'project' : 'projects'} to your Google account.`
+      );
     }
   }, []);
 
   useEffect(() => {
     saveWorkspaceState({
-      cameraOpen,
+      cameraOpen: false,
       colorMode,
-      colorSelected,
-      scanType,
-      editingJobId: editingJob?.id ?? null,
+      colorSelected: false,
+      scanType: null,
+      editingJobId: null,
     });
-  }, [cameraOpen, colorMode, colorSelected, scanType, editingJob?.id]);
+  }, [colorMode]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -111,6 +309,17 @@ function FizainScanWorkspace() {
       // Ignore storage failures
     }
   }, [darkMode]);
+
+  // Promote any scanned draft from before refresh immediately on mount
+  useEffect(() => {
+    void ensureDraftsPromoted(auth.currentUser?.uid ?? LOCAL_PROJECTS_UID).then((count) => {
+      if (count > 0) {
+        setNotice(
+          `Saved ${count} scanned ${count === 1 ? 'document' : 'documents'} to Projects (kept for 2 hours).`
+        );
+      }
+    });
+  }, [ensureDraftsPromoted]);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (currentUser) => {
@@ -122,72 +331,75 @@ function FizainScanWorkspace() {
             defaultColorMode: colorMode,
             darkMode,
           });
-          if (!initialWorkspaceRef.current?.colorSelected) {
-            setColorMode(profile.defaultColorMode);
-          }
+          setColorMode(profile.defaultColorMode);
           setDarkMode(profile.darkMode);
         } catch {
-          // Offline / network error during profile sync — keep local preferences & scans intact
+          // Offline / network error during profile sync — keep local preferences & projects intact
         }
-      } else {
-        setScans([]);
       }
     });
     return () => unsub();
   }, []);
 
+  // Load & subscribe projects (authenticated user -> Firestore + local cache; signed out -> local 2h Projects)
   useEffect(() => {
-    if (!authReady || !user) return;
+    if (!authReady) return;
     let active = true;
+
+    if (!user) {
+      setScansLoading(true);
+      void ensureDraftsPromoted(LOCAL_PROJECTS_UID)
+        .then(() => refreshLocalProjects(LOCAL_PROJECTS_UID))
+        .finally(() => {
+          if (active) setScansLoading(false);
+        });
+      return () => {
+        active = false;
+      };
+    }
+
     setScansLoading(true);
-
-    // Immediately show locally cached / pending 2h scans while Firestore connects or if offline
-    void Promise.all([loadCachedScansLocally(user.uid), getPendingSyncEntries(user.uid)]).then(
-      ([cached, pending]) => {
-        if (!active) return;
-        const now = Date.now();
-        const combined = [...cached, ...pending.map((p) => p.job as ScanJob)].filter(
-          (item) => item.expiresAtMs > now
-        );
-        if (combined.length > 0) {
-          void mergeWithLocalFallback(user.uid, combined);
-          setScansLoading(false);
-        }
-      }
-    );
-
-    void flushPendingSync(user.uid);
+    let unsubFirestore: (() => void) | null = null;
     const onOnline = () => {
       void flushPendingSync(user.uid);
     };
     window.addEventListener('online', onOnline);
 
-    const unsub = subscribeUserScans(
-      user.uid,
-      (items) => {
-        if (!active) return;
-        void mergeWithLocalFallback(user.uid, items);
-        setScansLoading(false);
-      },
-      (err) => {
-        if (!active) return;
-        setScansLoading(false);
-        void loadCachedScansLocally(user.uid).then((cached) => {
+    void (async () => {
+      await ensureDraftsPromoted(user.uid);
+      await claimLocalProjectsForUser(user.uid);
+      if (!active) return;
+
+      await refreshLocalProjects(user.uid);
+      if (!active) return;
+
+      void flushPendingSync(user.uid);
+
+      unsubFirestore = subscribeUserScans(
+        user.uid,
+        (items) => {
           if (!active) return;
-          void mergeWithLocalFallback(user.uid, cached);
-        });
-        setNotice('Network error — keeping your scans saved locally for 2 hours.');
-        if (err.message.includes('PERMISSION_DENIED')) {
-          setAuthError(err.message);
+          void mergeWithLocalFallback(user.uid, items);
+          setScansLoading(false);
+        },
+        (err) => {
+          if (!active) return;
+          setScansLoading(false);
+          void refreshLocalProjects(user.uid);
+          setNotice('Network error — keeping your projects saved locally for 2 hours.');
+          if (err.message.includes('PERMISSION_DENIED')) {
+            setAuthError(err.message);
+          }
         }
-      }
-    );
+      );
+    })();
+
     return () => {
       active = false;
       window.removeEventListener('online', onOnline);
-      unsub();
+      if (unsubFirestore) unsubFirestore();
     };
-  }, [authReady, user, flushPendingSync, mergeWithLocalFallback]);
+  }, [authReady, user, ensureDraftsPromoted, flushPendingSync, mergeWithLocalFallback, refreshLocalProjects]);
 
   const handleToggleDarkMode = () => {
     const next = !darkMode;
@@ -233,9 +445,35 @@ function FizainScanWorkspace() {
     }
   };
 
+  const handleCloseCamera = async () => {
+    const targetUid = user?.uid ?? LOCAL_PROJECTS_UID;
+    const count = await ensureDraftsPromoted(targetUid);
+    if (count > 0 && user) {
+      void flushPendingSync(user.uid);
+    }
+    setEditingJob(null);
+    setScanType(null);
+    setColorSelected(false);
+    setCameraOpen(false);
+  };
+
+  const openFreshCameraOptions = async () => {
+    const targetUid = user?.uid ?? LOCAL_PROJECTS_UID;
+    await ensureDraftsPromoted(targetUid);
+    await Promise.all([clearStudioDraft('nid'), clearStudioDraft('document')]);
+    setEditingJob(null);
+    setScanType(null);
+    setColorSelected(false);
+    setCameraOpen(true);
+  };
+
   const handleCameraIconClick = async () => {
     setNotice(null);
     setAuthError(null);
+    if (cameraOpen) {
+      await handleCloseCamera();
+      return;
+    }
     if (!user) {
       try {
         await signInWithGoogle();
@@ -245,10 +483,8 @@ function FizainScanWorkspace() {
           setAuthError(msg);
         }
       }
-      setCameraOpen(true);
-      return;
     }
-    setCameraOpen((prev) => !prev);
+    await openFreshCameraOptions();
   };
 
   const handleColorPick = (mode: ColorMode) => {
@@ -260,12 +496,15 @@ function FizainScanWorkspace() {
   };
 
   const handleEditJob = (job: ScanJob) => {
+    void clearStudioDraft(job.scanType);
     setEditingJob(job);
     setColorMode(job.colorMode);
     setColorSelected(true);
-    setScanType(job.language.startsWith('Passport') ? 'passport' : job.scanType);
+    setScanType(job.scanType);
     setCameraOpen(true);
   };
+
+  const activeUid = user?.uid ?? LOCAL_PROJECTS_UID;
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors">
@@ -399,7 +638,7 @@ function FizainScanWorkspace() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setCameraOpen(false)}
+                    onClick={() => void handleCloseCamera()}
                     aria-label="Close scanner options"
                     className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                   >
@@ -432,8 +671,8 @@ function FizainScanWorkspace() {
                 </div>
               </section>
             ) : !scanType ? (
-              /* Step 2: Choose NID, Document, or Passport Image */
-              <section className="max-w-3xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5">
+              /* Step 2: Choose NID or Document */
+              <section className="max-w-xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5">
                 <div className="flex items-center justify-between">
                   <div>
                     <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100">
@@ -452,10 +691,12 @@ function FizainScanWorkspace() {
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <button
                     type="button"
-                    onClick={() => setScanType('nid')}
+                    onClick={() => {
+                      void clearStudioDraft('nid').then(() => setScanType('nid'));
+                    }}
                     className="p-5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-2 cursor-pointer"
                   >
                     <CreditCard className="w-5 h-5 text-blue-600 dark:text-blue-400" />
@@ -469,7 +710,9 @@ function FizainScanWorkspace() {
 
                   <button
                     type="button"
-                    onClick={() => setScanType('document')}
+                    onClick={() => {
+                      void clearStudioDraft('document').then(() => setScanType('document'));
+                    }}
                     className="p-5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-2 cursor-pointer"
                   >
                     <FileText className="w-5 h-5 text-blue-600 dark:text-blue-400" />
@@ -480,32 +723,20 @@ function FizainScanWorkspace() {
                       Clean background, preserve exact text in any language, edit & export A4 PDF.
                     </p>
                   </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setScanType('passport')}
-                    className="p-5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-2 cursor-pointer"
-                  >
-                    <User className="w-5 h-5 text-blue-600 dark:text-blue-400" />
-                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      Passport Image
-                    </p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Sky Blue, Blue, or White studio background, 1.77 × 2.17 in portrait & A4 copies.
-                    </p>
-                  </button>
                 </div>
               </section>
             ) : (
-              /* Active Scanner Workspace */
+              /* Active Scanner / Project Workspace */
               <div className="space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-xl">
                     <button
                       type="button"
                       onClick={() => {
-                        setScanType('nid');
-                        setEditingJob(null);
+                        void clearStudioDraft('nid').then(() => {
+                          setEditingJob(null);
+                          setScanType('nid');
+                        });
                       }}
                       className={`min-h-[40px] px-4 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer ${
                         scanType === 'nid'
@@ -519,8 +750,10 @@ function FizainScanWorkspace() {
                     <button
                       type="button"
                       onClick={() => {
-                        setScanType('document');
-                        setEditingJob(null);
+                        void clearStudioDraft('document').then(() => {
+                          setEditingJob(null);
+                          setScanType('document');
+                        });
                       }}
                       className={`min-h-[40px] px-4 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer ${
                         scanType === 'document'
@@ -531,55 +764,38 @@ function FizainScanWorkspace() {
                       <FileText className="w-3.5 h-3.5" />
                       <span>Document</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setScanType('passport');
-                        setEditingJob(null);
-                      }}
-                      className={`min-h-[40px] px-4 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer ${
-                        scanType === 'passport'
-                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                          : 'text-slate-600 dark:text-slate-400'
-                      }`}
-                    >
-                      <User className="w-3.5 h-3.5" />
-                      <span>Passport Image</span>
-                    </button>
                   </div>
 
                   <div className="flex items-center gap-2">
-                    {scanType !== 'passport' && (
-                      <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-xl">
-                        <button
-                          type="button"
-                          onClick={() => handleColorPick('color')}
-                          className={`min-h-[36px] px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                            colorMode === 'color'
-                              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                              : 'text-slate-600 dark:text-slate-400'
-                          }`}
-                        >
-                          Color
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleColorPick('bw')}
-                          className={`min-h-[36px] px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                            colorMode === 'bw'
-                              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                              : 'text-slate-600 dark:text-slate-400'
-                          }`}
-                        >
-                          Black & White
-                        </button>
-                      </div>
-                    )}
+                    <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-xl">
+                      <button
+                        type="button"
+                        onClick={() => handleColorPick('color')}
+                        className={`min-h-[36px] px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                          colorMode === 'color'
+                            ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        Color
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleColorPick('bw')}
+                        className={`min-h-[36px] px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                          colorMode === 'bw'
+                            ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        Black & White
+                      </button>
+                    </div>
 
                     <button
                       type="button"
-                      onClick={() => setCameraOpen(false)}
-                      aria-label="Close scanner"
+                      onClick={() => void handleCloseCamera()}
+                      aria-label="Close scanner and save to Projects"
                       className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                     >
                       <X className="w-4 h-4" />
@@ -595,26 +811,15 @@ function FizainScanWorkspace() {
                     onColorModeChange={handleColorPick}
                     editingJob={editingJob}
                     onClearEditing={() => setEditingJob(null)}
-                    onExitScanner={() => setScanType(null)}
-                    onSaved={(_id, code) =>
-                      setNotice(`NID saved to your Google account (Ref ${code}) · Synced across devices for 2 hours.`)
-                    }
-                    onOfflineSaved={(job) => {
-                      if (user) void mergeWithLocalFallback(user.uid, scans.concat(job));
+                    onExitScanner={() => {
+                      setEditingJob(null);
+                      setScanType(null);
                     }}
-                  />
-                ) : scanType === 'passport' ? (
-                  <PassportStudio
-                    user={user}
-                    onRequestLogin={handleLoginClick}
-                    editingJob={editingJob}
-                    onClearEditing={() => setEditingJob(null)}
-                    onExitScanner={() => setScanType(null)}
                     onSaved={(_id, code) =>
-                      setNotice(`Passport sheet saved to your Google account (Ref ${code}) · Synced across devices for 2 hours.`)
+                      setNotice(`NID project saved (Ref ${code}) · Synced across devices for 2 hours.`)
                     }
-                    onOfflineSaved={(job) => {
-                      if (user) void mergeWithLocalFallback(user.uid, scans.concat(job));
+                    onOfflineSaved={() => {
+                      void refreshLocalProjects(activeUid);
                     }}
                   />
                 ) : (
@@ -625,12 +830,15 @@ function FizainScanWorkspace() {
                     onColorModeChange={handleColorPick}
                     editingJob={editingJob}
                     onClearEditing={() => setEditingJob(null)}
-                    onExitScanner={() => setScanType(null)}
+                    onExitScanner={() => {
+                      setEditingJob(null);
+                      setScanType(null);
+                    }}
                     onSaved={(_id, code) =>
-                      setNotice(`Document saved to your Google account (Ref ${code}) · Synced across devices for 2 hours.`)
+                      setNotice(`Document project saved (Ref ${code}) · Synced across devices for 2 hours.`)
                     }
-                    onOfflineSaved={(job) => {
-                      if (user) void mergeWithLocalFallback(user.uid, scans.concat(job));
+                    onOfflineSaved={() => {
+                      void refreshLocalProjects(activeUid);
                     }}
                   />
                 )}
@@ -639,19 +847,21 @@ function FizainScanWorkspace() {
           </div>
         ) : null}
 
-        {/* Synced 2-Hour Scans Queue (shown when signed in) */}
-        {user && (scans.length > 0 || !cameraOpen) && (
+        {/* Saved 2-Hour Projects (appears after refreshing scans or signing in) */}
+        {(user || scans.length > 0) && (scans.length > 0 || !cameraOpen) && (
           <SyncQueuePanel
-            uid={user.uid}
+            uid={activeUid}
+            isSignedIn={Boolean(user)}
             scans={scans}
             loading={scansLoading}
             onEditJob={handleEditJob}
-            onStartNewScan={() => setCameraOpen(true)}
+            onStartNewScan={() => void openFreshCameraOptions()}
+            onProjectsChanged={() => void refreshLocalProjects(activeUid)}
           />
         )}
 
-        {/* Minimalist Empty Canvas when camera is closed and signed out */}
-        {!cameraOpen && !user && (
+        {/* Minimalist Empty Canvas when camera is closed, signed out, and no projects */}
+        {!cameraOpen && !user && scans.length === 0 && (
           <div className="min-h-[55vh] flex flex-col items-center justify-center text-center gap-3">
             <button
               type="button"

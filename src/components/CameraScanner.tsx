@@ -1,13 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, Eye, EyeOff, RefreshCw, Sparkles, Upload, X } from 'lucide-react';
-import type { LiveVisionResponse, PassportBgColor, WorkspaceMode } from '../types';
+import type { LiveVisionResponse, WorkspaceMode } from '../types';
 import { fileToDataUrl, loadImageElement } from '../lib/imageProcessor';
-import {
-  checkPassportPoseFromRgba,
-  PASSPORT_ASPECT,
-  PASSPORT_BG_PALETTE,
-  resolvePromptPaletteFallback,
-} from '../lib/passportProcessor';
 import {
   computeSharpnessScore,
   detectDocumentQuad,
@@ -26,8 +20,6 @@ export interface LiveCaptureMeta {
 interface CameraScannerProps {
   mode: WorkspaceMode;
   label: string;
-  passportBg?: PassportBgColor;
-  passportPrompt?: string;
   onCapture: (dataUrl: string, detectedQuad: QuadPoints | null, liveMeta?: LiveCaptureMeta) => void;
   onCancel?: () => void;
   getAuthToken?: () => Promise<string | null>;
@@ -76,8 +68,6 @@ function maxCornerMove(a: QuadPoints, b: QuadPoints): number {
 export function CameraScanner({
   mode,
   label,
-  passportBg = 'skyblue',
-  passportPrompt,
   onCapture,
   onCancel,
   getAuthToken,
@@ -100,9 +90,7 @@ export function CameraScanner({
   const aiStatusRef = useRef<{ isDocument: boolean; poseReady: boolean; guidance: string; at: number } | null>(null);
   const liveMetaRef = useRef<LiveCaptureMeta>({});
 
-  const [facingMode, setFacingMode] = useState<'environment' | 'user'>(() =>
-    mode === 'passport' ? 'environment' : 'environment'
-  );
+  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
@@ -292,34 +280,6 @@ export function CameraScanner({
     return { sx, sy, sw, sh, cw: cRect.width, ch: cRect.height };
   }, []);
 
-  const getCenteredPassportViewportQuad = useCallback((): QuadPoints | null => {
-    const container = containerRef.current;
-    if (!container) return null;
-    const cRect = container.getBoundingClientRect();
-    if (cRect.width < 20 || cRect.height < 20) return null;
-
-    const maxH = cRect.height * 0.78;
-    const maxW = cRect.width * 0.84;
-    let frameH = maxH;
-    let frameW = frameH * PASSPORT_ASPECT;
-    if (frameW > maxW) {
-      frameW = maxW;
-      frameH = frameW / PASSPORT_ASPECT;
-    }
-
-    const nx0 = (cRect.width - frameW) / (2 * cRect.width);
-    const ny0 = (cRect.height - frameH) / (2 * cRect.height);
-    const nx1 = nx0 + frameW / cRect.width;
-    const ny1 = ny0 + frameH / cRect.height;
-
-    return [
-      { x: nx0, y: ny0 },
-      { x: nx1, y: ny0 },
-      { x: nx1, y: ny1 },
-      { x: nx0, y: ny1 },
-    ];
-  }, []);
-
   const mapViewportQuadToSensorQuad = useCallback(
     (vpQuad: QuadPoints, sensorW: number, sensorH: number): QuadPoints => {
       const container = containerRef.current;
@@ -415,11 +375,8 @@ export function CameraScanner({
           photoH = vH;
         }
 
-        const effectiveViewportQuad =
-          detectedViewportQuad ?? (mode === 'passport' ? getCenteredPassportViewportQuad() : null);
-
-        const sensorQuad = effectiveViewportQuad
-          ? mapViewportQuadToSensorQuad(effectiveViewportQuad, photoW, photoH)
+        const sensorQuad = detectedViewportQuad
+          ? mapViewportQuadToSensorQuad(detectedViewportQuad, photoW, photoH)
           : null;
 
         const meta = { ...liveMetaRef.current };
@@ -432,9 +389,7 @@ export function CameraScanner({
     [
       cameraActive,
       disabled,
-      getCenteredPassportViewportQuad,
       mapViewportQuadToSensorQuad,
-      mode,
       onCapture,
       stopStream,
     ]
@@ -518,51 +473,6 @@ export function CameraScanner({
 
       const freshAiStatus =
         aiStatusRef.current && Date.now() - aiStatusRef.current.at < 3200 ? aiStatusRef.current : null;
-
-      if (mode === 'passport') {
-        const passportQuad = getCenteredPassportViewportQuad();
-        targetQuadRef.current = passportQuad;
-
-        const sharpness = computeSharpnessScore(rgba, pw, ph, passportQuad);
-        const pose = checkPassportPoseFromRgba(rgba, pw, ph, passportQuad);
-        const isBlurryOrMoving = sharpness < 13.5 || motionMad > 13.5;
-
-        if (isBlurryOrMoving) {
-          stableTicksRef.current = 0;
-          setAlignState('blurry');
-          setLiveGuidance(motionMad > 13.5 ? 'Hand moving — hold steady' : 'Camera blurred — focusing...');
-          return;
-        }
-
-        // Fuse Gemini human pose critique when available
-        const aiBlocksPose =
-          freshAiStatus && (!freshAiStatus.isDocument || !freshAiStatus.poseReady);
-
-        if (!pose.poseOk || aiBlocksPose) {
-          stableTicksRef.current = 0;
-          setAlignState('aligning');
-          setLiveGuidance(
-            (aiBlocksPose && freshAiStatus?.guidance) || pose.hint
-          );
-          return;
-        }
-
-        if (autoCapture) {
-          stableTicksRef.current += 1;
-          if (stableTicksRef.current >= 3) {
-            setAlignState('locked');
-            setLiveGuidance('Perfect pose — capturing studio photo!');
-            void captureHighResPhoto(passportQuad);
-          } else {
-            setAlignState('aligning');
-            setLiveGuidance('Perfect pose — hold steady...');
-          }
-        } else {
-          setAlignState('aligning');
-          setLiveGuidance('Pose centered — tap Capture Scan');
-        }
-        return;
-      }
 
       // Document & NID Corner + Sharpness Intelligence
       const localQuad = detectDocumentQuad(rgba, pw, ph);
@@ -652,9 +562,7 @@ export function CameraScanner({
     cameraActive,
     captureHighResPhoto,
     disabled,
-    getCenteredPassportViewportQuad,
     getVisibleSourceRegion,
-    mode,
   ]);
 
   // 3) Fast sequential Gemini Live Scan loop (human-like scene, pose, blur & tight edge intelligence)
@@ -814,45 +722,27 @@ export function CameraScanner({
               ? 'Capturing full-resolution frame...'
               : liveGuidance
                 ? liveGuidance
-                : mode === 'passport'
-                  ? `1.77 × 2.17 in Pose Auto-Capture · ${resolvePromptPaletteFallback(passportPrompt, passportBg).label} BG`
-                  : liveQuad
-                    ? alignState === 'locked'
-                      ? 'Corners locked · Ready'
-                      : 'Corners detected — hold steady...'
-                    : mode === 'nid'
-                      ? 'Align NID inside frame (rotate phone any way)'
-                      : 'Searching white paper / card corners...'}
+                : liveQuad
+                  ? alignState === 'locked'
+                    ? 'Corners locked · Ready'
+                    : 'Corners detected — hold steady...'
+                  : mode === 'nid'
+                    ? 'Align NID inside frame (rotate phone any way)'
+                    : 'Searching white paper / card corners...'}
             {resolutionLabel ? ` · ${resolutionLabel}` : ''}
           </p>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          {mode === 'passport' ? (
-            <span className="min-h-[36px] px-2.5 py-1.5 text-xs font-medium rounded-lg border border-white/20 bg-white/10 text-white inline-flex items-center gap-1.5 whitespace-nowrap">
-              <span
-                className="w-3 h-3 rounded-xs border border-white/60 shrink-0"
-                style={{
-                  backgroundColor: passportPrompt?.trim()
-                    ? `rgb(${resolvePromptPaletteFallback(passportPrompt, passportBg).centerRgb.join(',')})`
-                    : PASSPORT_BG_PALETTE[passportBg].hex,
-                }}
-              />
-              <span className="max-w-[96px] truncate">
-                {resolvePromptPaletteFallback(passportPrompt, passportBg).label}
-              </span>
-            </span>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setShowLiveText((prev) => !prev)}
-              title={showLiveText ? 'Hide live text' : 'Show live text'}
-              className="min-h-[40px] px-2.5 py-1.5 text-xs font-medium rounded-lg border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
-            >
-              {showLiveText ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-              <span className="hidden sm:inline">Live Text</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setShowLiveText((prev) => !prev)}
+            title={showLiveText ? 'Hide live text' : 'Show live text'}
+            className="min-h-[40px] px-2.5 py-1.5 text-xs font-medium rounded-lg border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+          >
+            {showLiveText ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+            <span className="hidden sm:inline">Live Text</span>
+          </button>
 
           <button
             type="button"
@@ -911,69 +801,41 @@ export function CameraScanner({
               <polygon
                 points={polyPoints}
                 fill={
-                  mode === 'passport'
-                    ? 'transparent'
-                    : alignState === 'locked'
-                      ? 'rgba(16, 185, 129, 0.08)'
-                      : alignState === 'blurry'
-                        ? 'rgba(245, 158, 11, 0.08)'
-                        : 'rgba(59, 130, 246, 0.06)'
+                  alignState === 'locked'
+                    ? 'rgba(16, 185, 129, 0.08)'
+                    : alignState === 'blurry'
+                      ? 'rgba(245, 158, 11, 0.08)'
+                      : 'rgba(59, 130, 246, 0.06)'
                 }
                 stroke={
                   alignState === 'locked'
                     ? '#10b981'
                     : alignState === 'blurry'
                       ? '#f59e0b'
-                      : mode === 'passport'
-                        ? '#ffffff'
-                        : '#60a5fa'
+                      : '#60a5fa'
                 }
-                strokeWidth={mode === 'passport' ? '2.5' : '3'}
+                strokeWidth="3"
                 vectorEffect="non-scaling-stroke"
               />
             </svg>
-            {mode !== 'passport' &&
-              liveQuad.map((pt, idx) => (
-                <div
-                  key={idx}
-                  style={{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }}
-                  className={`absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full border-2 border-white shadow-md ${
-                    alignState === 'locked'
-                      ? 'bg-emerald-500'
-                      : alignState === 'blurry'
-                        ? 'bg-amber-500'
-                        : 'bg-blue-500'
-                  }`}
-                />
-              ))}
-
-            {/* Clean Pro Framing Guides for 1.77 × 2.17 in Passport Crop (no unreal silhouette placeholder) */}
-            {mode === 'passport' && (
+            {liveQuad.map((pt, idx) => (
               <div
-                style={{
-                  left: `${liveQuad[0].x * 100}%`,
-                  top: `${liveQuad[0].y * 100}%`,
-                  width: `${(liveQuad[1].x - liveQuad[0].x) * 100}%`,
-                  height: `${(liveQuad[3].y - liveQuad[0].y) * 100}%`,
-                }}
-                className="absolute flex flex-col items-center justify-between p-2.5"
-              >
-                <span className="text-[11px] font-medium text-white/95 bg-black/55 px-2.5 py-0.5 rounded">
-                  1.77 × 2.17 in · Head &amp; Shoulders
-                </span>
-                <div className="w-full flex-1 relative my-1">
-                  <span className="absolute top-0 left-0 w-5 h-5 border-t-2 border-l-2 border-white/90" />
-                  <span className="absolute top-0 right-0 w-5 h-5 border-t-2 border-r-2 border-white/90" />
-                  <span className="absolute bottom-0 left-0 w-5 h-5 border-b-2 border-l-2 border-white/90" />
-                  <span className="absolute bottom-0 right-0 w-5 h-5 border-b-2 border-r-2 border-white/90" />
-                </div>
-              </div>
-            )}
+                key={idx}
+                style={{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }}
+                className={`absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full border-2 border-white shadow-md ${
+                  alignState === 'locked'
+                    ? 'bg-emerald-500'
+                    : alignState === 'blurry'
+                      ? 'bg-amber-500'
+                      : 'bg-blue-500'
+                }`}
+              />
+            ))}
           </div>
         )}
 
         {/* Framing Hint: Natural horizontal NID guide in any phone orientation, Portrait A4 Guide for Document */}
-        {cameraActive && !liveQuad && mode !== 'passport' && (
+        {cameraActive && !liveQuad && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-5">
             {mode === 'nid' ? (
               <div

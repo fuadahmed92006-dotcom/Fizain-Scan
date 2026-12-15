@@ -28,9 +28,13 @@ import type { ColorMode, ScanDocumentPage, ScanJob, UserProfile } from '../types
 import {
   cacheScanPagesLocally,
   cacheScansLocally,
+  getPendingSyncPages,
+  LOCAL_PROJECTS_UID,
   loadCachedScanPagesLocally,
+  markCachedScanPrintedLocally,
   removeCachedScanLocally,
   removePendingSyncEntry,
+  TWO_HOURS_MS,
 } from './localDraftStore';
 
 const app = initializeApp(firebaseConfig);
@@ -284,7 +288,61 @@ export async function updateScanJobFields(
   }
 }
 
+export async function upsertProjectJob(
+  job: Omit<ScanJob, 'createdAt' | 'updatedAt'>,
+  pages?: Array<{ imageData: string; extractedText: string; language: string }>
+): Promise<void> {
+  if (!job.ownerId || job.ownerId === LOCAL_PROJECTS_UID) return;
+  const now = Date.now();
+  const boundedJob: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
+    ...job,
+    expiresAtMs: Math.max(now + 5000, Math.min(job.expiresAtMs, now + TWO_HOURS_MS)),
+  };
+  const docRef = doc(db, `users/${boundedJob.ownerId}/scans`, boundedJob.id);
+  const existingSnap = await getDoc(docRef);
+
+  if (!existingSnap.exists()) {
+    await createScanJob(boundedJob);
+    if (pages && pages.length > 1) {
+      await saveScanDocumentPages(boundedJob.ownerId, boundedJob.id, pages);
+    }
+    return;
+  }
+
+  const existingData = existingSnap.data() as Partial<ScanJob>;
+  if (boundedJob.scanType === 'nid' && !existingData.backImageData && boundedJob.backImageData) {
+    await deleteDoc(docRef);
+    await createScanJob(boundedJob);
+    return;
+  }
+
+  await updateScanJobFields(boundedJob.ownerId, boundedJob.id, {
+    title: boundedJob.title,
+    colorMode: boundedJob.colorMode,
+    copies: boundedJob.copies,
+    language: boundedJob.language,
+    extractedText: boundedJob.extractedText,
+    exportMode: boundedJob.exportMode,
+    fontSize: boundedJob.fontSize,
+    lineHeight: boundedJob.lineHeight,
+    textAlign: boundedJob.textAlign,
+    frontImageData: boundedJob.frontImageData,
+    pageCount: boundedJob.pageCount,
+  });
+
+  if (pages) {
+    await saveScanDocumentPages(boundedJob.ownerId, boundedJob.id, pages);
+  }
+}
+
 export async function getScanDocumentPages(uid: string, scanId: string): Promise<ScanDocumentPage[]> {
+  if (uid === LOCAL_PROJECTS_UID) {
+    const cached = await loadCachedScanPagesLocally(uid, scanId);
+    if (cached && cached.length > 0) return cached;
+    const pending = await getPendingSyncPages(uid, scanId);
+    return pending ?? [];
+  }
+
   const path = `users/${uid}/scans/${scanId}/pages`;
   try {
     const q = query(collection(db, path), where('ownerId', '==', uid), limit(30));
@@ -293,12 +351,20 @@ export async function getScanDocumentPages(uid: string, scanId: string): Promise
     items.sort((a, b) => a.pageIndex - b.pageIndex);
     if (items.length > 0) {
       void cacheScanPagesLocally(uid, scanId, items);
+      return items;
     }
-    return items;
+    const cached = await loadCachedScanPagesLocally(uid, scanId);
+    if (cached && cached.length > 0) return cached;
+    const pending = await getPendingSyncPages(uid, scanId);
+    return pending ?? [];
   } catch (error) {
     const cached = await loadCachedScanPagesLocally(uid, scanId);
     if (cached && cached.length > 0) {
       return cached;
+    }
+    const pending = await getPendingSyncPages(uid, scanId);
+    if (pending && pending.length > 0) {
+      return pending;
     }
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -352,6 +418,9 @@ export async function saveScanDocumentPages(
 }
 
 export async function markScanAsPrinted(uid: string, scanId: string): Promise<void> {
+  await markCachedScanPrintedLocally(uid, scanId);
+  if (uid === LOCAL_PROJECTS_UID) return;
+
   const path = `users/${uid}/scans/${scanId}`;
   try {
     await updateDoc(doc(db, `users/${uid}/scans`, scanId), {
@@ -364,10 +433,14 @@ export async function markScanAsPrinted(uid: string, scanId: string): Promise<vo
 }
 
 export async function deleteScanJob(uid: string, scanId: string): Promise<void> {
-  const path = `users/${uid}/scans/${scanId}`;
-  const pagesPath = `${path}/pages`;
   await removeCachedScanLocally(uid, scanId);
   await removePendingSyncEntry(uid, scanId);
+  await removeCachedScanLocally(LOCAL_PROJECTS_UID, scanId);
+  await removePendingSyncEntry(LOCAL_PROJECTS_UID, scanId);
+  if (uid === LOCAL_PROJECTS_UID) return;
+
+  const path = `users/${uid}/scans/${scanId}`;
+  const pagesPath = `${path}/pages`;
   try {
     const pagesSnap = await getDocs(query(collection(db, pagesPath), where('ownerId', '==', uid), limit(50)));
     if (!pagesSnap.empty) {
