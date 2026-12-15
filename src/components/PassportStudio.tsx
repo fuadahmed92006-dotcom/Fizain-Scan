@@ -82,7 +82,8 @@ export function PassportStudio({
   const [colorMode, setColorMode] = useState<ColorMode>('color');
   const [zoom, setZoom] = useState(1.0);
   const [offsetY, setOffsetY] = useState(0);
-  const [detailStrength, setDetailStrength] = useState(0.38);
+  const [detailStrength, setDetailStrength] = useState(0.36);
+  const [retouchStrength, setRetouchStrength] = useState(0.55);
   const [brightnessOffset, setBrightnessOffset] = useState(0);
 
   const [previewTab, setPreviewTab] = useState<'a4' | 'single'>('a4');
@@ -134,6 +135,7 @@ export function PassportStudio({
         zoom,
         offsetY,
         detailStrength,
+        retouchStrength,
         brightnessOffset,
         colorMode,
       });
@@ -158,6 +160,7 @@ export function PassportStudio({
     offsetY,
     quad,
     rawImage,
+    retouchStrength,
     zoom,
   ]);
 
@@ -179,7 +182,7 @@ export function PassportStudio({
         const analysisSource = srcQuad ? await cropQuadToDataUrl(srcUrl, srcQuad) : srcUrl;
         const payloadImage = await compressForCloudSync(analysisSource, 900_000);
         const controller = new AbortController();
-        const timer = window.setTimeout(() => controller.abort(), 8500);
+        const timer = window.setTimeout(() => controller.abort(), 15000);
         const token = await user.getIdToken();
         const mimeMatch = payloadImage.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
         const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
@@ -237,6 +240,7 @@ export function PassportStudio({
         zoom,
         offsetY,
         detailStrength,
+        retouchStrength,
         brightnessOffset,
         colorMode,
       });
@@ -589,8 +593,27 @@ export function PassportStudio({
             <div className="space-y-1">
               <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">
                 <span className="inline-flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Studio Retouch
+                </span>
+                <span className="font-mono tabular-nums">{Math.round(retouchStrength * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={retouchStrength}
+                onChange={(e) => setRetouchStrength(Number(e.target.value))}
+                className="w-full accent-blue-600 cursor-pointer"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
                   <SlidersHorizontal className="w-3.5 h-3.5" />
-                  Studio Detail
+                  Eye &amp; Hair Detail
                 </span>
                 <span className="font-mono tabular-nums">{Math.round(detailStrength * 100)}%</span>
               </div>
@@ -607,7 +630,7 @@ export function PassportStudio({
 
             <div className="space-y-1">
               <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">
-                <span>Studio Brightness</span>
+                <span>Studio Lighting</span>
                 <span className="font-mono tabular-nums">
                   {brightnessOffset > 0 ? `+${brightnessOffset}` : brightnessOffset}
                 </span>

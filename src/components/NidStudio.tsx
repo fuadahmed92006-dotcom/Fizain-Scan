@@ -225,9 +225,25 @@ export function NidStudio({
       if (user) {
         void (async () => {
           try {
-            const payloadImage = await compressForCloudSync(quad ? enhanced : rawDataUrl, 1_200_000);
+            setStatusMessage(
+              side === 'front'
+                ? 'Front captured · checking orientation...'
+                : 'Back captured · verifying upright orientation...'
+            );
+            const aiColorSource = quad
+              ? await processAndEnhanceScan(rawDataUrl, {
+                  quad,
+                  boundingBox: fullBox,
+                  rotationDegrees: 0,
+                  colorMode: 'color',
+                  scanType: 'nid',
+                  contrast: 1.08,
+                  brightness: 4,
+                })
+              : rawDataUrl;
+            const payloadImage = await compressForCloudSync(aiColorSource, 1_200_000);
             const controller = new AbortController();
-            const timer = window.setTimeout(() => controller.abort(), 8000);
+            const timer = window.setTimeout(() => controller.abort(), 15000);
             const token = await user.getIdToken();
             const mimeMatch = payloadImage.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
             const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
@@ -289,6 +305,11 @@ export function NidStudio({
                 if (side === 'front') setFront(updated);
                 else setBack(updated);
               }
+              setStatusMessage(
+                side === 'front'
+                  ? 'Front aligned upright. Scan back side next.'
+                  : 'Front & back aligned upright on A4.'
+              );
             }
           } catch {
             // Keep instant local crop
@@ -559,16 +580,16 @@ export function NidStudio({
             </div>
 
             <div className="bg-slate-100 dark:bg-slate-950 rounded-xl p-4 sm:p-6 flex justify-center">
-              <div className="w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 flex flex-col items-center justify-center gap-[4.7%]">
+              <div className="w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 flex flex-col items-center justify-start pt-[23.8%] gap-[4.7%]">
                 {front ? (
                   <img
                     src={front.enhanced}
                     alt="NID Front"
                     referrerPolicy="no-referrer"
-                    className="w-[70%] aspect-[1.586/1] object-fill bg-white"
+                    className="w-[42.9%] aspect-[1.586/1] object-fill bg-white"
                   />
                 ) : (
-                  <div className="w-[70%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1">
+                  <div className="w-[42.9%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1">
                     Front pending
                   </div>
                 )}
@@ -578,10 +599,10 @@ export function NidStudio({
                     src={back.enhanced}
                     alt="NID Back"
                     referrerPolicy="no-referrer"
-                    className="w-[70%] aspect-[1.586/1] object-fill bg-white"
+                    className="w-[42.9%] aspect-[1.586/1] object-fill bg-white"
                   />
                 ) : (
-                  <div className="w-[70%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1">
+                  <div className="w-[42.9%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1">
                     Back pending
                   </div>
                 )}

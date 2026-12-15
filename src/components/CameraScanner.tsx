@@ -941,23 +941,22 @@ export function CameraScanner({
                 vectorEffect="non-scaling-stroke"
               />
             </svg>
-            {liveQuad.map((pt, idx) => (
-              <div
-                key={idx}
-                style={{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }}
-                className={`absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full border-2 border-white shadow-md ${
-                  alignState === 'locked'
-                    ? 'bg-emerald-500'
-                    : alignState === 'blurry'
-                      ? 'bg-amber-500'
-                      : mode === 'passport'
-                        ? 'bg-blue-600'
+            {mode !== 'passport' &&
+              liveQuad.map((pt, idx) => (
+                <div
+                  key={idx}
+                  style={{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }}
+                  className={`absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full border-2 border-white shadow-md ${
+                    alignState === 'locked'
+                      ? 'bg-emerald-500'
+                      : alignState === 'blurry'
+                        ? 'bg-amber-500'
                         : 'bg-blue-500'
-                }`}
-              />
-            ))}
+                  }`}
+                />
+              ))}
 
-            {/* Biometric Head & Shoulders Guide inside exact 1.77 × 2.17 in frame */}
+            {/* Clean Pro Framing Guides for 1.77 × 2.17 in Passport Crop (no unreal silhouette placeholder) */}
             {mode === 'passport' && (
               <div
                 style={{
@@ -966,35 +965,17 @@ export function CameraScanner({
                   width: `${(liveQuad[1].x - liveQuad[0].x) * 100}%`,
                   height: `${(liveQuad[3].y - liveQuad[0].y) * 100}%`,
                 }}
-                className="absolute flex flex-col items-center justify-between p-3"
+                className="absolute flex flex-col items-center justify-between p-2.5"
               >
-                <span className="text-[11px] font-medium text-white bg-black/55 px-2.5 py-0.5 rounded">
-                  1.77 × 2.17 in
+                <span className="text-[11px] font-medium text-white/95 bg-black/55 px-2.5 py-0.5 rounded">
+                  1.77 × 2.17 in · Head &amp; Shoulders
                 </span>
-                <svg
-                  viewBox="0 0 177 217"
-                  className="w-[74%] h-[76%] opacity-65"
-                  fill="none"
-                >
-                  <ellipse
-                    cx="88.5"
-                    cy="84"
-                    rx="38"
-                    ry="50"
-                    stroke="#ffffff"
-                    strokeWidth="1.8"
-                    strokeDasharray="5 4"
-                  />
-                  <path
-                    d="M 20 212 C 26 164 52 148 88.5 148 C 125 148 151 164 157 212"
-                    stroke="#ffffff"
-                    strokeWidth="1.8"
-                    strokeDasharray="5 4"
-                  />
-                </svg>
-                <span className="text-[11px] text-white/90 bg-black/55 px-2 py-0.5 rounded">
-                  Align face inside oval
-                </span>
+                <div className="w-full flex-1 relative my-1">
+                  <span className="absolute top-0 left-0 w-5 h-5 border-t-2 border-l-2 border-white/90" />
+                  <span className="absolute top-0 right-0 w-5 h-5 border-t-2 border-r-2 border-white/90" />
+                  <span className="absolute bottom-0 left-0 w-5 h-5 border-b-2 border-l-2 border-white/90" />
+                  <span className="absolute bottom-0 right-0 w-5 h-5 border-b-2 border-r-2 border-white/90" />
+                </div>
               </div>
             )}
           </div>

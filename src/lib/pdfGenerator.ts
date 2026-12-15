@@ -58,15 +58,15 @@ export async function generateNidA4Pdf(opts: NidPdfOptions): Promise<GeneratedPd
   doc.setFillColor(255, 255, 255);
   doc.rect(0, 0, pageW, pageH, 'F');
 
-  // Large, readable equal size for both Front and Back (147mm x 92.69mm, exact 1.586:1 ISO ID-1)
-  // Occupies 70% of A4 width with balanced margins for crisp A4 printing.
-  const cardW = 147;
-  const cardH = 92.69;
+  // Balanced, crisp equal size for both Front and Back (90mm x 56.75mm, exact 1.586:1 ISO ID-1)
+  // Stacked vertically (Front then Back) with generous margins on A4 paper.
+  const cardW = 90;
+  const cardH = 56.75;
   const gapMm = 14;
   const totalH = cardH * 2 + gapMm;
 
   const cardX = (pageW - cardW) / 2;
-  const frontY = (pageH - totalH) / 2;
+  const frontY = (pageH - totalH) / 2 - 14;
   const backY = frontY + cardH + gapMm;
 
   doc.addImage(opts.frontImageData, 'JPEG', cardX, frontY, cardW, cardH);

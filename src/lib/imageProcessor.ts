@@ -310,11 +310,11 @@ export async function processAndEnhanceScan(
 
   if (options.quad) {
     let warpQuad = options.quad;
-    // If an NID card was captured rotated 90° vertically (filling tall frame),
-    // rotate quad corners 90° so it warps un-stretched into horizontal 1400x883.
+    // If an NID card was captured rotated vertically (taller than wide),
+    // rotate quad corners 90° so its long axis aligns horizontally into 1400x883.
     if (options.scanType === 'nid') {
       const sz = quadPixelSize(warpQuad, srcW, srcH);
-      if (sz.height > sz.width * 1.1) {
+      if (sz.height > sz.width) {
         const [tl, tr, br, bl] = warpQuad;
         warpQuad = [bl, tl, tr, br];
       }
@@ -379,7 +379,11 @@ export async function processAndEnhanceScan(
     ctx.imageSmoothingQuality = 'high';
 
     const autoTurn90 =
-      !options.disableAutoTurn && options.scanType === 'nid' && cropH > cropW * 1.1 ? -90 : 0;
+      options.scanType === 'nid' &&
+      cropH > cropW * 1.12 &&
+      (!options.disableAutoTurn || extraRot === 0 || extraRot === 180)
+        ? 90
+        : 0;
     const totalDeg = (options.rotationDegrees ?? 0) + autoTurn90 + extraRot;
     const normQuarter = (((Math.round(totalDeg / 90) * 90) % 360) + 360) % 360;
     const rotRad = (totalDeg * Math.PI) / 180;

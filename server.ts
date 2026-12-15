@@ -135,16 +135,21 @@ async function startServer() {
             },
             {
               text:
-                `Locate the ${side} side of the physical ID / NID card in this photograph (the user may have rotated their phone to any orientation: upright, sideways left/right, or upside-down). ` +
+                `Locate the ${side} side of the physical ID / NID card in this photograph (the user may have rotated their phone or camera to any orientation: 0°, 90°, 180°, or 270°). ` +
                 `Return normalized bounding box coordinates from 0 to 1000 (ymin, xmin, ymax, xmax) tightly wrapping the card edges without cutting off any text, photo, barcode, or MRZ. ` +
-                `Carefully inspect the cardholder portrait photo (head at top), national emblem/header, and text direction to determine orientationDegrees: the EXACT clockwise rotation (0, 90, 180, or 270) needed to turn THIS image right-side-up so the head is at the top and text reads horizontally left-to-right (0 = already upright, 90 = rotated 90° CCW so turn 90° CW, 180 = upside-down, 270 = rotated 90° CW so turn 270° CW). ` +
+                `${
+                  side === 'front'
+                    ? 'Inspect the cardholder portrait photo (head MUST be at the top, shoulders at the bottom), government header/emblem (at the top), and text lines reading left-to-right.'
+                    : 'Inspect the back-side address/instructions/signature/blood-group text lines (MUST read upright left-to-right, NOT upside-down) and barcode/QR/MRZ (typically at the bottom).'
+                } ` +
+                `Determine orientationDegrees: the EXACT clockwise rotation (0, 90, 180, or 270) needed to turn THIS image upright right-side-up (0 = already upright, 90 = rotated 90° CCW so turn 90° CW, 180 = upside-down, 270 = rotated 90° CW so turn 270° CW). Double-check 0 vs 180 carefully by reading the text direction. ` +
                 `Also return fine rotationDegrees (-15 to 15), a brief 1-sentence clarity note, and ` +
                 `if a Name field (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. in any language — NOT father/mother/guardian name) is visible, extract that person's exact name into detectedName (or empty string if none).`,
             },
           ],
         },
         config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -442,16 +447,16 @@ async function startServer() {
             },
             {
               text:
-                'Analyze this portrait photo for studio passport background removal & backdrop replacement without changing the person face. ' +
+                'Analyze this portrait photo for pro-studio passport background removal & backdrop replacement without changing the person face. ' +
                 '1) Return normalized 0..1000 faceBox (ymin top of hair, xmin left ear/cheek, ymax bottom of chin, xmax right ear/cheek). ' +
-                '2) Return subjectOutline: 20 to 28 {x, y} points (0..1000) ordered clockwise tracing accurately around the outer silhouette of the person (hair crown -> right ear/hair -> right neck -> right shoulder -> bottom edge -> left shoulder -> left neck/ear/hair -> hair crown). ' +
-                '3) Estimate exposureDelta (-15 to 30) and warmCast (-18 to 18) for balanced studio portrait lighting. ' +
+                '2) Return subjectOutline: 32 to 44 {x, y} points (0..1000) ordered clockwise tracing tightly around the exact outer contour of the person (top of hair crown -> right temple/hair -> right ear -> right neck -> right shoulder/sleeve -> bottom edge -> left sleeve/shoulder -> left neck/ear/hair -> hair crown), excluding all room/wall background. ' +
+                '3) Estimate exposureDelta (-15 to 30) and warmCast (-18 to 18) for balanced pro-studio softbox portrait lighting and natural skin tone. ' +
                 `4) Choose a clean studio background palette matching user prompt "${bgPrompt || bgColor}" (preset options: skyblue, blue, white, or custom description): return bgLabel (short studio name), centerR/G/B (0..255 center backdrop), and edgeR/G/B (0..255 slightly deeper studio edge).`,
             },
           ],
         },
         config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -525,7 +530,7 @@ async function startServer() {
 
       const subjectOutline = Array.isArray(parsed.subjectOutline)
         ? parsed.subjectOutline
-            .slice(0, 32)
+            .slice(0, 48)
             .map((pt) => ({
               x: Math.max(0, Math.min(1000, Number(pt?.x ?? 500))),
               y: Math.max(0, Math.min(1000, Number(pt?.y ?? 500))),

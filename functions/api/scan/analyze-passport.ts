@@ -64,14 +64,14 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  `Analyze this portrait photo for studio passport background removal & backdrop replacement without changing the face. Return JSON with normalized 0..1000: ymin, xmin, ymax, xmax (head/face box from top of hair to chin), exposureDelta (-15 to 30), warmCast (-18 to 18), subjectOutline (20-28 {x, y} clockwise points tightly around hair, head, neck, and shoulders down to bottom edge), plus studio background RGB for prompt "${bgPrompt || bgColor}": bgLabel, centerR, centerG, centerB, edgeR, edgeG, edgeB (0..255).`,
+                  `Analyze this portrait photo for pro-studio passport background removal & backdrop replacement without changing the face. Return JSON with normalized 0..1000: ymin, xmin, ymax, xmax (head/face box from top of hair to chin), exposureDelta (-15 to 30), warmCast (-18 to 18), subjectOutline (32-44 {x, y} clockwise points tightly tracing hair, ears, neck, and shoulders down to bottom edge), plus studio background RGB for prompt "${bgPrompt || bgColor}": bgLabel, centerR, centerG, centerB, edgeR, edgeG, edgeB (0..255).`,
               },
             ],
           },
         ],
         generationConfig: {
           responseMimeType: 'application/json',
-          thinkingConfig: { thinkingLevel: 'LOW' },
+          thinkingConfig: { thinkingLevel: 'MEDIUM' },
         },
       }),
     }
@@ -93,7 +93,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const xmax = Math.max(xmin + 100, Math.min(920, Number(parsed.xmax ?? 740)));
 
   const subjectOutline = Array.isArray(parsed.subjectOutline)
-    ? (parsed.subjectOutline as Array<Record<string, unknown>>).slice(0, 32).map((pt) => ({
+    ? (parsed.subjectOutline as Array<Record<string, unknown>>).slice(0, 48).map((pt) => ({
         x: Math.max(0, Math.min(1000, Number(pt?.x ?? 500))),
         y: Math.max(0, Math.min(1000, Number(pt?.y ?? 500))),
       }))
