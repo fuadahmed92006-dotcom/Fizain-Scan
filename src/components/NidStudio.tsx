@@ -819,7 +819,7 @@ export function NidStudio({
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   {pageOrientation === 'portrait' ? 'Portrait A4' : 'Landscape A4'} ·{' '}
-                  {colorMode === 'bw' ? 'Black & White' : 'Full Color'}
+                  {colorMode === 'bw' ? 'Black & White' : 'Full Color'} · 1296 × 1366 px NID layout
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -894,59 +894,75 @@ export function NidStudio({
               <div
                 className={
                   pageOrientation === 'landscape'
-                    ? 'w-full max-w-[520px] aspect-[297/210] bg-white rounded-md shadow-sm border border-slate-200 flex flex-row items-center justify-center gap-[4.7%]'
-                    : 'w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 flex flex-col items-center justify-center gap-[4%]'
+                    ? 'w-full max-w-[520px] aspect-[297/210] bg-white rounded-md shadow-sm border border-slate-200 flex items-center justify-center'
+                    : 'w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 flex items-center justify-center'
                 }
               >
-                {front ? (
-                  <img
-                    src={front.enhanced}
-                    alt="NID Front"
-                    referrerPolicy="no-referrer"
-                    className={
-                      pageOrientation === 'landscape'
-                        ? 'w-[calc(29%+3px)] aspect-[1.586/1] object-fill bg-white'
-                        : 'w-[calc(41%+3px)] aspect-[1.586/1] object-fill bg-white'
-                    }
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setActiveCapture('front')}
-                    className={
-                      pageOrientation === 'landscape'
-                        ? 'w-[calc(29%+3px)] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
-                        : 'w-[calc(41%+3px)] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
-                    }
-                  >
-                    Tap to Scan Front
-                  </button>
-                )}
+                <div
+                  className={
+                    pageOrientation === 'landscape'
+                      ? 'w-[63.77%] h-[26.33%] bg-white flex flex-row items-center justify-between'
+                      : 'w-[52.26%] h-[38.94%] bg-white flex flex-col items-center justify-between'
+                  }
+                >
+                  {front ? (
+                    <div
+                      className={
+                        pageOrientation === 'landscape'
+                          ? 'h-full aspect-[1.586/1] bg-white flex items-center justify-center overflow-hidden'
+                          : 'w-full h-[47.8%] bg-white flex items-center justify-center overflow-hidden'
+                      }
+                    >
+                      <img
+                        src={front.enhanced}
+                        alt="NID Front"
+                        referrerPolicy="no-referrer"
+                        className="max-w-full max-h-full object-contain bg-white"
+                      />
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setActiveCapture('front')}
+                      className={
+                        pageOrientation === 'landscape'
+                          ? 'h-full aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
+                          : 'h-[47.8%] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
+                      }
+                    >
+                      Tap to Scan Front
+                    </button>
+                  )}
 
-                {back ? (
-                  <img
-                    src={back.enhanced}
-                    alt="NID Back"
-                    referrerPolicy="no-referrer"
-                    className={
-                      pageOrientation === 'landscape'
-                        ? 'w-[calc(29%+3px)] aspect-[1.586/1] object-fill bg-white'
-                        : 'w-[calc(41%+3px)] aspect-[1.586/1] object-fill bg-white'
-                    }
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setActiveCapture('back')}
-                    className={
-                      pageOrientation === 'landscape'
-                        ? 'w-[calc(29%+3px)] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
-                        : 'w-[calc(41%+3px)] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
-                    }
-                  >
-                    Tap to Scan Back
-                  </button>
-                )}
+                  {back ? (
+                    <div
+                      className={
+                        pageOrientation === 'landscape'
+                          ? 'h-full aspect-[1.586/1] bg-white flex items-center justify-center overflow-hidden'
+                          : 'w-full h-[47.8%] bg-white flex items-center justify-center overflow-hidden'
+                      }
+                    >
+                      <img
+                        src={back.enhanced}
+                        alt="NID Back"
+                        referrerPolicy="no-referrer"
+                        className="max-w-full max-h-full object-contain bg-white"
+                      />
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setActiveCapture('back')}
+                      className={
+                        pageOrientation === 'landscape'
+                          ? 'h-full aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
+                          : 'h-[47.8%] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
+                      }
+                    >
+                      Tap to Scan Back
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           </div>

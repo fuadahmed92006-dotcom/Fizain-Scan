@@ -67,7 +67,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                   `Locate and verify the orientation of the ${side} side of this physical ID / NID card. ` +
                   (alreadyCropped
                     ? 'This image is ALREADY cropped horizontally to the card. Determine ONLY whether it is right-side-up (0) or upside-down (180). Never output 90 or 270. '
-                    : 'The user may rotate phone to 0°, 90°, 180°, or 270°. ') +
+                    : 'The user may rotate phone to 0°, 90°, 180°, or 270°. Return bounding box (ymin, xmin, ymax, xmax) tightly wrapping ONLY the inner opaque card edges — strictly EXCLUDE any clear lamination plastic sleeve, glare rim, or desk around it. ') +
                   `${
                     side === 'front'
                       ? 'Inspect the cardholder portrait photo (head/hair MUST be at top, chin below), header/emblem (at top), and text direction.'

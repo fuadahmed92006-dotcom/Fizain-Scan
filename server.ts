@@ -140,7 +140,7 @@ async function startServer() {
                 `Locate and verify the orientation of the ${side} side of this physical ID / NID card. ` +
                 (alreadyCropped
                   ? 'This image is ALREADY tightly cropped horizontally to the card rectangle. Determine ONLY whether it is right-side-up (0) or upside-down (180)! Never output 90 or 270. '
-                  : 'The user may have rotated their phone or camera to any angle (0°, 90°, 180°, or 270°). Return normalized bounding box coordinates from 0 to 1000 (ymin, xmin, ymax, xmax) tightly wrapping the card edges without cutting off any text, photo, barcode, or MRZ. ') +
+                  : 'The user may have rotated their phone or camera to any angle (0°, 90°, 180°, or 270°). Return normalized bounding box coordinates from 0 to 1000 (ymin, xmin, ymax, xmax) tightly wrapping ONLY the inner opaque physical card edges — strictly EXCLUDE any clear/glossy lamination plastic pouch, sealed sleeve border, cast shadow, or table surface around the card, without cutting off any text, photo, barcode, or MRZ. ') +
                 `${
                   side === 'front'
                     ? 'Inspect the cardholder portrait photo (head/hair MUST be at the TOP and chin/shoulders below), national header/emblem (at the TOP), and text lines (MUST read upright left-to-right, NOT upside-down).'
@@ -358,7 +358,7 @@ async function startServer() {
             {
               text:
                 `You are a fast strict scanner brain inspecting this camera frame (mode: ${mode === 'nid' ? 'NID / ID Card' : 'Paper Document'}). ` +
-                `Even on white tables/surfaces, inspect subtle shadows, card borders, and text to detect objects.\n` +
+                `Separate the physical ${mode === 'nid' ? 'inner opaque ID card edge' : 'inner paper sheet edge'} accurately from ANY surface underneath (white desk, wood table, patterned cloth, shadows, glare, or keyboard) AND strictly ignore any transparent/glossy lamination plastic pouch, clear sleeve rim, or sealed plastic border sticking out around it.\n` +
                 `1) visibleObjects: 1-4 simple object names (e.g. ["ID Card", "White Table"] or ["Document", "Desk"]).\n` +
                 `2) objectType: Primary object name (1-3 words).\n` +
                 `3) STRICT isDocument: ${
@@ -371,7 +371,7 @@ async function startServer() {
                 `6) placementOk: true ONLY IF all 4 corners fit inside frame.\n` +
                 `7) poseReady: true ONLY IF isDocument && angleOk && placementOk.\n` +
                 `8) guidance: Short 2-5 word camera angle & placement subtitle.\n` +
-                `9) corners: 4 tight corners [TL, TR, BR, BL] normalized 0..1000 tracing ${mode === 'nid' ? 'ID card' : 'document'} edges (exclude shadows/desk). Return [] if isDocument=false.\n` +
+                `9) corners: 4 tight corners [TL, TR, BR, BL] normalized 0..1000 hugging ONLY the physical ${mode === 'nid' ? 'inner printed ID card' : 'inner paper document'} boundary (strictly EXCLUDE clear lamination plastic flaps, glossy plastic sleeves, cast shadows, table patterns, or desk background). Return [] if isDocument=false.\n` +
                 `10) liveText: Short verbatim text snippet in original language, and detectedName if Name field visible.`,
             },
           ],

@@ -48,8 +48,8 @@ function sanitizeFilename(name: string): string {
 }
 
 /**
- * Generates an A4 PDF with Front & Back NID placed vertically at the EXACT same size
- * on pure white A4 paper with zero extra labels or text.
+ * Generates an A4 PDF with Front & Back NID placed cleanly inside an exact 1296x1366 px
+ * (at 300 DPI) centered NID region on pure white A4 paper with zero background or text.
  */
 export async function generateNidA4Pdf(opts: NidPdfOptions): Promise<GeneratedPdfResult> {
   const orientation = opts.pageOrientation === 'landscape' ? 'landscape' : 'portrait';
@@ -60,35 +60,57 @@ export async function generateNidA4Pdf(opts: NidPdfOptions): Promise<GeneratedPd
   doc.setFillColor(255, 255, 255);
   doc.rect(0, 0, pageW, pageH, 'F');
 
-  // Standard ISO ID-1 NID size scaled +3px larger on A4 (87.1mm x 54.92mm, 1.586:1), centered cleanly
-  const cardW = 87.1;
-  const cardH = 54.92;
+  // 300 DPI conversion: 1296 px wide x 1366 px tall combined Back & Front NID block on A4 (2480 x 3508 px)
+  const pxToMm = 25.4 / 300;
+  const nidBoxW = 1296 * pxToMm; // 109.728 mm
+  const nidBoxH = 1366 * pxToMm; // 115.655 mm
+  const slotGapMm = 60 * pxToMm; // 5.08 mm
+  const slotH = (nidBoxH - slotGapMm) / 2; // 653 px = 55.287 mm per side
+
+  const placeCleanCard = async (
+    imgData: string,
+    slotX: number,
+    slotY: number,
+    maxW: number,
+    maxH: number
+  ) => {
+    const img = await loadImageElement(imgData);
+    const ratio = (img.naturalWidth || 1296) / Math.max(1, img.naturalHeight || 817);
+    let drawH = maxH;
+    let drawW = drawH * ratio;
+    if (drawW > maxW) {
+      drawW = maxW;
+      drawH = drawW / ratio;
+    }
+    const dx = slotX + (maxW - drawW) / 2;
+    const dy = slotY + (maxH - drawH) / 2;
+    doc.addImage(imgData, 'JPEG', dx, dy, drawW, drawH);
+  };
 
   if (orientation === 'landscape') {
-    const gapMm = 14;
-    const totalW = cardW * 2 + gapMm;
+    const landscapeSlotW = slotH * 1.586; // Identical physical NID card scale (87.69 x 55.29 mm)
+    const landscapeGap = 14;
+    const totalW = landscapeSlotW * 2 + landscapeGap;
     const frontX = (pageW - totalW) / 2;
-    const backX = frontX + cardW + gapMm;
-    const cardY = (pageH - cardH) / 2;
+    const backX = frontX + landscapeSlotW + landscapeGap;
+    const cardY = (pageH - slotH) / 2;
 
     if (opts.frontImageData) {
-      doc.addImage(opts.frontImageData, 'JPEG', frontX, cardY, cardW, cardH);
+      await placeCleanCard(opts.frontImageData, frontX, cardY, landscapeSlotW, slotH);
     }
     if (opts.backImageData) {
-      doc.addImage(opts.backImageData, 'JPEG', backX, cardY, cardW, cardH);
+      await placeCleanCard(opts.backImageData, backX, cardY, landscapeSlotW, slotH);
     }
   } else {
-    const gapMm = 12;
-    const totalH = cardH * 2 + gapMm;
-    const cardX = (pageW - cardW) / 2;
-    const frontY = (pageH - totalH) / 2;
-    const backY = frontY + cardH + gapMm;
+    const boxX = (pageW - nidBoxW) / 2;
+    const frontY = (pageH - nidBoxH) / 2;
+    const backY = frontY + slotH + slotGapMm;
 
     if (opts.frontImageData) {
-      doc.addImage(opts.frontImageData, 'JPEG', cardX, frontY, cardW, cardH);
+      await placeCleanCard(opts.frontImageData, boxX, frontY, nidBoxW, slotH);
     }
     if (opts.backImageData) {
-      doc.addImage(opts.backImageData, 'JPEG', cardX, backY, cardW, cardH);
+      await placeCleanCard(opts.backImageData, boxX, backY, nidBoxW, slotH);
     }
   }
 

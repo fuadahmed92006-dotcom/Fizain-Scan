@@ -174,8 +174,16 @@ export async function detectQuadFromImageUrl(
  * shadows, and laminated plastic edges to #ffffff — while strictly preserving crisp black
  * printed borders around documents or ID cards.
  */
-function stripOuterPlasticRim(data: Uint8ClampedArray, w: number, h: number): void {
-  const maxDepth = Math.max(10, Math.round(Math.min(w, h) * 0.032));
+function stripOuterPlasticRim(
+  data: Uint8ClampedArray,
+  w: number,
+  h: number,
+  scanType: 'nid' | 'document' = 'document'
+): void {
+  const maxDepth = Math.max(
+    12,
+    Math.round(Math.min(w, h) * (scanType === 'nid' ? 0.055 : 0.032))
+  );
   const visited = new Uint8Array(w * h);
   const queue = new Int32Array(w * h);
   let head = 0;
@@ -188,7 +196,7 @@ function stripOuterPlasticRim(data: Uint8ClampedArray, w: number, h: number): vo
     const b = data[p + 2];
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
     const sat = Math.max(r, g, b) - Math.min(r, g, b);
-    return lum >= 196 && sat <= 32;
+    return lum >= 192 && sat <= 34;
   };
 
   // Detect whether a dark perimeter pixel is part of a thin crisp black printed border
@@ -200,13 +208,13 @@ function stripOuterPlasticRim(data: Uint8ClampedArray, w: number, h: number): vo
     const b = data[p + 2];
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
     const sat = Math.max(r, g, b) - Math.min(r, g, b);
-    if (lum >= 78 || sat > 28) return false;
+    if (lum >= 82 || sat > 30) return false;
 
     const x = idx % w;
     const y = (idx - x) / w;
     const dx = x < w * 0.5 ? 1 : -1;
     const dy = y < h * 0.5 ? 1 : -1;
-    const probeMax = 22;
+    const probeMax = 24;
 
     for (let step = 2; step <= probeMax; step += 2) {
       const nx = x + dx * step;
@@ -226,9 +234,21 @@ function stripOuterPlasticRim(data: Uint8ClampedArray, w: number, h: number): vo
     const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
     const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
     const sat = maxC - minC;
-    if (lum >= 210 && sat <= 30) return false;
-    // Preserve crisp dark printed card/document borders
-    if (lum < 78 && sat <= 28 && isPrintedBlackBorder(idx)) return false;
+
+    // Preserve crisp dark printed card/document borders everywhere
+    if (lum < 82 && sat <= 30 && isPrintedBlackBorder(idx)) return false;
+
+    const x = idx % w;
+    const y = (idx - x) / w;
+    const edgeDist = Math.min(x, w - 1 - x, y, h - 1 - y);
+
+    // For NID cards, stop flood-fill once opaque colored card artwork/emblem or crisp ink begins
+    if (scanType === 'nid' && edgeDist >= 4) {
+      if (sat > 42 && lum < 212) return false;
+      if (lum < 135 && sat <= 34) return false;
+    } else if (lum >= 216 && sat <= 26) {
+      return false;
+    }
     return true;
   };
 
@@ -266,8 +286,8 @@ function stripOuterPlasticRim(data: Uint8ClampedArray, w: number, h: number): vo
     if (y < h - 1) trySeed(curr + w);
   }
 
-  // Clean only non-border colored/gray noise in outer 2px margin (never erase crisp black borders)
-  const edgePad = 2;
+  // Clean outer 3px perimeter plastic/shadow remnants (preserving crisp printed black borders)
+  const edgePad = scanType === 'nid' ? 3 : 2;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       if (x < edgePad || x >= w - edgePad || y < edgePad || y >= h - edgePad) {
@@ -275,7 +295,7 @@ function stripOuterPlasticRim(data: Uint8ClampedArray, w: number, h: number): vo
         const p = idx * 4;
         const lum = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
         const sat = Math.max(data[p], data[p + 1], data[p + 2]) - Math.min(data[p], data[p + 1], data[p + 2]);
-        if (sat > 28 || (lum >= 82 && lum < 210)) {
+        if (sat > 26 || (lum >= 82 && lum < 224)) {
           data[p] = 255;
           data[p + 1] = 255;
           data[p + 2] = 255;
@@ -300,8 +320,8 @@ export async function processAndEnhanceScan(
   let outW: number;
   let outH: number;
   if (options.scanType === 'nid') {
-    outW = 1400;
-    outH = 883; // Exact 1.586:1 ISO ID-1
+    outW = 1296;
+    outH = 817; // Crisp 1296px wide at exact 1.586:1 ISO ID-1 aspect ratio
   } else {
     outW = 1400;
     outH = 1980;
@@ -462,7 +482,7 @@ export async function processAndEnhanceScan(
   }
 
   applySharpen(data, outW, outH, options.scanType === 'nid' ? 0.42 : 0.34);
-  stripOuterPlasticRim(data, outW, outH);
+  stripOuterPlasticRim(data, outW, outH, options.scanType);
   ctx.putImageData(imageData, 0, 0);
 
   // Keep full high-detail JPEG for crystal-clear A4 PDF export

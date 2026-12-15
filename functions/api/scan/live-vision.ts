@@ -64,7 +64,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               {
                 text:
                   `You are a strict live scanner vision brain inspecting this camera frame (mode: ${mode === 'nid' ? 'NID / National ID Card' : 'Paper Document'}). ` +
-                  `Even on plain white surfaces or tables, inspect subtle shadow edges, card outlines, textures, and printed details to identify all visible objects. ` +
+                  `Separate the physical ${mode === 'nid' ? 'inner opaque ID card edge' : 'inner paper sheet edge'} accurately from ANY surface underneath (white table, wood desk, patterned cloth, shadows, or glare) AND strictly ignore any transparent/glossy lamination plastic pouch, clear sleeve rim, or sealed plastic border sticking out around it. ` +
                   `Return JSON with: ` +
                   `visibleObjects (array of 1-5 simple 1-2 word object names visible, e.g. ["ID Card", "White Table"] or ["Paper Sheet", "Hand"]), ` +
                   `objectType (simple 1-3 word primary object label), ` +
@@ -75,7 +75,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                   `poseReady (true ONLY IF isDocument && angleOk && placementOk and details look sharp), ` +
                   `guidance (short 2-5 word camera angle & placement subtitle, e.g. "Angle accurate · Placed properly", "Hold camera flat above", "Fit all 4 corners inside", "${mode === 'nid' ? 'Show NID card in view' : 'Place a document in view'}"), ` +
                   `liveText (short verbatim text in original language), detectedName (person name from Name field or ""), ` +
-                  `corners (4 tight edges [TL, TR, BR, BL] in 0..1000 only when isDocument is true, else []).`,
+                  `corners (4 tight edges [TL, TR, BR, BL] in 0..1000 hugging ONLY the inner physical card/paper boundary — strictly EXCLUDE clear lamination plastic sleeves, glossy pouches, shadows, and desk surface, only when isDocument is true, else []).`,
               },
             ],
           },
