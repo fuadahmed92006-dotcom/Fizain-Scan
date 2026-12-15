@@ -1,5 +1,7 @@
 export type ColorMode = 'color' | 'bw';
 export type ScanType = 'nid' | 'document';
+export type WorkspaceMode = ScanType | 'passport';
+export type PassportBgColor = 'skyblue' | 'blue' | 'white';
 export type ExportMode = 'image' | 'text' | 'both';
 export type TextAlignMode = 'left' | 'center' | 'justify';
 export type PrintStatus = 'ready' | 'printed';
@@ -73,4 +75,11 @@ export interface LiveVisionResponse {
   liveText: string;
   detectedName: string;
   corners: Array<{ x: number; y: number }> | null; // 4 corners [TL, TR, BR, BL] normalized 0..1000
+}
+
+export interface PassportAnalyzeResponse {
+  faceBox: BoundingBox;
+  subjectOutline: Array<{ x: number; y: number }>;
+  exposureDelta: number;
+  warmCast: number;
 }

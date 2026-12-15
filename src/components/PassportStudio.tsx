@@ -1,0 +1,819 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
+import {
+  Camera,
+  CloudUpload,
+  Download,
+  Loader2,
+  LogIn,
+  Minus,
+  Plus,
+  RotateCcw,
+  Share2,
+  SlidersHorizontal,
+} from 'lucide-react';
+import type {
+  ColorMode,
+  PassportAnalyzeResponse,
+  PassportBgColor,
+  ScanJob,
+} from '../types';
+import { CameraScanner } from './CameraScanner';
+import { compressForCloudSync } from '../lib/imageProcessor';
+import {
+  cropQuadToDataUrl,
+  PASSPORT_BG_PALETTE,
+  processPassportPortrait,
+  renderPassportA4SheetImage,
+} from '../lib/passportProcessor';
+import type { QuadPoints } from '../lib/perspectiveScanner';
+import { generatePassportA4Pdf } from '../lib/pdfGenerator';
+import { createScanJob, updateScanJobFields } from '../lib/firebase';
+
+interface PassportStudioProps {
+  user: User | null;
+  onRequestLogin: () => Promise<void>;
+  editingJob: ScanJob | null;
+  onClearEditing: () => void;
+  onExitScanner?: () => void;
+  onSaved: (jobId: string, pickupCode: string) => void;
+}
+
+function makePickupCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = 'FZ-';
+  for (let i = 0; i < 4; i++) {
+    code += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return code;
+}
+
+function parsePassportBgFromJob(job: ScanJob): PassportBgColor {
+  const lower = (job.language || '').toLowerCase();
+  if (lower.includes('skyblue')) return 'skyblue';
+  if (lower.includes('white')) return 'white';
+  return 'blue';
+}
+
+const COPY_PRESETS = [4, 8, 12, 16, 20];
+
+export function PassportStudio({
+  user,
+  onRequestLogin,
+  editingJob,
+  onClearEditing,
+  onExitScanner,
+  onSaved,
+}: PassportStudioProps) {
+  const [bgColor, setBgColor] = useState<PassportBgColor>('skyblue');
+  const [bgChosen, setBgChosen] = useState(false);
+
+  const [rawImage, setRawImage] = useState<string | null>(null);
+  const [quad, setQuad] = useState<QuadPoints | null>(null);
+  const [analysis, setAnalysis] = useState<PassportAnalyzeResponse | null>(null);
+  const [singlePhoto, setSinglePhoto] = useState<string | null>(null);
+  const [a4SheetImage, setA4SheetImage] = useState<string | null>(null);
+
+  const [title, setTitle] = useState('Passport Photo');
+  const [copies, setCopies] = useState(8);
+  const [colorMode, setColorMode] = useState<ColorMode>('color');
+  const [zoom, setZoom] = useState(1.0);
+  const [offsetY, setOffsetY] = useState(0);
+  const [detailStrength, setDetailStrength] = useState(0.38);
+  const [brightnessOffset, setBrightnessOffset] = useState(0);
+
+  const [previewTab, setPreviewTab] = useState<'a4' | 'single'>('a4');
+  const [analyzing, setAnalyzing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [pickupCode, setPickupCode] = useState<string>(() => makePickupCode());
+  const [savedId, setSavedId] = useState<string | null>(null);
+  const isLoadedPhotoRef = useRef(false);
+
+  useEffect(() => {
+    if (editingJob && editingJob.language.startsWith('Passport')) {
+      isLoadedPhotoRef.current = true;
+      const single = editingJob.backImageData || editingJob.frontImageData;
+      setBgChosen(true);
+      setBgColor(parsePassportBgFromJob(editingJob));
+      setRawImage(single);
+      setSinglePhoto(single);
+      setQuad(null);
+      setAnalysis(null);
+      setTitle(editingJob.title);
+      setCopies(editingJob.copies || 8);
+      setColorMode(editingJob.colorMode);
+      setPickupCode(editingJob.pickupCode);
+      setSavedId(editingJob.id);
+      setStatusMessage('Loaded synced passport sheet.');
+      void renderPassportA4SheetImage(single, editingJob.copies || 8).then(setA4SheetImage);
+    }
+  }, [editingJob]);
+
+  // Reprocess studio cutout & A4 sheet whenever controls update
+  useEffect(() => {
+    let cancelled = false;
+    async function rebuild() {
+      if (!rawImage) return;
+      if (isLoadedPhotoRef.current) {
+        const sheet = await renderPassportA4SheetImage(rawImage, copies);
+        if (!cancelled) setA4SheetImage(sheet);
+        return;
+      }
+
+      const processed = await processPassportPortrait(rawImage, {
+        bgColor,
+        quad,
+        analysis,
+        zoom,
+        offsetY,
+        detailStrength,
+        brightnessOffset,
+        colorMode,
+      });
+      if (cancelled) return;
+      setSinglePhoto(processed);
+
+      const sheet = await renderPassportA4SheetImage(processed, copies);
+      if (!cancelled) setA4SheetImage(sheet);
+    }
+    void rebuild();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    analysis,
+    bgColor,
+    brightnessOffset,
+    colorMode,
+    copies,
+    detailStrength,
+    offsetY,
+    quad,
+    rawImage,
+    zoom,
+  ]);
+
+  const getAuthToken = useCallback(async () => {
+    if (!user) return null;
+    return user.getIdToken();
+  }, [user]);
+
+  const handleCapturePassport = async (dataUrl: string, detectedQuad: QuadPoints | null) => {
+    isLoadedPhotoRef.current = false;
+    setSavedId(null);
+    setPickupCode(makePickupCode());
+    setRawImage(dataUrl);
+    setQuad(detectedQuad);
+    setAnalysis(null);
+    setErrorMessage(null);
+    setStatusMessage('Studio portrait created. Choose how many copies you want on A4.');
+
+    try {
+      const processed = await processPassportPortrait(dataUrl, {
+        bgColor,
+        quad: detectedQuad,
+        zoom,
+        offsetY,
+        detailStrength,
+        brightnessOffset,
+        colorMode,
+      });
+      setSinglePhoto(processed);
+      const sheet = await renderPassportA4SheetImage(processed, copies);
+      setA4SheetImage(sheet);
+
+      if (user) {
+        setAnalyzing(true);
+        void (async () => {
+          try {
+            const analysisSource = detectedQuad
+              ? await cropQuadToDataUrl(dataUrl, detectedQuad)
+              : dataUrl;
+            const payloadImage = await compressForCloudSync(analysisSource, 900_000);
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), 8500);
+            const token = await user.getIdToken();
+            const mimeMatch = payloadImage.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
+            const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+
+            const res = await fetch('/api/scan/analyze-passport', {
+              method: 'POST',
+              signal: controller.signal,
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ imageBase64: payloadImage, mimeType }),
+            });
+            window.clearTimeout(timer);
+
+            const contentType = res.headers.get('content-type') || '';
+            if (res.ok && contentType.includes('application/json')) {
+              const aiResult = (await res.json()) as PassportAnalyzeResponse;
+              setAnalysis(aiResult);
+              setStatusMessage(
+                `Studio cutout & lighting refined (${PASSPORT_BG_PALETTE[bgColor].label} background · 1.77 × 2.17 in).`
+              );
+            }
+          } catch {
+            // Keep fast local studio cutout
+          } finally {
+            setAnalyzing(false);
+          }
+        })();
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Could not process passport photo.');
+    }
+  };
+
+  const handleSaveToCloud = async () => {
+    if (!singlePhoto || !a4SheetImage) return;
+    if (!user) {
+      await onRequestLogin();
+      return;
+    }
+    setSaving(true);
+    setErrorMessage(null);
+    try {
+      const passportLanguage = `Passport · ${bgColor}`;
+      if (savedId) {
+        await updateScanJobFields(user.uid, savedId, {
+          title,
+          colorMode,
+          copies,
+          language: passportLanguage,
+          extractedText: '',
+          exportMode: 'image',
+          fontSize: 12,
+          lineHeight: 1.5,
+          textAlign: 'left',
+        });
+        setStatusMessage('Updated synced passport sheet on your Google account.');
+        onSaved(savedId, pickupCode);
+      } else {
+        const id = `pass_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const expiresAtMs = Date.now() + 2 * 60 * 60 * 1000;
+        const syncSheet = await compressForCloudSync(a4SheetImage, 310_000);
+        const syncSingle = await compressForCloudSync(singlePhoto, 260_000);
+        await createScanJob({
+          id,
+          ownerId: user.uid,
+          title,
+          scanType: 'document',
+          colorMode,
+          pickupCode,
+          copies,
+          paperSize: 'A4',
+          language: passportLanguage,
+          extractedText: '',
+          exportMode: 'image',
+          fontSize: 12,
+          lineHeight: 1.5,
+          textAlign: 'left',
+          frontImageData: syncSheet,
+          backImageData: syncSingle,
+          printStatus: 'ready',
+          expiresAtMs,
+        });
+        setSavedId(id);
+        setStatusMessage('Saved to your Google account. Synced across devices for 2 hours.');
+        onSaved(id, pickupCode);
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Could not save passport sheet.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDownloadPdf = async () => {
+    if (!singlePhoto) return;
+    setExporting(true);
+    setErrorMessage(null);
+    try {
+      const pdf = await generatePassportA4Pdf({
+        title,
+        passportImageData: singlePhoto,
+        copies,
+      });
+      const url = URL.createObjectURL(pdf.blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = pdf.filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      setStatusMessage(
+        `Exported ${pdf.filename} (${copies} ${copies === 1 ? 'copy' : 'copies'} · ${pdf.pageCount} A4 ${pdf.pageCount === 1 ? 'page' : 'pages'}).`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to generate A4 Passport PDF.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleSharePdf = async () => {
+    if (!singlePhoto) return;
+    setExporting(true);
+    setErrorMessage(null);
+    try {
+      const pdf = await generatePassportA4Pdf({
+        title,
+        passportImageData: singlePhoto,
+        copies,
+      });
+      const file = new File([pdf.blob], pdf.filename, { type: 'application/pdf' });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          title: `${title} (${copies} Passport Copies · A4)`,
+          text: `1.77 × 2.17 in · ${PASSPORT_BG_PALETTE[bgColor].label} BG · ${copies} copies`,
+          files: [file],
+        });
+        setStatusMessage('Shared A4 Passport PDF.');
+      } else {
+        const url = URL.createObjectURL(pdf.blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = pdf.filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        URL.revokeObjectURL(url);
+        setStatusMessage(`Downloaded ${pdf.filename}.`);
+      }
+    } catch {
+      setStatusMessage('Share cancelled.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleRetake = () => {
+    isLoadedPhotoRef.current = false;
+    setRawImage(null);
+    setSinglePhoto(null);
+    setA4SheetImage(null);
+    setQuad(null);
+    setAnalysis(null);
+    setSavedId(null);
+    setStatusMessage(null);
+    setErrorMessage(null);
+    onClearEditing();
+  };
+
+  // Step 1: Choose Background Color (Sky Blue, Blue, White)
+  if (!bgChosen && !rawImage) {
+    return (
+      <section className="max-w-xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+              Choose Passport Background Color
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              1.77 × 2.17 in studio portrait · Opens live camera after selection
+            </p>
+          </div>
+          {onExitScanner && (
+            <button
+              type="button"
+              onClick={onExitScanner}
+              className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Back
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          {(['skyblue', 'blue', 'white'] as PassportBgColor[]).map((option) => {
+            const meta = PASSPORT_BG_PALETTE[option];
+            return (
+              <button
+                key={option}
+                type="button"
+                onClick={() => {
+                  setBgColor(option);
+                  setBgChosen(true);
+                }}
+                className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-3 cursor-pointer"
+              >
+                <div
+                  className="w-full h-20 rounded-lg border border-slate-200 dark:border-slate-600 flex items-center justify-center"
+                  style={{ backgroundColor: meta.hex }}
+                >
+                  <Camera
+                    className={`w-5 h-5 ${
+                      option === 'white' ? 'text-slate-400' : 'text-white/90'
+                    }`}
+                  />
+                </div>
+                <div>
+                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    {meta.label}
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {option === 'skyblue'
+                      ? 'Light studio sky blue'
+                      : option === 'blue'
+                        ? 'Deep passport royal blue'
+                        : 'Clean pure studio white'}
+                  </p>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+    );
+  }
+
+  // Step 2: Live 1.77 × 2.17 in Camera Capture
+  if (!rawImage) {
+    return (
+      <CameraScanner
+        mode="passport"
+        label="Passport Photo (1.77 × 2.17 in)"
+        passportBg={bgColor}
+        getAuthToken={user ? getAuthToken : undefined}
+        onCapture={(url, detectedQuad) => void handleCapturePassport(url, detectedQuad)}
+        onCancel={() => setBgChosen(false)}
+      />
+    );
+  }
+
+  // Step 3: Copy Count Selection + Studio Refinement + A4 Sheet Export
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <div className="lg:col-span-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              A4 Passport Sheet Preview
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              1.77 × 2.17 in · {PASSPORT_BG_PALETTE[bgColor].label} BG · {copies}{' '}
+              {copies === 1 ? 'copy' : 'copies'} · Black borders
+            </p>
+          </div>
+
+          <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setPreviewTab('a4')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                previewTab === 'a4'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              A4 Sheet
+            </button>
+            <button
+              type="button"
+              onClick={() => setPreviewTab('single')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                previewTab === 'single'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              Studio Photo
+            </button>
+          </div>
+        </div>
+
+        <div className="bg-slate-100 dark:bg-slate-950 rounded-xl p-4 sm:p-5 flex flex-col items-center gap-2">
+          {previewTab === 'a4' ? (
+            <div className="w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 overflow-hidden flex items-center justify-center">
+              {a4SheetImage ? (
+                <img
+                  src={a4SheetImage}
+                  alt="A4 passport print sheet with black borders"
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-contain"
+                />
+              ) : (
+                <Loader2 className="w-6 h-6 animate-spin text-slate-400" />
+              )}
+            </div>
+          ) : (
+            <div className="w-full max-w-[270px] aspect-[177/217] bg-white rounded-md shadow-sm border-2 border-black overflow-hidden flex items-center justify-center">
+              {singlePhoto ? (
+                <img
+                  src={singlePhoto}
+                  alt="Studio passport portrait"
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <Loader2 className="w-6 h-6 animate-spin text-slate-400" />
+              )}
+            </div>
+          )}
+
+          {copies > 20 && previewTab === 'a4' && (
+            <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              Page 1 (20 copies) shown · Remaining {copies - 20} copies flow onto A4 Page 2 in PDF
+            </p>
+          )}
+        </div>
+
+        {!isLoadedPhotoRef.current && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <div className="space-y-1">
+              <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  Studio Detail
+                </span>
+                <span className="font-mono tabular-nums">{Math.round(detailStrength * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={0.65}
+                step={0.05}
+                value={detailStrength}
+                onChange={(e) => setDetailStrength(Number(e.target.value))}
+                className="w-full accent-blue-600 cursor-pointer"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">
+                <span>Studio Brightness</span>
+                <span className="font-mono tabular-nums">
+                  {brightnessOffset > 0 ? `+${brightnessOffset}` : brightnessOffset}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={-20}
+                max={30}
+                step={2}
+                value={brightnessOffset}
+                onChange={(e) => setBrightnessOffset(Number(e.target.value))}
+                className="w-full accent-blue-600 cursor-pointer"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">
+                <span>Zoom</span>
+                <span className="font-mono tabular-nums">{zoom.toFixed(2)}×</span>
+              </div>
+              <input
+                type="range"
+                min={0.9}
+                max={1.45}
+                step={0.05}
+                value={zoom}
+                onChange={(e) => setZoom(Number(e.target.value))}
+                className="w-full accent-blue-600 cursor-pointer"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">
+                <span>Head Position</span>
+                <span className="font-mono tabular-nums">{Math.round(offsetY * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={-0.16}
+                max={0.16}
+                step={0.02}
+                value={offsetY}
+                onChange={(e) => setOffsetY(Number(e.target.value))}
+                className="w-full accent-blue-600 cursor-pointer"
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="lg:col-span-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-5">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Copies, Background & Export
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {analyzing
+                ? 'Refining portrait silhouette & studio lighting...'
+                : 'Face preserved · 1.77 × 2.17 in studio portrait'}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleRetake}
+            className="text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Retake</span>
+          </button>
+        </div>
+
+        {/* Copy Count Selector */}
+        <div className="space-y-2.5">
+          <label
+            htmlFor="passport-copies-input"
+            className="block text-sm font-semibold text-slate-800 dark:text-slate-200"
+          >
+            How many copies do you want on A4?
+          </label>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {COPY_PRESETS.map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => setCopies(preset)}
+                className={`min-h-[40px] px-3.5 py-1.5 text-xs font-semibold font-mono tabular-nums rounded-lg border transition-colors cursor-pointer ${
+                  copies === preset
+                    ? 'border-blue-600 bg-blue-600 text-white'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:border-blue-500'
+                }`}
+              >
+                {preset}
+              </button>
+            ))}
+
+            <div className="flex items-center gap-1 ml-auto">
+              <button
+                type="button"
+                aria-label="Decrease copies"
+                onClick={() => setCopies((c) => Math.max(1, c - 1))}
+                className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <input
+                id="passport-copies-input"
+                type="number"
+                min={1}
+                max={40}
+                value={copies}
+                onChange={(e) =>
+                  setCopies(Math.max(1, Math.min(40, Math.round(Number(e.target.value) || 1))))
+                }
+                className="w-16 min-h-[40px] px-2 text-center text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+              <button
+                type="button"
+                aria-label="Increase copies"
+                onClick={() => setCopies((c) => Math.min(40, c + 1))}
+                className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Background Color Switcher */}
+        <div className="space-y-2">
+          <span className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+            Background Color
+          </span>
+          <div className="grid grid-cols-3 gap-2">
+            {(['skyblue', 'blue', 'white'] as PassportBgColor[]).map((option) => {
+              const meta = PASSPORT_BG_PALETTE[option];
+              const active = bgColor === option;
+              return (
+                <button
+                  key={option}
+                  type="button"
+                  onClick={() => setBgColor(option)}
+                  className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer ${
+                    active
+                      ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <span
+                    className="w-4 h-4 rounded-xs border border-slate-300 dark:border-slate-600 shrink-0"
+                    style={{ backgroundColor: meta.hex }}
+                  />
+                  <span>{meta.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="space-y-1">
+            <label htmlFor="passport-title" className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+              Photo Name / Label
+            </label>
+            <input
+              id="passport-title"
+              type="text"
+              maxLength={120}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <span className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+              Print Tone
+            </span>
+            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setColorMode('color')}
+                className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                  colorMode === 'color'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                Color
+              </button>
+              <button
+                type="button"
+                onClick={() => setColorMode('bw')}
+                className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                  colorMode === 'bw'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                B&W
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {errorMessage && (
+          <p className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
+            {errorMessage}
+          </p>
+        )}
+
+        {statusMessage && (
+          <p className="text-xs text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 rounded-lg px-3 py-2">
+            {statusMessage}
+          </p>
+        )}
+
+        <div className="space-y-2.5 pt-1">
+          <button
+            type="button"
+            disabled={!singlePhoto || !a4SheetImage || saving}
+            onClick={() => void handleSaveToCloud()}
+            className="w-full min-h-[44px] px-4 py-2.5 text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            {saving ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : user ? (
+              <CloudUpload className="w-4 h-4" />
+            ) : (
+              <LogIn className="w-4 h-4" />
+            )}
+            <span>
+              {!user
+                ? 'Sign in with Google to Sync (2h)'
+                : savedId
+                  ? 'Update Synced Passport (2h TTL)'
+                  : 'Save & Sync Across Devices (2h)'}
+            </span>
+          </button>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              disabled={!singlePhoto || exporting}
+              onClick={() => void handleDownloadPdf()}
+              className="min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 transition-opacity inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <Download className="w-4 h-4" />
+              <span>Export A4 PDF</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!singlePhoto || exporting}
+              onClick={() => void handleSharePdf()}
+              className="min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <Share2 className="w-4 h-4" />
+              <span>Share PDF</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

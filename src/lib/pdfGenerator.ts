@@ -1,6 +1,7 @@
 import { jsPDF } from 'jspdf';
 import type { ColorMode, ExportMode, TextAlignMode } from '../types';
 import { loadImageElement } from './imageProcessor';
+import { PASSPORT_HEIGHT_MM, PASSPORT_WIDTH_MM } from './passportProcessor';
 
 export interface NidPdfOptions {
   title: string;
@@ -8,6 +9,12 @@ export interface NidPdfOptions {
   backImageData: string;
   colorMode: ColorMode;
   pickupCode: string;
+}
+
+export interface PassportPdfOptions {
+  title: string;
+  passportImageData: string;
+  copies: number;
 }
 
 export interface DocumentPdfOptions {
@@ -246,6 +253,64 @@ export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<G
   return {
     blob,
     filename: `${sanitizeFilename(opts.title)}_A4.pdf`,
+    dataUri,
+    pageCount,
+  };
+}
+
+/**
+ * Generates an A4 PDF with exact 1.77 × 2.17 in (44.96 × 55.12 mm) passport copies,
+ * light white spacing between photos, and crisp solid black borders around every photo.
+ */
+export async function generatePassportA4Pdf(opts: PassportPdfOptions): Promise<GeneratedPdfResult> {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageW = 210;
+  const pageH = 297;
+
+  const totalCopies = Math.max(1, Math.min(40, Math.round(opts.copies)));
+  const maxPerPage = 20; // 4 cols × 5 rows of 44.96×55.12 mm
+  const cols = 4;
+  const pageCount = Math.ceil(totalCopies / maxPerPage);
+
+  let remaining = totalCopies;
+  for (let p = 0; p < pageCount; p++) {
+    if (p > 0) doc.addPage('a4', 'portrait');
+
+    doc.setFillColor(255, 255, 255);
+    doc.rect(0, 0, pageW, pageH, 'F');
+
+    const onThisPage = Math.min(maxPerPage, remaining);
+    remaining -= onThisPage;
+
+    const rowsUsed = Math.ceil(onThisPage / cols);
+    const actualCols = Math.min(cols, onThisPage);
+    const gapMm = rowsUsed >= 5 ? 3.4 : 4.6;
+
+    const gridW = actualCols * PASSPORT_WIDTH_MM + (actualCols - 1) * gapMm;
+    const gridH = rowsUsed * PASSPORT_HEIGHT_MM + (rowsUsed - 1) * gapMm;
+
+    const startX = (pageW - gridW) / 2;
+    const startY = rowsUsed >= 5 ? (pageH - gridH) / 2 : Math.max(12, (pageH - gridH) * 0.25);
+
+    doc.setDrawColor(0, 0, 0);
+    doc.setLineWidth(0.38);
+
+    for (let i = 0; i < onThisPage; i++) {
+      const row = Math.floor(i / cols);
+      const col = i % cols;
+      const x = startX + col * (PASSPORT_WIDTH_MM + gapMm);
+      const y = startY + row * (PASSPORT_HEIGHT_MM + gapMm);
+
+      doc.addImage(opts.passportImageData, 'JPEG', x, y, PASSPORT_WIDTH_MM, PASSPORT_HEIGHT_MM);
+      doc.rect(x, y, PASSPORT_WIDTH_MM, PASSPORT_HEIGHT_MM, 'S');
+    }
+  }
+
+  const blob = doc.output('blob');
+  const dataUri = doc.output('datauristring');
+  return {
+    blob,
+    filename: `${sanitizeFilename(opts.title)}_Passport_A4.pdf`,
     dataUri,
     pageCount,
   };

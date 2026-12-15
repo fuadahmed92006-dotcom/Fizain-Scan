@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
-import { Camera, CreditCard, FileText, LogOut, Moon, RefreshCw, Sun, X } from 'lucide-react';
-import type { ColorMode, ScanJob, ScanType } from './types';
+import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
+import { Camera, CreditCard, FileText, LogOut, Moon, RefreshCw, Sun, User, X } from 'lucide-react';
+import type { ColorMode, ScanJob, WorkspaceMode } from './types';
 import {
   auth,
   ensureUserProfile,
@@ -13,11 +13,12 @@ import {
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { NidStudio } from './components/NidStudio';
 import { DocumentStudio } from './components/DocumentStudio';
+import { PassportStudio } from './components/PassportStudio';
 import { SyncQueuePanel } from './components/SyncQueuePanel';
 
 function FizainScanWorkspace() {
   const [authReady, setAuthReady] = useState(false);
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<FirebaseUser | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [darkMode, setDarkMode] = useState<boolean>(() => {
@@ -31,7 +32,7 @@ function FizainScanWorkspace() {
   const [cameraOpen, setCameraOpen] = useState(false);
   const [colorMode, setColorMode] = useState<ColorMode>('bw');
   const [colorSelected, setColorSelected] = useState(false);
-  const [scanType, setScanType] = useState<ScanType | null>(null);
+  const [scanType, setScanType] = useState<WorkspaceMode | null>(null);
 
   const [scans, setScans] = useState<ScanJob[]>([]);
   const [scansLoading, setScansLoading] = useState(false);
@@ -161,7 +162,7 @@ function FizainScanWorkspace() {
     setEditingJob(job);
     setColorMode(job.colorMode);
     setColorSelected(true);
-    setScanType(job.scanType);
+    setScanType(job.language.startsWith('Passport') ? 'passport' : job.scanType);
     setCameraOpen(true);
   };
 
@@ -330,8 +331,8 @@ function FizainScanWorkspace() {
                 </div>
               </section>
             ) : !scanType ? (
-              /* Step 2: Choose NID or Document */
-              <section className="max-w-xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5">
+              /* Step 2: Choose NID, Document, or Passport Image */
+              <section className="max-w-3xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5">
                 <div className="flex items-center justify-between">
                   <div>
                     <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100">
@@ -350,7 +351,7 @@ function FizainScanWorkspace() {
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <button
                     type="button"
                     onClick={() => setScanType('nid')}
@@ -378,13 +379,27 @@ function FizainScanWorkspace() {
                       Clean background, preserve exact text in any language, edit & export A4 PDF.
                     </p>
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setScanType('passport')}
+                    className="p-5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-2 cursor-pointer"
+                  >
+                    <User className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Passport Image
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Sky Blue, Blue, or White studio background, 1.77 × 2.17 in portrait & A4 copies.
+                    </p>
+                  </button>
                 </div>
               </section>
             ) : (
               /* Active Scanner Workspace */
               <div className="space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-xl">
+                  <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-xl">
                     <button
                       type="button"
                       onClick={() => {
@@ -415,33 +430,50 @@ function FizainScanWorkspace() {
                       <FileText className="w-3.5 h-3.5" />
                       <span>Document</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setScanType('passport');
+                        setEditingJob(null);
+                      }}
+                      className={`min-h-[40px] px-4 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer ${
+                        scanType === 'passport'
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      <User className="w-3.5 h-3.5" />
+                      <span>Passport Image</span>
+                    </button>
                   </div>
 
                   <div className="flex items-center gap-2">
-                    <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-xl">
-                      <button
-                        type="button"
-                        onClick={() => handleColorPick('color')}
-                        className={`min-h-[36px] px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                          colorMode === 'color'
-                            ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                            : 'text-slate-600 dark:text-slate-400'
-                        }`}
-                      >
-                        Color
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleColorPick('bw')}
-                        className={`min-h-[36px] px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                          colorMode === 'bw'
-                            ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                            : 'text-slate-600 dark:text-slate-400'
-                        }`}
-                      >
-                        Black & White
-                      </button>
-                    </div>
+                    {scanType !== 'passport' && (
+                      <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-xl">
+                        <button
+                          type="button"
+                          onClick={() => handleColorPick('color')}
+                          className={`min-h-[36px] px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                            colorMode === 'color'
+                              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                              : 'text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          Color
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleColorPick('bw')}
+                          className={`min-h-[36px] px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                            colorMode === 'bw'
+                              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                              : 'text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          Black & White
+                        </button>
+                      </div>
+                    )}
 
                     <button
                       type="button"
@@ -465,6 +497,17 @@ function FizainScanWorkspace() {
                     onExitScanner={() => setScanType(null)}
                     onSaved={(_id, code) =>
                       setNotice(`NID saved to your Google account (Ref ${code}) · Synced across devices for 2 hours.`)
+                    }
+                  />
+                ) : scanType === 'passport' ? (
+                  <PassportStudio
+                    user={user}
+                    onRequestLogin={handleLoginClick}
+                    editingJob={editingJob}
+                    onClearEditing={() => setEditingJob(null)}
+                    onExitScanner={() => setScanType(null)}
+                    onSaved={(_id, code) =>
+                      setNotice(`Passport sheet saved to your Google account (Ref ${code}) · Synced across devices for 2 hours.`)
                     }
                   />
                 ) : (

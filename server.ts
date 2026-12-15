@@ -314,7 +314,8 @@ async function startServer() {
       return;
     }
 
-    const mode = (req.body as Record<string, unknown>).mode === 'nid' ? 'nid' : 'document';
+    const rawMode = (req.body as Record<string, unknown>).mode;
+    const mode = rawMode === 'nid' ? 'nid' : rawMode === 'passport' ? 'passport' : 'document';
 
     try {
       const ai = getGeminiClient();
@@ -330,11 +331,17 @@ async function startServer() {
             },
             {
               text:
-                `Analyze this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in any orientation' : 'looking for a document or white paper sheet'}). ` +
-                `1) Recognize the primary object in view (e.g. "National ID Card", "Printed Document", "Handwritten Paper", "Receipt", "Book Page", or background object). ` +
-                `2) Set isDocument=true if any ID card, plastic card, or paper document is visible. ` +
-                `3) ALWAYS return its 4 outer corner coordinates in corners as [Top-Left, Top-Right, Bottom-Right, Bottom-Left] using 0..1000 (x=0 left to 1000 right, y=0 top to 1000 bottom) tracing the exact visible edges even if skewed/rotated/angled! Return empty array [] ONLY if no card/sheet is in frame. ` +
-                `4) Read visible live text verbatim in original language(s) into liveText, and detectedName if a Name field is visible.`,
+                mode === 'passport'
+                  ? 'Analyze this live camera frame looking for a person portrait or passport-style photo. ' +
+                    '1) Set objectType (e.g. "Portrait Centered", "Head & Shoulders", "No Face Detected"). ' +
+                    '2) Set isDocument=true if a person head/shoulders or portrait photo is clearly visible. ' +
+                    '3) Return 4 corners [Top-Left, Top-Right, Bottom-Right, Bottom-Left] in 0..1000 framing a tight 1.77:2.17 portrait crop around their head and upper shoulders (or empty array [] if no person). ' +
+                    '4) Return empty string for liveText and detectedName.'
+                  : `Analyze this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in any orientation' : 'looking for a document or white paper sheet'}). ` +
+                    `1) Recognize the primary object in view (e.g. "National ID Card", "Printed Document", "Handwritten Paper", "Receipt", "Book Page", or background object). ` +
+                    `2) Set isDocument=true if any ID card, plastic card, or paper document is visible. ` +
+                    `3) ALWAYS return its 4 outer corner coordinates in corners as [Top-Left, Top-Right, Bottom-Right, Bottom-Left] using 0..1000 (x=0 left to 1000 right, y=0 top to 1000 bottom) tracing the exact visible edges even if skewed/rotated/angled! Return empty array [] ONLY if no card/sheet is in frame. ` +
+                    `4) Read visible live text verbatim in original language(s) into liveText, and detectedName if a Name field is visible.`,
             },
           ],
         },
@@ -388,6 +395,99 @@ async function startServer() {
         liveText: typeof parsed.liveText === 'string' ? parsed.liveText.slice(0, 2000) : '',
         detectedName: typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '',
         corners,
+      });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.post('/api/scan/analyze-passport', verifyBearerToken, async (req, res) => {
+    const validated = validateImagePayload(req.body);
+    if ('error' in validated) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    try {
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: validated.mimeType,
+                data: validated.imageBase64,
+              },
+            },
+            {
+              text:
+                'Analyze this portrait photo for passport studio background replacement without modifying the person face. ' +
+                '1) Return normalized 0..1000 faceBox (ymin top of hair, xmin left ear/cheek, ymax bottom of chin, xmax right ear/cheek). ' +
+                '2) Return subjectOutline: 16 to 24 {x, y} points (0..1000) ordered clockwise tracing closely around the outer silhouette of the person (top of hair -> right side of hair/ear -> right neck -> right shoulder to bottom edge -> bottom-left shoulder -> left neck/ear/hair -> top of hair). ' +
+                '3) Estimate exposureDelta (-15 to 30, positive if dark/underexposed) and warmCast (-18 to 18, positive if too yellow/warm) for neutral studio lighting.',
+            },
+          ],
+        },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              ymin: { type: Type.INTEGER },
+              xmin: { type: Type.INTEGER },
+              ymax: { type: Type.INTEGER },
+              xmax: { type: Type.INTEGER },
+              exposureDelta: { type: Type.INTEGER },
+              warmCast: { type: Type.INTEGER },
+              subjectOutline: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    x: { type: Type.INTEGER },
+                    y: { type: Type.INTEGER },
+                  },
+                  required: ['x', 'y'],
+                },
+              },
+            },
+            required: ['ymin', 'xmin', 'ymax', 'xmax', 'exposureDelta', 'warmCast', 'subjectOutline'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        ymin?: number;
+        xmin?: number;
+        ymax?: number;
+        xmax?: number;
+        exposureDelta?: number;
+        warmCast?: number;
+        subjectOutline?: Array<{ x?: number; y?: number }>;
+      };
+
+      const ymin = Math.max(20, Math.min(700, Number(parsed.ymin ?? 110)));
+      const xmin = Math.max(80, Math.min(700, Number(parsed.xmin ?? 260)));
+      const ymax = Math.max(ymin + 120, Math.min(920, Number(parsed.ymax ?? 660)));
+      const xmax = Math.max(xmin + 100, Math.min(920, Number(parsed.xmax ?? 740)));
+
+      const subjectOutline = Array.isArray(parsed.subjectOutline)
+        ? parsed.subjectOutline
+            .slice(0, 32)
+            .map((pt) => ({
+              x: Math.max(0, Math.min(1000, Number(pt?.x ?? 500))),
+              y: Math.max(0, Math.min(1000, Number(pt?.y ?? 500))),
+            }))
+        : [];
+
+      res.json({
+        faceBox: { ymin, xmin, ymax, xmax },
+        subjectOutline,
+        exposureDelta: Math.max(-15, Math.min(30, Number(parsed.exposureDelta ?? 8))),
+        warmCast: Math.max(-18, Math.min(18, Number(parsed.warmCast ?? 0))),
       });
     } catch (err) {
       const formatted = formatGeminiError(err);
