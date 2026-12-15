@@ -69,11 +69,169 @@ googleProvider.setCustomParameters({ prompt: 'select_account' });
 // Store Google Workspace access token strictly in memory (never in localStorage/sessionStorage).
 let cachedDriveAccessToken: string | null = null;
 let cachedDriveTokenUid: string | null = null;
+let cachedDriveTokenExpiresAt = 0;
+let silentRefreshPromise: Promise<string | null> | null = null;
+let backgroundRefreshTimer: number | null = null;
+const driveListeners = new Set<() => void>();
+
+interface GisTokenResponse {
+  access_token?: string;
+  expires_in?: number;
+  error?: string;
+}
+
+interface GisOauth2Client {
+  initTokenClient: (config: {
+    client_id: string;
+    scope: string;
+    callback: (resp: GisTokenResponse) => void;
+    error_callback?: () => void;
+  }) => {
+    requestAccessToken: (opts?: { prompt?: string; login_hint?: string }) => void;
+  };
+}
+
+function notifyDriveListeners(): void {
+  for (const listener of driveListeners) {
+    try {
+      listener();
+    } catch {
+      // Ignore listener failures
+    }
+  }
+}
+
+function setCachedDriveToken(token: string, uid: string, expiresInSec = 3500): void {
+  cachedDriveAccessToken = token;
+  cachedDriveTokenUid = uid;
+  cachedDriveTokenExpiresAt = Date.now() + Math.max(120, expiresInSec - 120) * 1000;
+  scheduleBackgroundDriveRefresh();
+  notifyDriveListeners();
+}
+
+function clearScheduledDriveRefresh(): void {
+  if (backgroundRefreshTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(backgroundRefreshTimer);
+    backgroundRefreshTimer = null;
+  }
+}
+
+function scheduleBackgroundDriveRefresh(): void {
+  clearScheduledDriveRefresh();
+  if (typeof window === 'undefined' || !auth.currentUser) return;
+  const delayMs = Math.max(60_000, Math.min(45 * 60_000, cachedDriveTokenExpiresAt - Date.now()));
+  backgroundRefreshTimer = window.setTimeout(() => {
+    const activeUser = auth.currentUser;
+    if (activeUser) {
+      void trySilentDriveRefresh(activeUser.email);
+    }
+  }, delayMs);
+}
+
+let gsiScriptPromise: Promise<boolean> | null = null;
+
+function ensureGsiLoaded(): Promise<boolean> {
+  if (typeof window === 'undefined') return Promise.resolve(false);
+  const w = window as unknown as { google?: { accounts?: { oauth2?: GisOauth2Client } } };
+  if (w.google?.accounts?.oauth2) return Promise.resolve(true);
+  if (gsiScriptPromise) return gsiScriptPromise;
+
+  gsiScriptPromise = new Promise<boolean>((resolve) => {
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src="https://accounts.google.com/gsi/client"]'
+    );
+    if (existing) {
+      existing.addEventListener('load', () => resolve(true), { once: true });
+      existing.addEventListener('error', () => resolve(false), { once: true });
+      window.setTimeout(() => resolve(Boolean((window as unknown as { google?: { accounts?: { oauth2?: unknown } } }).google?.accounts?.oauth2)), 2500);
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.onload = () => resolve(true);
+    script.onerror = () => resolve(false);
+    document.head.appendChild(script);
+  });
+  return gsiScriptPromise;
+}
+
+export async function trySilentDriveRefresh(loginHint?: string | null): Promise<string | null> {
+  const activeUser = auth.currentUser;
+  const oAuthClientId = (firebaseConfig as { oAuthClientId?: string }).oAuthClientId;
+  if (!activeUser || !oAuthClientId) return null;
+  if (
+    cachedDriveAccessToken &&
+    cachedDriveTokenUid === activeUser.uid &&
+    Date.now() < cachedDriveTokenExpiresAt
+  ) {
+    return cachedDriveAccessToken;
+  }
+  if (silentRefreshPromise) return silentRefreshPromise;
+
+  silentRefreshPromise = (async () => {
+    const loaded = await ensureGsiLoaded();
+    const w = window as unknown as { google?: { accounts?: { oauth2?: GisOauth2Client } } };
+    const oauth2 = loaded ? w.google?.accounts?.oauth2 : undefined;
+    if (!oauth2) return null;
+
+    return new Promise<string | null>((resolve) => {
+      let settled = false;
+      const done = (val: string | null) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(val);
+      };
+      const timer = window.setTimeout(() => done(null), 3500);
+
+      try {
+        const client = oauth2.initTokenClient({
+          client_id: oAuthClientId,
+          scope: GOOGLE_DRIVE_SCOPES.join(' '),
+          callback: (resp) => {
+            if (resp.access_token && auth.currentUser?.uid === activeUser.uid) {
+              setCachedDriveToken(resp.access_token, activeUser.uid, Number(resp.expires_in ?? 3500));
+              done(resp.access_token);
+            } else {
+              done(null);
+            }
+          },
+          error_callback: () => done(null),
+        });
+        client.requestAccessToken({
+          prompt: '',
+          login_hint: loginHint || activeUser.email || undefined,
+        });
+      } catch {
+        done(null);
+      }
+    });
+  })().finally(() => {
+    silentRefreshPromise = null;
+  });
+
+  return silentRefreshPromise;
+}
+
+export function subscribeDriveConnection(listener: () => void): () => void {
+  driveListeners.add(listener);
+  return () => {
+    driveListeners.delete(listener);
+  };
+}
 
 onAuthStateChanged(auth, (currentUser) => {
   if (!currentUser || (cachedDriveTokenUid && cachedDriveTokenUid !== currentUser.uid)) {
     cachedDriveAccessToken = null;
     cachedDriveTokenUid = null;
+    cachedDriveTokenExpiresAt = 0;
+    clearScheduledDriveRefresh();
+    notifyDriveListeners();
+  }
+  if (currentUser && !getDriveAccessToken()) {
+    void trySilentDriveRefresh(currentUser.email);
   }
 });
 
@@ -140,15 +298,18 @@ export async function signInWithGoogle(): Promise<User> {
   const result = await signInWithPopup(auth, googleProvider);
   const credential = GoogleAuthProvider.credentialFromResult(result);
   if (credential?.accessToken) {
-    cachedDriveAccessToken = credential.accessToken;
-    cachedDriveTokenUid = result.user.uid;
+    setCachedDriveToken(credential.accessToken, result.user.uid);
   }
   return result.user;
 }
 
 export function getDriveAccessToken(): string | null {
   const uid = auth.currentUser?.uid ?? null;
-  if (!uid || (cachedDriveTokenUid && cachedDriveTokenUid !== uid)) {
+  if (
+    !uid ||
+    (cachedDriveTokenUid && cachedDriveTokenUid !== uid) ||
+    (cachedDriveTokenExpiresAt > 0 && Date.now() >= cachedDriveTokenExpiresAt)
+  ) {
     return null;
   }
   return cachedDriveAccessToken;
@@ -157,16 +318,22 @@ export function getDriveAccessToken(): string | null {
 export function clearDriveAccessToken(): void {
   cachedDriveAccessToken = null;
   cachedDriveTokenUid = null;
+  cachedDriveTokenExpiresAt = 0;
+  clearScheduledDriveRefresh();
+  notifyDriveListeners();
 }
 
 export async function requestDriveAccessToken(): Promise<string | null> {
   const existing = getDriveAccessToken();
   if (existing) return existing;
+  if (auth.currentUser) {
+    const silent = await trySilentDriveRefresh(auth.currentUser.email);
+    if (silent) return silent;
+  }
   const result = await signInWithPopup(auth, googleProvider);
   const credential = GoogleAuthProvider.credentialFromResult(result);
   if (credential?.accessToken) {
-    cachedDriveAccessToken = credential.accessToken;
-    cachedDriveTokenUid = result.user.uid;
+    setCachedDriveToken(credential.accessToken, result.user.uid);
     return cachedDriveAccessToken;
   }
   return null;
@@ -184,7 +351,7 @@ async function ensureFizainDriveFolder(accessToken: string): Promise<string | nu
   );
   if (searchRes.status === 401) {
     clearDriveAccessToken();
-    throw new Error('Google Drive authorization expired. Please reconnect and try again.');
+    throw new Error('DRIVE_UNAUTHORIZED');
   }
   if (searchRes.ok) {
     const searchData = (await searchRes.json()) as { files?: Array<{ id?: string }> };
@@ -209,19 +376,11 @@ async function ensureFizainDriveFolder(accessToken: string): Promise<string | nu
   return created.id ?? null;
 }
 
-export async function uploadPdfToGoogleDrive(
+async function performDrivePdfUpload(
+  token: string,
   pdfBlob: Blob,
-  fileName: string
+  cleanName: string
 ): Promise<{ id: string; webViewLink?: string }> {
-  let token = getDriveAccessToken();
-  if (!token) {
-    token = await requestDriveAccessToken();
-  }
-  if (!token) {
-    throw new Error('Google Drive access token is required to save this PDF.');
-  }
-
-  const cleanName = (fileName.trim() || `Fizain_Scan_${Date.now()}.pdf`).slice(0, 120);
   const folderId = await ensureFizainDriveFolder(token);
   const metadata: { name: string; mimeType: string; parents?: string[] } = {
     name: cleanName,
@@ -249,12 +408,36 @@ export async function uploadPdfToGoogleDrive(
 
   if (uploadRes.status === 401) {
     clearDriveAccessToken();
-    throw new Error('Google Drive session expired. Please reconnect your Google account.');
+    throw new Error('DRIVE_UNAUTHORIZED');
   }
   if (!uploadRes.ok) {
     throw new Error('Could not save PDF to Google Drive. Please try again.');
   }
   return (await uploadRes.json()) as { id: string; webViewLink?: string };
+}
+
+export async function uploadPdfToGoogleDrive(
+  pdfBlob: Blob,
+  fileName: string
+): Promise<{ id: string; webViewLink?: string }> {
+  const cleanName = (fileName.trim() || `Fizain_Scan_${Date.now()}.pdf`).slice(0, 120);
+  let token = await requestDriveAccessToken();
+  if (!token) {
+    throw new Error('Sign in with Google to save projects to Google Drive.');
+  }
+
+  try {
+    return await performDrivePdfUpload(token, pdfBlob, cleanName);
+  } catch (err) {
+    if (err instanceof Error && err.message === 'DRIVE_UNAUTHORIZED') {
+      token = await requestDriveAccessToken();
+      if (!token) {
+        throw new Error('Google Drive authorization expired. Please try again.');
+      }
+      return await performDrivePdfUpload(token, pdfBlob, cleanName);
+    }
+    throw err;
+  }
 }
 
 export async function signOutUser(): Promise<void> {

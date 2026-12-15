@@ -1340,7 +1340,7 @@ export function NidStudio({
             className="w-full min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
             <HardDrive className="w-4 h-4" />
-            <span>Save PDF to Google Drive</span>
+            <span>Save On Drive</span>
           </button>
         </div>
       </div>

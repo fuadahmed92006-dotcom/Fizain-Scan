@@ -4,6 +4,7 @@ import {
   Camera,
   CloudUpload,
   Download,
+  HardDrive,
   Loader2,
   LogIn,
   Minus,
@@ -39,7 +40,7 @@ import {
 } from '../lib/passportProcessor';
 import type { QuadPoints } from '../lib/perspectiveScanner';
 import { generatePassportA4Pdf } from '../lib/pdfGenerator';
-import { createScanJob, updateScanJobFields } from '../lib/firebase';
+import { createScanJob, updateScanJobFields, uploadPdfToGoogleDrive } from '../lib/firebase';
 import {
   clearStudioDraft,
   enqueuePendingSync,
@@ -551,6 +552,27 @@ export function PassportStudio({
       );
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to generate A4 Passport PDF.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleSavePdfToDrive = async () => {
+    if (!singlePhoto) return;
+    setExporting(true);
+    setErrorMessage(null);
+    try {
+      const pdf = await generatePassportA4Pdf({
+        title,
+        passportImageData: singlePhoto,
+        copies,
+        sizeId,
+        showBorders,
+      });
+      await uploadPdfToGoogleDrive(pdf.blob, pdf.filename);
+      setStatusMessage(`Saved ${pdf.filename} to Google Drive ("Fizain Scan" folder).`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to save Passport PDF to Google Drive.');
     } finally {
       setExporting(false);
     }
@@ -1250,6 +1272,16 @@ export function PassportStudio({
               <span>Share PDF</span>
             </button>
           </div>
+
+          <button
+            type="button"
+            disabled={!singlePhoto || exporting}
+            onClick={() => void handleSavePdfToDrive()}
+            className="w-full min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <HardDrive className="w-4 h-4" />
+            <span>Save On Drive</span>
+          </button>
         </div>
       </div>
     </div>

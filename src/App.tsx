@@ -9,6 +9,7 @@ import {
   requestDriveAccessToken,
   signInWithGoogle,
   signOutUser,
+  subscribeDriveConnection,
   subscribeUserScans,
   updateUserPreferences,
   upsertProjectJob,
@@ -106,6 +107,14 @@ function FizainScanWorkspace() {
   const [notice, setNotice] = useState<string | null>(null);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [navSaving, setNavSaving] = useState(false);
+  const [driveConnected, setDriveConnected] = useState(() => Boolean(getDriveAccessToken()));
+
+  useEffect(() => {
+    setDriveConnected(Boolean(getDriveAccessToken()));
+    return subscribeDriveConnection(() => {
+      setDriveConnected(Boolean(getDriveAccessToken()));
+    });
+  }, []);
 
   const promotionPromiseRef = useRef<Promise<number> | null>(null);
   const studioSaveNowRef = useRef<(() => Promise<void>) | null>(null);
@@ -715,7 +724,7 @@ function FizainScanWorkspace() {
                       </p>
                     )}
                   </div>
-                  {!getDriveAccessToken() && (
+                  {!driveConnected && (
                     <button
                       type="button"
                       onClick={() => void handleConnectDrive()}

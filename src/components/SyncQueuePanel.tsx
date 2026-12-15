@@ -1,7 +1,12 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Download, FolderOpen, Loader2, Printer, Share2, Trash2 } from 'lucide-react';
+import { CheckCircle2, Download, FolderOpen, HardDrive, Loader2, Printer, Share2, Trash2 } from 'lucide-react';
 import type { ScanJob } from '../types';
-import { deleteScanJob, getScanDocumentPages, markScanAsPrinted } from '../lib/firebase';
+import {
+  deleteScanJob,
+  getScanDocumentPages,
+  markScanAsPrinted,
+  uploadPdfToGoogleDrive,
+} from '../lib/firebase';
 import { loadJobPageScales } from '../lib/localDraftStore';
 import { generateDocumentA4Pdf, generateNidA4Pdf } from '../lib/pdfGenerator';
 
@@ -115,6 +120,22 @@ export function SyncQueuePanel({
       anchor.remove();
       URL.revokeObjectURL(url);
       setFeedback(`Downloaded ${pdf.filename}.`);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSaveOnDrive = async (job: ScanJob) => {
+    setBusyId(job.id);
+    setFeedback(null);
+    try {
+      const pdf = await buildPdf(job);
+      await uploadPdfToGoogleDrive(pdf.blob, pdf.filename);
+      setFeedback(`Saved ${pdf.filename} to Google Drive ("Fizain Scan" folder).`);
+    } catch (err) {
+      setFeedback(
+        err instanceof Error ? err.message : 'Could not save project to Google Drive.'
+      );
     } finally {
       setBusyId(null);
     }
@@ -331,6 +352,20 @@ export function SyncQueuePanel({
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>PDF</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busyId === job.id}
+                  onClick={() => void handleSaveOnDrive(job)}
+                  className="min-h-[40px] px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  {busyId === job.id ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <HardDrive className="w-3.5 h-3.5" />
+                  )}
+                  <span>Save On Drive</span>
                 </button>
 
                 <button
