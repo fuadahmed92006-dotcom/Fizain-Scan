@@ -5,6 +5,7 @@ import {
   CloudUpload,
   Crop,
   Download,
+  HardDrive,
   Loader2,
   LogIn,
   RotateCcw,
@@ -27,7 +28,12 @@ import {
   type QuadPoints,
 } from '../lib/perspectiveScanner';
 import { generateNidA4Pdf } from '../lib/pdfGenerator';
-import { updateScanJobFields, upsertProjectJob } from '../lib/firebase';
+import {
+  getDriveAccessToken,
+  updateScanJobFields,
+  uploadPdfToGoogleDrive,
+  upsertProjectJob,
+} from '../lib/firebase';
 import {
   clearStudioDraft,
   enqueuePendingSync,
@@ -446,13 +452,19 @@ export function NidStudio({
             const mimeMatch = payloadImage.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
             const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
 
+            const driveToken = getDriveAccessToken();
+            const nidHeaders: Record<string, string> = {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            };
+            if (driveToken) {
+              nidHeaders['X-Drive-Access-Token'] = driveToken;
+            }
+
             const res = await fetch('/api/scan/analyze-nid', {
               method: 'POST',
               signal: controller.signal,
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${token}`,
-              },
+              headers: nidHeaders,
               body: JSON.stringify({
                 imageBase64: payloadImage,
                 mimeType,
@@ -818,6 +830,28 @@ export function NidStudio({
       setStatusMessage(`Downloaded ${pdf.filename} (A4 PDF).`);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'PDF export failed.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleSavePdfToDrive = async () => {
+    if (!front || !back) return;
+    setExporting(true);
+    setErrorMessage(null);
+    try {
+      const pdf = await generateNidA4Pdf({
+        title,
+        frontImageData: front.enhanced,
+        backImageData: back.enhanced,
+        colorMode,
+        pickupCode,
+        pageOrientation,
+      });
+      await uploadPdfToGoogleDrive(pdf.blob, pdf.filename);
+      setStatusMessage(`Saved ${pdf.filename} to Google Drive ("Fizain Scan" folder).`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to save NID PDF to Google Drive.');
     } finally {
       setExporting(false);
     }
@@ -1298,6 +1332,16 @@ export function NidStudio({
               <span>Share PDF</span>
             </button>
           </div>
+
+          <button
+            type="button"
+            disabled={!front || !back || exporting}
+            onClick={() => void handleSavePdfToDrive()}
+            className="w-full min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <HardDrive className="w-4 h-4" />
+            <span>Save PDF to Google Drive</span>
+          </button>
         </div>
       </div>
     </div>

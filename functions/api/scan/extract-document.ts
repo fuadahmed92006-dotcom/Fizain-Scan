@@ -1,7 +1,19 @@
+import { analyzeWithCloudVision, resolveCloudVisionApiKey } from '../../../shared/cloudVision';
+import {
+  buildFusedGroundingPrompt,
+  extractTextWithGoogleDriveOcr,
+  resolveDriveAccessTokenHeader,
+} from '../../../shared/googleDriveOcr';
+
 interface PagesContext {
   request: Request;
   env: {
     GEMINI_API_KEY?: string;
+    CLOUD_VISION_API_KEY?: string;
+    GOOGLE_CLOUD_VISION_API_KEY?: string;
+    CLOUD_VISION_API?: string;
+    VISION_API_KEY?: string;
+    GOOGLE_VISION_API_KEY?: string;
   };
 }
 
@@ -49,6 +61,19 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     return jsonResponse({ error: 'Invalid or oversized image.' }, 400);
   }
 
+  const visionKey = resolveCloudVisionApiKey(context.env);
+  const driveToken = resolveDriveAccessTokenHeader(context.request.headers.get('X-Drive-Access-Token'));
+  const [vision, driveOcr] = await Promise.all([
+    analyzeWithCloudVision(
+      cleanBase64,
+      ['DOCUMENT_TEXT_DETECTION'],
+      visionKey,
+      2400
+    ),
+    extractTextWithGoogleDriveOcr(cleanBase64, mimeType, driveToken, 2800),
+  ]);
+  const fusedGrounding = buildFusedGroundingPrompt(vision, driveOcr);
+
   const geminiRes = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${encodeURIComponent(apiKey)}`,
     {
@@ -58,7 +83,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         systemInstruction: {
           parts: [
             {
-              text: 'You are a high-accuracy multilingual OCR engine. Never alter, translate, or omit source text. Output exact verbatim transcription.',
+              text: 'You are a high-accuracy Triple-AI multilingual OCR engine pairing Gemini with Google Cloud Vision OCR and Google Drive Document OCR. Never alter, translate, or omit source text. Output exact verbatim transcription.',
             },
           ],
         },
@@ -68,7 +93,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  'Transcribe EVERY visible word, number, heading, and line verbatim in its original language(s) (Latin, Bengali, Arabic, Devanagari, CJK, etc.) even if the photo is sideways or upside-down, without altering text. If there is a Name field in ANY language (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. — excluding Father/Mother/Guardian fields), put that person name in detectedName (empty string if none). Look closely at all 4 borders and set ymin, xmin, ymax, xmax (0-1000) tightly hugging ONLY the opaque physical paper sheet — strictly EXCLUDE any remaining desk background, cast shadow, finger, or lamination plastic rim (0,0,1000,1000 only if clean paper fills 100% edge-to-edge). Return JSON with fields: detectedLanguage, detectedName, suggestedTitle (use detectedName if present, else short 3-6 word title), orientationDegrees (exact clockwise rotation 0, 90, 180, or 270 needed to turn THIS image upright right-side-up), extractedText, blocks (array of {type: "heading"|"subheading"|"paragraph"|"bullet", text, align: "left"|"center"|"right"}), ymin, xmin, ymax, xmax (0-1000).',
+                  'Transcribe EVERY visible word, number, heading, and line verbatim in its original language(s) (Latin, Bengali, Arabic, Devanagari, CJK, etc.) even if the photo is sideways or upside-down, without altering text.' +
+                  (fusedGrounding || ' ') +
+                  'If there is a Name field in ANY language (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. — excluding Father/Mother/Guardian fields), put that person name in detectedName (empty string if none). Look closely at all 4 borders and set ymin, xmin, ymax, xmax (0-1000) tightly hugging ONLY the opaque physical paper sheet — strictly EXCLUDE any remaining desk background, cast shadow, finger, or lamination plastic rim (0,0,1000,1000 only if clean paper fills 100% edge-to-edge). Return JSON with fields: detectedLanguage, detectedName, suggestedTitle (use detectedName if present, else short 3-6 word title), orientationDegrees (exact clockwise rotation 0, 90, 180, or 270 needed to turn THIS image upright right-side-up), extractedText, blocks (array of {type: "heading"|"subheading"|"paragraph"|"bullet", text, align: "left"|"center"|"right"}), ymin, xmin, ymax, xmax (0-1000).',
               },
             ],
           },
@@ -115,12 +142,13 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const rawOrient = Number(parsed.orientationDegrees ?? 0);
   const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
 
+  const geminiText = typeof parsed.extractedText === 'string' ? parsed.extractedText.trim() : '';
   return jsonResponse({
-    detectedLanguage: typeof parsed.detectedLanguage === 'string' && parsed.detectedLanguage ? parsed.detectedLanguage : 'Auto-detected',
+    detectedLanguage: typeof parsed.detectedLanguage === 'string' && parsed.detectedLanguage ? parsed.detectedLanguage : (vision?.detectedLanguage || 'Auto-detected'),
     detectedName,
     suggestedTitle: (detectedName || rawTitle || 'Scanned Document').slice(0, 100),
     orientationDegrees,
-    extractedText: typeof parsed.extractedText === 'string' ? parsed.extractedText : '',
+    extractedText: geminiText || vision?.ocrText || driveOcr?.ocrText || '',
     boundingBox: { ymin, xmin, ymax, xmax },
     blocks,
   });

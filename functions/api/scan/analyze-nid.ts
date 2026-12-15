@@ -1,7 +1,19 @@
+import { analyzeWithCloudVision, resolveCloudVisionApiKey } from '../../../shared/cloudVision';
+import {
+  buildFusedGroundingPrompt,
+  extractTextWithGoogleDriveOcr,
+  resolveDriveAccessTokenHeader,
+} from '../../../shared/googleDriveOcr';
+
 interface PagesContext {
   request: Request;
   env: {
     GEMINI_API_KEY?: string;
+    CLOUD_VISION_API_KEY?: string;
+    GOOGLE_CLOUD_VISION_API_KEY?: string;
+    CLOUD_VISION_API?: string;
+    VISION_API_KEY?: string;
+    GOOGLE_VISION_API_KEY?: string;
   };
 }
 
@@ -51,6 +63,18 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
 
   const side = body.side === 'back' ? 'back' : 'front';
   const alreadyCropped = Boolean(body.alreadyCropped);
+  const visionKey = resolveCloudVisionApiKey(context.env);
+  const driveToken = resolveDriveAccessTokenHeader(context.request.headers.get('X-Drive-Access-Token'));
+  const [vision, driveOcr] = await Promise.all([
+    analyzeWithCloudVision(
+      cleanBase64,
+      ['DOCUMENT_TEXT_DETECTION', 'OBJECT_LOCALIZATION', 'FACE_DETECTION'],
+      visionKey,
+      2000
+    ),
+    extractTextWithGoogleDriveOcr(cleanBase64, mimeType, driveToken, 2400),
+  ]);
+  const fusedGrounding = buildFusedGroundingPrompt(vision, driveOcr);
 
   const geminiRes = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${encodeURIComponent(apiKey)}`,
@@ -64,7 +88,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  `Locate and verify the orientation of the ${side} side of this physical ID / NID card. ` +
+                  `Locate and verify the orientation of the ${side} side of this physical ID / NID card.${fusedGrounding}\n` +
                   (alreadyCropped
                     ? 'This image is ALREADY cropped horizontally to the card. Determine ONLY whether it is right-side-up (0) or upside-down (180). Never output 90 or 270. '
                     : 'The user may rotate phone to 0°, 90°, 180°, or 270°. Return bounding box (ymin, xmin, ymax, xmax) tightly wrapping ONLY the inner opaque card edges — strictly EXCLUDE any clear lamination plastic sleeve, glare rim, or desk around it. ') +

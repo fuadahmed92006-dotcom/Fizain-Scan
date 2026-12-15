@@ -1,7 +1,19 @@
+import { analyzeWithCloudVision, resolveCloudVisionApiKey } from '../../../shared/cloudVision';
+import {
+  buildFusedGroundingPrompt,
+  extractTextWithGoogleDriveOcr,
+  resolveDriveAccessTokenHeader,
+} from '../../../shared/googleDriveOcr';
+
 interface PagesContext {
   request: Request;
   env: {
     GEMINI_API_KEY?: string;
+    CLOUD_VISION_API_KEY?: string;
+    GOOGLE_CLOUD_VISION_API_KEY?: string;
+    CLOUD_VISION_API?: string;
+    VISION_API_KEY?: string;
+    GOOGLE_VISION_API_KEY?: string;
   };
 }
 
@@ -50,6 +62,23 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   }
 
   const mode = body.mode === 'nid' ? 'nid' : body.mode === 'passport' ? 'passport' : 'document';
+  const visionKey = resolveCloudVisionApiKey(context.env);
+  const driveToken =
+    mode !== 'passport'
+      ? resolveDriveAccessTokenHeader(context.request.headers.get('X-Drive-Access-Token'))
+      : null;
+  const [vision, driveOcr] = await Promise.all([
+    analyzeWithCloudVision(
+      cleanBase64,
+      mode === 'passport'
+        ? ['DOCUMENT_TEXT_DETECTION', 'OBJECT_LOCALIZATION', 'FACE_DETECTION', 'LABEL_DETECTION']
+        : ['DOCUMENT_TEXT_DETECTION', 'OBJECT_LOCALIZATION', 'LABEL_DETECTION'],
+      visionKey,
+      1600
+    ),
+    extractTextWithGoogleDriveOcr(cleanBase64, mimeType, driveToken, 1900),
+  ]);
+  const fusedGrounding = buildFusedGroundingPrompt(vision, driveOcr);
 
   const geminiRes = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${encodeURIComponent(apiKey)}`,
@@ -61,7 +90,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           parts: [
             {
               text:
-                'You are an ultra-accurate human-like visual document intelligence brain. You understand accepted vs rejected subjects in every scan mode (NID card, Document sheet, Passport portrait), strictly exclude all lamination plastic pouches, polythene ("politin") sleeves, keyboards, desks, hands, and shadows, and lock 4 tight perspective corners exclusively onto the white opaque card or paper area containing printed/handwritten text.',
+                'You are an ultra-accurate Triple-AI human-like visual document intelligence brain pairing Gemini vision with Google Cloud Vision detections and Google Drive OCR. You understand accepted vs rejected subjects in every scan mode (NID card, Document sheet, Passport portrait), strictly exclude all lamination plastic pouches, polythene ("politin") sleeves, keyboards, desks, hands, and shadows, and lock 4 tight perspective corners exclusively onto the white opaque card or paper area containing printed/handwritten text.',
             },
           ],
         },
@@ -77,7 +106,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                       : mode === 'passport'
                         ? 'Passport Studio Portrait'
                         : 'Paper Document / Text Sheet'
-                  }). Think step-by-step like a real human inspector before placing any corners:\n\n` +
+                  }).${fusedGrounding}\nThink step-by-step like a real human inspector before placing any corners:\n\n` +
                   `1) visibleObjects: Array of ALL distinct objects seen in the frame (e.g., ["White NID Card Back", "Green Plastic Lamination Pouch", "Black Keyboard", "Wooden Desk", "Barcode", "Hand"]).\n` +
                   `2) avoidObjects: Array of objects in the scene to STRICTLY AVOID and NEVER include inside the 4 warp corners:\n` +
                   `   - ALL PLASTIC & POLYTHENE ("POLITIN") OBJECTS: Clear lamination plastic pouches, green/blue/yellow/cloudy/frosted lamination sleeves, sealed plastic rims sticking out around a card, polythene bags/covers, cellophane wrap, binder pockets, tape, shiny plastic glare.\n` +
@@ -152,6 +181,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const rawOrient = Number(parsed.orientationDegrees ?? 0);
   const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
 
+  const geminiLiveText = typeof parsed.liveText === 'string' ? parsed.liveText.trim() : '';
+  const mergedLiveText = geminiLiveText || vision?.ocrText || driveOcr?.ocrText || '';
+
   return jsonResponse({
     objectType: typeof parsed.objectType === 'string' && parsed.objectType ? parsed.objectType.slice(0, 60) : 'Scanning...',
     visibleObjects,
@@ -163,7 +195,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     placementOk: parsed.placementOk !== undefined ? Boolean(parsed.placementOk) : Boolean(parsed.poseReady),
     poseReady: Boolean(parsed.poseReady),
     guidance: typeof parsed.guidance === 'string' ? parsed.guidance.slice(0, 80) : '',
-    liveText: typeof parsed.liveText === 'string' ? parsed.liveText.slice(0, 2000) : '',
+    liveText: mergedLiveText.slice(0, 2000),
     detectedName: typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '',
     corners,
   });

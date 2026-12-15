@@ -4,6 +4,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { analyzeWithCloudVision, resolveCloudVisionApiKey } from './shared/cloudVision';
+import {
+  buildFusedGroundingPrompt,
+  extractTextWithGoogleDriveOcr,
+  resolveDriveAccessTokenHeader,
+} from './shared/googleDriveOcr';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -109,6 +115,8 @@ async function startServer() {
       ok: true,
       model: 'gemini-4-hydrogen',
       configured: Boolean(process.env.GEMINI_API_KEY),
+      cloudVisionConfigured: Boolean(resolveCloudVisionApiKey()),
+      driveOcrSupported: true,
     });
   });
 
@@ -125,6 +133,17 @@ async function startServer() {
 
     try {
       const ai = getGeminiClient();
+      const driveToken = resolveDriveAccessTokenHeader(req.headers['x-drive-access-token']);
+      const [vision, driveOcr] = await Promise.all([
+        analyzeWithCloudVision(
+          validated.imageBase64,
+          ['DOCUMENT_TEXT_DETECTION', 'OBJECT_LOCALIZATION', 'FACE_DETECTION'],
+          resolveCloudVisionApiKey(),
+          2000
+        ),
+        extractTextWithGoogleDriveOcr(validated.imageBase64, validated.mimeType, driveToken, 2400),
+      ]);
+      const fusedGrounding = buildFusedGroundingPrompt(vision, driveOcr);
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: {
@@ -137,7 +156,8 @@ async function startServer() {
             },
             {
               text:
-                `Inspect the ${side} side of this physical ID / NID card like a careful human scanner. ` +
+                `Inspect the ${side} side of this physical ID / NID card like a careful Triple-AI human scanner pairing Gemini vision with Google Cloud Vision detections and Google Drive OCR. ` +
+                fusedGrounding +
                 (alreadyCropped
                   ? 'This image is pre-cropped around the card area. Look closely at all 4 borders: if ANY transparent, frosted, or glossy lamination plastic pouch rim, sealed plastic sleeve edge, shadow, or desk border is visible around the opaque printed card, set normalized (0 to 1000) ymin, xmin, ymax, xmax tightly INSIDE ONLY the clean opaque physical ID card (excluding 100% of lamination plastic edges and background, without clipping card text/photo/emblem/barcode). If the opaque card already fills the image cleanly edge-to-edge, return ymin=0, xmin=0, ymax=1000, xmax=1000. Also determine ONLY whether the card is right-side-up (0) or upside-down (180)! Never output 90 or 270. '
                   : 'The user may have held their camera at any angle (0°, 90°, 180°, or 270°). Return normalized bounding box coordinates from 0 to 1000 (ymin, xmin, ymax, xmax) tightly wrapping ONLY the inner opaque physical card edges — strictly EXCLUDE any clear/frosted/glossy lamination plastic pouch, sealed plastic sleeve border, cast shadow, or table surface around the card, without cutting off any text, photo, barcode, or MRZ. ') +
@@ -223,6 +243,17 @@ async function startServer() {
 
     try {
       const ai = getGeminiClient();
+      const driveToken = resolveDriveAccessTokenHeader(req.headers['x-drive-access-token']);
+      const [vision, driveOcr] = await Promise.all([
+        analyzeWithCloudVision(
+          validated.imageBase64,
+          ['DOCUMENT_TEXT_DETECTION'],
+          resolveCloudVisionApiKey(),
+          2400
+        ),
+        extractTextWithGoogleDriveOcr(validated.imageBase64, validated.mimeType, driveToken, 2800),
+      ]);
+      const fusedGrounding = buildFusedGroundingPrompt(vision, driveOcr);
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: {
@@ -236,6 +267,7 @@ async function startServer() {
             {
               text:
                 'Transcribe EVERY visible word, number, heading, date, and line from this document image verbatim in its original language(s) (any script: Latin, Bengali, Arabic, Devanagari, CJK, etc.), even if captured sideways or upside-down. ' +
+                fusedGrounding +
                 'CRITICAL RULES: Do NOT translate, paraphrase, summarize, fix spelling, or alter any text. Preserve line breaks and paragraph structure faithfully. ' +
                 'Inspect text baselines and headers carefully to return orientationDegrees (0, 90, 180, or 270 clockwise rotation needed to turn THIS image upright right-side-up: 0 = already upright, 90 = turn 90° CW, 180 = upside-down, 270 = turn 270° CW). ' +
                 'If the document contains a Name field in ANY language (e.g. Name:, Full Name:, Applicant Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, Nama:, 姓名:, etc. — ignoring Father/Mother/Guardian fields), put that person\'s exact name in detectedName (empty string if none). ' +
@@ -246,7 +278,7 @@ async function startServer() {
         },
         config: {
           systemInstruction:
-            'You are a high-accuracy multilingual optical character recognition and document boundary engine. Never alter, translate, or omit source text. Output exact verbatim transcription, layout blocks, and tight paper-only bounds excluding lamination plastic or desk background.',
+            'You are a Triple-AI high-accuracy multilingual optical character recognition and document boundary engine combining Gemini Vision with Google Cloud Vision OCR and Google Drive OCR. Never alter, translate, or omit source text. Output exact verbatim transcription, layout blocks, and tight paper-only bounds excluding lamination plastic or desk background.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
@@ -317,13 +349,19 @@ async function startServer() {
 
       const rawOrient = Number(parsed.orientationDegrees ?? 0);
       const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+      const geminiText = typeof parsed.extractedText === 'string' ? parsed.extractedText.trim() : '';
+      const mergedExtractedText = geminiText || vision?.ocrText || driveOcr?.ocrText || '';
+      const resolvedLanguage =
+        typeof parsed.detectedLanguage === 'string' && parsed.detectedLanguage
+          ? parsed.detectedLanguage
+          : vision?.detectedLanguage || 'Auto-detected';
 
       res.json({
-        detectedLanguage: typeof parsed.detectedLanguage === 'string' && parsed.detectedLanguage ? parsed.detectedLanguage : 'Auto-detected',
+        detectedLanguage: resolvedLanguage,
         detectedName,
         suggestedTitle: (detectedName || rawTitle || 'Scanned Document').slice(0, 100),
         orientationDegrees,
-        extractedText: typeof parsed.extractedText === 'string' ? parsed.extractedText : '',
+        extractedText: mergedExtractedText,
         boundingBox: { ymin, xmin, ymax, xmax },
         blocks,
       });
@@ -345,6 +383,22 @@ async function startServer() {
 
     try {
       const ai = getGeminiClient();
+      const driveToken =
+        mode !== 'passport'
+          ? resolveDriveAccessTokenHeader(req.headers['x-drive-access-token'])
+          : null;
+      const [vision, driveOcr] = await Promise.all([
+        analyzeWithCloudVision(
+          validated.imageBase64,
+          mode === 'passport'
+            ? ['DOCUMENT_TEXT_DETECTION', 'OBJECT_LOCALIZATION', 'FACE_DETECTION', 'LABEL_DETECTION']
+            : ['DOCUMENT_TEXT_DETECTION', 'OBJECT_LOCALIZATION', 'LABEL_DETECTION'],
+          resolveCloudVisionApiKey(),
+          1600
+        ),
+        extractTextWithGoogleDriveOcr(validated.imageBase64, validated.mimeType, driveToken, 1900),
+      ]);
+      const fusedGrounding = buildFusedGroundingPrompt(vision, driveOcr);
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: {
@@ -363,7 +417,7 @@ async function startServer() {
                     : mode === 'passport'
                       ? 'Passport Studio Portrait'
                       : 'Paper Document / Text Sheet'
-                }). Think step-by-step like a real human inspector before placing any corners:\n\n` +
+                }).${fusedGrounding}\nThink step-by-step like a real human inspector before placing any corners:\n\n` +
                 `STEP 1 — SEE EVERY OBJECT IN THE SCENE:\n` +
                 `• Scan the entire image top-to-bottom and list ALL distinct objects in visibleObjects (e.g., ["White NID Card Back", "Green Plastic Lamination Pouch", "Black Keyboard", "Wooden Desk", "Barcode", "Hand"]).\n\n` +
                 `STEP 2 — STRICTLY IDENTIFY WHAT TO AVOID (avoidObjects — NEVER WRAP THESE INSIDE CORNERS):\n` +
@@ -392,7 +446,7 @@ async function startServer() {
         },
         config: {
           systemInstruction:
-            'You are an ultra-accurate human-like visual document intelligence brain. You understand accepted vs rejected subjects in every scan mode (NID card, Document sheet, Passport portrait), strictly exclude all lamination plastic pouches, polythene ("politin") sleeves, keyboards, desks, hands, and shadows, and lock 4 tight perspective corners exclusively onto the white opaque card or paper area containing printed/handwritten text.',
+            'You are an ultra-accurate Triple-AI human-like visual document intelligence brain pairing Gemini vision with Google Cloud Vision detections and Google Drive OCR. You understand accepted vs rejected subjects in every scan mode (NID card, Document sheet, Passport portrait), strictly exclude all lamination plastic pouches, polythene ("politin") sleeves, keyboards, desks, hands, and shadows, and lock 4 tight perspective corners exclusively onto the white opaque card or paper area containing printed/handwritten text.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
@@ -482,12 +536,13 @@ async function startServer() {
         }));
       }
 
-      const visibleObjects = Array.isArray(parsed.visibleObjects)
+      const geminiVisible = Array.isArray(parsed.visibleObjects)
         ? parsed.visibleObjects
             .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
             .map((item) => item.trim().slice(0, 32))
-            .slice(0, 8)
         : [];
+      const visionVisible = vision?.localizedObjects.map((o) => o.name.slice(0, 32)) ?? [];
+      const visibleObjects = Array.from(new Set([...geminiVisible, ...visionVisible])).slice(0, 8);
 
       const avoidObjects = Array.isArray(parsed.avoidObjects)
         ? parsed.avoidObjects
@@ -498,6 +553,8 @@ async function startServer() {
 
       const rawOrient = Number(parsed.orientationDegrees ?? 0);
       const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+      const geminiLiveText = typeof parsed.liveText === 'string' ? parsed.liveText.trim() : '';
+      const mergedLiveText = geminiLiveText || vision?.ocrText || driveOcr?.ocrText || '';
 
       res.json({
         objectType: typeof parsed.objectType === 'string' && parsed.objectType ? parsed.objectType.slice(0, 60) : 'Scanning...',
@@ -510,7 +567,7 @@ async function startServer() {
         placementOk: parsed.placementOk !== undefined ? Boolean(parsed.placementOk) : Boolean(parsed.poseReady),
         poseReady: Boolean(parsed.poseReady),
         guidance: typeof parsed.guidance === 'string' ? parsed.guidance.slice(0, 80) : '',
-        liveText: typeof parsed.liveText === 'string' ? parsed.liveText.slice(0, 2000) : '',
+        liveText: mergedLiveText.slice(0, 2000),
         detectedName: typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '',
         corners,
       });
@@ -529,6 +586,17 @@ async function startServer() {
 
     try {
       const ai = getGeminiClient();
+      const driveToken = resolveDriveAccessTokenHeader(req.headers['x-drive-access-token']);
+      const [vision, driveOcr] = await Promise.all([
+        analyzeWithCloudVision(
+          validated.imageBase64,
+          ['DOCUMENT_TEXT_DETECTION', 'OBJECT_LOCALIZATION'],
+          resolveCloudVisionApiKey(),
+          2000
+        ),
+        extractTextWithGoogleDriveOcr(validated.imageBase64, validated.mimeType, driveToken, 2400),
+      ]);
+      const fusedGrounding = buildFusedGroundingPrompt(vision, driveOcr);
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: {
@@ -541,7 +609,8 @@ async function startServer() {
             },
             {
               text:
-                'Inspect this generated white document page critically like a human print operator:\n' +
+                'Inspect this generated white document page critically like a Triple-AI human print operator:\n' +
+                fusedGrounding +
                 '1) Check EVERY margin and white background region: are there random gray/black glitch dots, edge blotches, leftover shaded gray rectangular paper shadows/vignettes, or dark desk/plastic remnants?\n' +
                 '2) Check ALL text lines, headings, dates, signatures, seals, and tables: is everything dark, crisp, upright (0°), and easily legible, or are headings faint/washed-out or tilted?\n' +
                 '3) Set cleanContentBox coordinates (ymin, xmin, ymax, xmax from 0..1000) tightly enclosing ONLY the genuine text, signature, stamps, tables, and clean inner content while EXCLUDING any outer gray shadow rectangle, edge blotches, or noisy perimeter glitches (set 0,0,1000,1000 only if the entire page is spotless).\n' +
@@ -551,7 +620,7 @@ async function startServer() {
         },
         config: {
           systemInstruction:
-            'You are a strict print-shop visual quality inspector auditing a newly generated scanned document page. Detect ANY visual flaws: random gray/black glitch speckles, leftover shaded gray rectangular paper frames, dark edge blotches/smudges, faint eroded/washed-out headings, wrong rotation, or blurry unreadable text, and pinpoint the clean content bounds to repair immediately.',
+            'You are a strict Dual-AI print-shop visual quality inspector auditing a newly generated scanned document page. Detect ANY visual flaws: random gray/black glitch speckles, leftover shaded gray rectangular paper frames, dark edge blotches/smudges, faint eroded/washed-out headings, wrong rotation, or blurry unreadable text, and pinpoint the clean content bounds to repair immediately.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
@@ -611,6 +680,96 @@ async function startServer() {
         orientationDegrees,
         fixStrategy,
         summary: typeof parsed.summary === 'string' && parsed.summary.trim() ? parsed.summary.trim().slice(0, 80) : 'Page inspected cleanly.',
+      });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.post('/api/scan/analyze-passport', verifyBearerToken, async (req, res) => {
+    const validated = validateImagePayload(req.body);
+    if ('error' in validated) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    const reqRecord = req.body as Record<string, unknown>;
+    const bgPrompt = typeof reqRecord.bgPrompt === 'string' ? reqRecord.bgPrompt.trim().slice(0, 160) : '';
+    const bgColor = typeof reqRecord.bgColor === 'string' ? reqRecord.bgColor.trim() : 'skyblue';
+
+    try {
+      const ai = getGeminiClient();
+      const vision = await analyzeWithCloudVision(
+        validated.imageBase64,
+        ['FACE_DETECTION', 'OBJECT_LOCALIZATION'],
+        resolveCloudVisionApiKey(),
+        2000
+      );
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: validated.mimeType,
+                data: validated.imageBase64,
+              },
+            },
+            {
+              text:
+                'Analyze THIS single portrait photo ONLY using Dual-AI (Gemini + Cloud Vision Face Detection; never output collages or multiple copies) for precision passport segmentation, upright pose leveling, headroom framing, dark-spot & shadow cleanup, and uniform solid studio backdrop replacement while keeping 100% of the person facial identity unchanged. ' +
+                (vision?.contextPrompt
+                  ? `\n\nSECOND-AI GROUNDING (Google Cloud Vision Face & Object Detection):\n${vision.contextPrompt}\n\n`
+                  : '') +
+                `User Studio Instruction: "${bgPrompt || `Make me appear in ${bgColor} color background removing current full background and making me pose properly and shot in 4K HD in studio lighting removing dark spots and adding more details in the image properly`}". ` +
+                'Return JSON with normalized 0..1000: headTopY (topmost hair crown), headRollDegrees (-15 to +15 clockwise degrees to level head/eyes), ymin, xmin, ymax, xmax (face box forehead to chin), exposureDelta (-12 to 26), warmCast (-14 to 14), subjectOutline (44-58 {x, y} clockwise points tightly tracing hair, ears, neck, and shoulders down to bottom edge), plus uniform solid studio background RGB matching instruction: bgLabel, centerR, centerG, centerB, edgeR, edgeG, edgeB (0..255).',
+            },
+          ],
+        },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+          responseMimeType: 'application/json',
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
+      const ymin = Math.max(20, Math.min(700, Number(parsed.ymin ?? vision?.face?.box.ymin ?? 110)));
+      const xmin = Math.max(80, Math.min(700, Number(parsed.xmin ?? vision?.face?.box.xmin ?? 260)));
+      const ymax = Math.max(ymin + 120, Math.min(920, Number(parsed.ymax ?? vision?.face?.box.ymax ?? 660)));
+      const xmax = Math.max(xmin + 100, Math.min(920, Number(parsed.xmax ?? vision?.face?.box.xmax ?? 740)));
+      const headTopY = Math.max(10, Math.min(ymin, Number(parsed.headTopY ?? Math.max(15, ymin - 40))));
+      const rawRoll = parsed.headRollDegrees !== undefined ? Number(parsed.headRollDegrees) : -(vision?.face?.rollAngle ?? 0);
+      const headRollDegrees = Math.max(-15, Math.min(15, rawRoll));
+
+      const subjectOutline = Array.isArray(parsed.subjectOutline)
+        ? (parsed.subjectOutline as Array<Record<string, unknown>>).slice(0, 64).map((pt) => ({
+            x: Math.max(0, Math.min(1000, Number(pt?.x ?? 500))),
+            y: Math.max(0, Math.min(1000, Number(pt?.y ?? 500))),
+          }))
+        : [];
+
+      const clampByte = (v: unknown, def: number) => Math.max(0, Math.min(255, Math.round(Number(v ?? def))));
+      const solidR = clampByte(parsed.centerR, 125);
+      const solidG = clampByte(parsed.centerG, 206);
+      const solidB = clampByte(parsed.centerB, 245);
+      const promptBg =
+        bgPrompt.length > 0 && parsed.centerR !== undefined
+          ? {
+              label: typeof parsed.bgLabel === 'string' && parsed.bgLabel ? parsed.bgLabel.slice(0, 40) : 'Custom Studio',
+              centerRgb: [solidR, solidG, solidB],
+              edgeRgb: [solidR, solidG, solidB],
+            }
+          : undefined;
+
+      res.json({
+        faceBox: { ymin, xmin, ymax, xmax },
+        headTopY,
+        headRollDegrees,
+        subjectOutline,
+        exposureDelta: Math.max(-12, Math.min(26, Number(parsed.exposureDelta ?? 8))),
+        warmCast: Math.max(-14, Math.min(14, Number(parsed.warmCast ?? 0))),
+        promptBg,
       });
     } catch (err) {
       const formatted = formatGeminiError(err);

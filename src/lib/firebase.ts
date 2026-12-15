@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
@@ -39,6 +39,9 @@ import {
 } from './localDraftStore';
 
 const app = initializeApp(firebaseConfig);
+const firestoreDatabaseId =
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
+  'ai-studio-966c9bf4-7fbb-4704-a3d0-fde8e95fe766';
 function createPersistentDb(): Firestore {
   try {
     return initializeFirestore(
@@ -48,16 +51,31 @@ function createPersistentDb(): Firestore {
           tabManager: persistentMultipleTabManager(),
         }),
       },
-      firebaseConfig.firestoreDatabaseId
+      firestoreDatabaseId
     );
   } catch {
-    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    return getFirestore(app, firestoreDatabaseId);
   }
 }
 export const db = createPersistentDb();
+export const GOOGLE_DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.file'] as const;
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+for (const scope of GOOGLE_DRIVE_SCOPES) {
+  googleProvider.addScope(scope);
+}
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+// Store Google Workspace access token strictly in memory (never in localStorage/sessionStorage).
+let cachedDriveAccessToken: string | null = null;
+let cachedDriveTokenUid: string | null = null;
+
+onAuthStateChanged(auth, (currentUser) => {
+  if (!currentUser || (cachedDriveTokenUid && cachedDriveTokenUid !== currentUser.uid)) {
+    cachedDriveAccessToken = null;
+    cachedDriveTokenUid = null;
+  }
+});
 
 export enum OperationType {
   CREATE = 'create',
@@ -120,10 +138,127 @@ void testConnection();
 
 export async function signInWithGoogle(): Promise<User> {
   const result = await signInWithPopup(auth, googleProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (credential?.accessToken) {
+    cachedDriveAccessToken = credential.accessToken;
+    cachedDriveTokenUid = result.user.uid;
+  }
   return result.user;
 }
 
+export function getDriveAccessToken(): string | null {
+  const uid = auth.currentUser?.uid ?? null;
+  if (!uid || (cachedDriveTokenUid && cachedDriveTokenUid !== uid)) {
+    return null;
+  }
+  return cachedDriveAccessToken;
+}
+
+export function clearDriveAccessToken(): void {
+  cachedDriveAccessToken = null;
+  cachedDriveTokenUid = null;
+}
+
+export async function requestDriveAccessToken(): Promise<string | null> {
+  const existing = getDriveAccessToken();
+  if (existing) return existing;
+  const result = await signInWithPopup(auth, googleProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (credential?.accessToken) {
+    cachedDriveAccessToken = credential.accessToken;
+    cachedDriveTokenUid = result.user.uid;
+    return cachedDriveAccessToken;
+  }
+  return null;
+}
+
+async function ensureFizainDriveFolder(accessToken: string): Promise<string | null> {
+  const q = encodeURIComponent(
+    "name='Fizain Scan' and mimeType='application/vnd.google-apps.folder' and trashed=false"
+  );
+  const searchRes = await fetch(
+    `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)&pageSize=1`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }
+  );
+  if (searchRes.status === 401) {
+    clearDriveAccessToken();
+    throw new Error('Google Drive authorization expired. Please reconnect and try again.');
+  }
+  if (searchRes.ok) {
+    const searchData = (await searchRes.json()) as { files?: Array<{ id?: string }> };
+    if (searchData.files?.[0]?.id) {
+      return searchData.files[0].id;
+    }
+  }
+
+  const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      name: 'Fizain Scan',
+      mimeType: 'application/vnd.google-apps.folder',
+    }),
+  });
+  if (!createRes.ok) return null;
+  const created = (await createRes.json()) as { id?: string };
+  return created.id ?? null;
+}
+
+export async function uploadPdfToGoogleDrive(
+  pdfBlob: Blob,
+  fileName: string
+): Promise<{ id: string; webViewLink?: string }> {
+  let token = getDriveAccessToken();
+  if (!token) {
+    token = await requestDriveAccessToken();
+  }
+  if (!token) {
+    throw new Error('Google Drive access token is required to save this PDF.');
+  }
+
+  const cleanName = (fileName.trim() || `Fizain_Scan_${Date.now()}.pdf`).slice(0, 120);
+  const folderId = await ensureFizainDriveFolder(token);
+  const metadata: { name: string; mimeType: string; parents?: string[] } = {
+    name: cleanName,
+    mimeType: 'application/pdf',
+  };
+  if (folderId) {
+    metadata.parents = [folderId];
+  }
+
+  const form = new FormData();
+  form.append(
+    'metadata',
+    new Blob([JSON.stringify(metadata)], { type: 'application/json; charset=UTF-8' })
+  );
+  form.append('file', pdfBlob, cleanName);
+
+  const uploadRes = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink',
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+    }
+  );
+
+  if (uploadRes.status === 401) {
+    clearDriveAccessToken();
+    throw new Error('Google Drive session expired. Please reconnect your Google account.');
+  }
+  if (!uploadRes.ok) {
+    throw new Error('Could not save PDF to Google Drive. Please try again.');
+  }
+  return (await uploadRes.json()) as { id: string; webViewLink?: string };
+}
+
 export async function signOutUser(): Promise<void> {
+  clearDriveAccessToken();
   await signOut(auth);
 }
 

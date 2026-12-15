@@ -8,6 +8,7 @@ import {
   refineQuadOnImageUrl,
 } from '../lib/imageProcessor';
 import { CornerAdjustModal } from './CornerAdjustModal';
+import { getDriveAccessToken } from '../lib/firebase';
 import {
   computeSharpnessScore,
   detectDocumentQuad,
@@ -768,6 +769,8 @@ export function CameraScanner({
     const vCtx = visionCanvas.getContext('2d');
     if (!vCtx) return;
 
+    let lastDriveOcrAt = 0;
+
     const runSequentialVision = async () => {
       while (!cancelled && !capturedLockRef.current) {
         const video = videoRef.current;
@@ -798,13 +801,20 @@ export function CameraScanner({
 
           const controller = new AbortController();
           const timeout = window.setTimeout(() => controller.abort(), 3200);
+          const driveToken = mode !== 'passport' ? getDriveAccessToken() : null;
+          const headers: Record<string, string> = {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          };
+          if (driveToken && Date.now() - lastDriveOcrAt >= 3200) {
+            headers['X-Drive-Access-Token'] = driveToken;
+            lastDriveOcrAt = Date.now();
+          }
+
           const res = await fetch('/api/scan/live-vision', {
             method: 'POST',
             signal: controller.signal,
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
+            headers,
             body: JSON.stringify({
               imageBase64: frameDataUrl,
               mimeType: 'image/jpeg',

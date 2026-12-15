@@ -11,6 +11,7 @@ import {
   Download,
   FilePlus2,
   FileText,
+  HardDrive,
   Loader2,
   LogIn,
   Maximize2,
@@ -46,7 +47,13 @@ import {
   type QuadPoints,
 } from '../lib/perspectiveScanner';
 import { generateDocumentA4Pdf } from '../lib/pdfGenerator';
-import { getScanDocumentPages, updateScanJobFields, upsertProjectJob } from '../lib/firebase';
+import {
+  getDriveAccessToken,
+  getScanDocumentPages,
+  updateScanJobFields,
+  uploadPdfToGoogleDrive,
+  upsertProjectJob,
+} from '../lib/firebase';
 import { extractNameFromText } from '../lib/nameExtractor';
 import {
   clearStudioDraft,
@@ -477,13 +484,18 @@ export function DocumentStudio({
 
         const controller = new AbortController();
         const timer = window.setTimeout(() => controller.abort(), 7500);
+        const driveToken = getDriveAccessToken();
+        const vHeaders: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        };
+        if (driveToken) {
+          vHeaders['X-Drive-Access-Token'] = driveToken;
+        }
         const vRes = await fetch('/api/scan/verify-document', {
           method: 'POST',
           signal: controller.signal,
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
+          headers: vHeaders,
           body: JSON.stringify({ imageBase64: payloadImage, mimeType }),
         });
         window.clearTimeout(timer);
@@ -736,13 +748,19 @@ export function DocumentStudio({
             const mimeMatch = payloadImage.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
             const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
 
+            const driveToken = getDriveAccessToken();
+            const extractHeaders: Record<string, string> = {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            };
+            if (driveToken) {
+              extractHeaders['X-Drive-Access-Token'] = driveToken;
+            }
+
             const res = await fetch('/api/scan/extract-document', {
               method: 'POST',
               signal: controller.signal,
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${token}`,
-              },
+              headers: extractHeaders,
               body: JSON.stringify({ imageBase64: payloadImage, mimeType }),
             });
             window.clearTimeout(timer);
@@ -1306,6 +1324,31 @@ export function DocumentStudio({
       );
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to generate A4 PDF.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleSavePdfToDrive = async () => {
+    const pdfInputs = getPdfPageInputs();
+    if (pdfInputs.length === 0) return;
+    setExporting(true);
+    setErrorMessage(null);
+    try {
+      const pdf = await generateDocumentA4Pdf({
+        title,
+        pages: pdfInputs,
+        exportMode,
+        fontSize,
+        lineHeight,
+        textAlign,
+        colorMode,
+        pickupCode,
+      });
+      await uploadPdfToGoogleDrive(pdf.blob, pdf.filename);
+      setStatusMessage(`Saved ${pdf.filename} to Google Drive ("Fizain Scan" folder).`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to save PDF to Google Drive.');
     } finally {
       setExporting(false);
     }
@@ -1978,6 +2021,16 @@ export function DocumentStudio({
               <span>Share PDF</span>
             </button>
           </div>
+
+          <button
+            type="button"
+            disabled={pages.length === 0 || exporting}
+            onClick={() => void handleSavePdfToDrive()}
+            className="w-full min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <HardDrive className="w-4 h-4" />
+            <span>Save PDF to Google Drive</span>
+          </button>
         </div>
       </div>
     </div>

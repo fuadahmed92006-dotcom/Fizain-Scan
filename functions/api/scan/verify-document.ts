@@ -1,7 +1,19 @@
+import { analyzeWithCloudVision, resolveCloudVisionApiKey } from '../../../shared/cloudVision';
+import {
+  buildFusedGroundingPrompt,
+  extractTextWithGoogleDriveOcr,
+  resolveDriveAccessTokenHeader,
+} from '../../../shared/googleDriveOcr';
+
 interface PagesContext {
   request: Request;
   env: {
     GEMINI_API_KEY?: string;
+    CLOUD_VISION_API_KEY?: string;
+    GOOGLE_CLOUD_VISION_API_KEY?: string;
+    CLOUD_VISION_API?: string;
+    VISION_API_KEY?: string;
+    GOOGLE_VISION_API_KEY?: string;
   };
 }
 
@@ -49,6 +61,19 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     return jsonResponse({ error: 'Invalid or oversized image.' }, 400);
   }
 
+  const visionKey = resolveCloudVisionApiKey(context.env);
+  const driveToken = resolveDriveAccessTokenHeader(context.request.headers.get('X-Drive-Access-Token'));
+  const [vision, driveOcr] = await Promise.all([
+    analyzeWithCloudVision(
+      cleanBase64,
+      ['DOCUMENT_TEXT_DETECTION', 'OBJECT_LOCALIZATION'],
+      visionKey,
+      2000
+    ),
+    extractTextWithGoogleDriveOcr(cleanBase64, mimeType, driveToken, 2400),
+  ]);
+  const fusedGrounding = buildFusedGroundingPrompt(vision, driveOcr);
+
   const geminiRes = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${encodeURIComponent(apiKey)}`,
     {
@@ -59,7 +84,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
           parts: [
             {
               text:
-                'You are a strict print-shop visual quality inspector auditing a newly generated scanned document page. Detect ANY visual flaws: random gray/black glitch speckles, leftover shaded gray rectangular paper frames, dark edge blotches/smudges, faint eroded/washed-out headings, wrong rotation, or blurry unreadable text, and pinpoint the clean content bounds to repair immediately.',
+                'You are a strict Triple-AI print-shop visual quality inspector auditing a newly generated scanned document page alongside Google Cloud Vision detections and Google Drive OCR. Detect ANY visual flaws: random gray/black glitch speckles, leftover shaded gray rectangular paper frames, dark edge blotches/smudges, faint eroded/washed-out headings, wrong rotation, or blurry unreadable text, and pinpoint the clean content bounds to repair immediately.',
             },
           ],
         },
@@ -69,8 +94,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  'Inspect this generated white document page critically like a human print operator:\n' +
-                  '1) Check EVERY margin and white background region: are there random gray/black glitch dots, edge blotches, leftover shaded gray rectangular paper shadows/vignettes, or dark desk/plastic remnants?\n' +
+                  'Inspect this generated white document page critically like a human print operator:' +
+                  (fusedGrounding || '\n') +
+                  '1) Check EVERY margin and white background region: are there random gray/black glitch dots, edge blotches, leftover shaded gray rectangular paper shadows/vignettes, or dark desk/plastic remnants sitting outside the real printed text bounds?\n' +
                   '2) Check ALL text lines, headings, dates, signatures, seals, and tables: is everything dark, crisp, upright (0°), and easily legible, or are headings faint/washed-out or tilted?\n' +
                   '3) Return cleanContentBox (ymin, xmin, ymax, xmax from 0..1000) tightly enclosing ONLY the genuine text, signature, stamps, tables, and clean inner content while EXCLUDING any outer gray shadow rectangle, edge blotches, or noisy perimeter glitches (return 0,0,1000,1000 only if the entire page is spotless).\n' +
                   '4) Return JSON: isClear (boolean), issues (array from ["glitch_speckles","gray_shadow_box","edge_artifacts","blurry_or_faint_text","wrong_orientation","clipped_content"]), ymin, xmin, ymax, xmax, orientationDegrees (0, 90, 180, or 270 clockwise correction needed so it is upright), fixStrategy ("none" | "denoise_and_trim" | "reprocess_gentle" | "retake_recommended"), summary (short 3-7 word inspection note).',

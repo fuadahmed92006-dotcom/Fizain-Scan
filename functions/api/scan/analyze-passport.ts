@@ -1,7 +1,14 @@
+import { analyzeWithCloudVision, resolveCloudVisionApiKey } from '../../../shared/cloudVision';
+
 interface PagesContext {
   request: Request;
   env: {
     GEMINI_API_KEY?: string;
+    CLOUD_VISION_API_KEY?: string;
+    GOOGLE_CLOUD_VISION_API_KEY?: string;
+    CLOUD_VISION_API?: string;
+    VISION_API_KEY?: string;
+    GOOGLE_VISION_API_KEY?: string;
   };
 }
 
@@ -51,6 +58,13 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
 
   const bgPrompt = typeof body.bgPrompt === 'string' ? body.bgPrompt.trim().slice(0, 160) : '';
   const bgColor = typeof body.bgColor === 'string' ? body.bgColor.trim() : 'skyblue';
+  const visionKey = resolveCloudVisionApiKey(context.env);
+  const vision = await analyzeWithCloudVision(
+    cleanBase64,
+    ['FACE_DETECTION', 'OBJECT_LOCALIZATION'],
+    visionKey,
+    2000
+  );
 
   const geminiRes = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${encodeURIComponent(apiKey)}`,
@@ -64,9 +78,12 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                'Analyze THIS single portrait photo ONLY using Free Gemini (never output collages or multiple copies) for precision passport segmentation, upright pose leveling, headroom framing, dark-spot & shadow cleanup, and uniform solid studio backdrop replacement while keeping 100% of the person facial identity unchanged. ' +
-                `User Studio Instruction: "${bgPrompt || `Make me appear in ${bgColor} color background removing current full background and making me pose properly and shot in 4K HD in studio lighting removing dark spots and adding more details in the image properly`}". ` +
-                'Return JSON with normalized 0..1000: headTopY (topmost hair crown), headRollDegrees (-15 to +15 clockwise degrees to level head/eyes), ymin, xmin, ymax, xmax (face box forehead to chin), exposureDelta (-12 to 26), warmCast (-14 to 14), subjectOutline (44-58 {x, y} clockwise points tightly tracing hair, ears, neck, and shoulders down to bottom edge), plus uniform solid studio background RGB matching instruction: bgLabel, centerR, centerG, centerB, edgeR, edgeG, edgeB (0..255).',
+                  'Analyze THIS single portrait photo ONLY using Dual-AI (Gemini + Cloud Vision Face Detection; never output collages or multiple copies) for precision passport segmentation, upright pose leveling, headroom framing, dark-spot & shadow cleanup, and uniform solid studio backdrop replacement while keeping 100% of the person facial identity unchanged. ' +
+                  (vision?.contextPrompt
+                    ? `\n\nSECOND-AI GROUNDING (Google Cloud Vision Face & Object Detection):\n${vision.contextPrompt}\n\n`
+                    : '') +
+                  `User Studio Instruction: "${bgPrompt || `Make me appear in ${bgColor} color background removing current full background and making me pose properly and shot in 4K HD in studio lighting removing dark spots and adding more details in the image properly`}". ` +
+                  'Return JSON with normalized 0..1000: headTopY (topmost hair crown), headRollDegrees (-15 to +15 clockwise degrees to level head/eyes), ymin, xmin, ymax, xmax (face box forehead to chin), exposureDelta (-12 to 26), warmCast (-14 to 14), subjectOutline (44-58 {x, y} clockwise points tightly tracing hair, ears, neck, and shoulders down to bottom edge), plus uniform solid studio background RGB matching instruction: bgLabel, centerR, centerG, centerB, edgeR, edgeG, edgeB (0..255).',
               },
             ],
           },
@@ -89,12 +106,13 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const text = result.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
   const parsed = JSON.parse(text) as Record<string, unknown>;
 
-  const ymin = Math.max(20, Math.min(700, Number(parsed.ymin ?? 110)));
-  const xmin = Math.max(80, Math.min(700, Number(parsed.xmin ?? 260)));
-  const ymax = Math.max(ymin + 120, Math.min(920, Number(parsed.ymax ?? 660)));
-  const xmax = Math.max(xmin + 100, Math.min(920, Number(parsed.xmax ?? 740)));
+  const ymin = Math.max(20, Math.min(700, Number(parsed.ymin ?? vision?.face?.box.ymin ?? 110)));
+  const xmin = Math.max(80, Math.min(700, Number(parsed.xmin ?? vision?.face?.box.xmin ?? 260)));
+  const ymax = Math.max(ymin + 120, Math.min(920, Number(parsed.ymax ?? vision?.face?.box.ymax ?? 660)));
+  const xmax = Math.max(xmin + 100, Math.min(920, Number(parsed.xmax ?? vision?.face?.box.xmax ?? 740)));
   const headTopY = Math.max(10, Math.min(ymin, Number(parsed.headTopY ?? Math.max(15, ymin - 40))));
-  const headRollDegrees = Math.max(-15, Math.min(15, Number(parsed.headRollDegrees ?? 0)));
+  const rawRoll = parsed.headRollDegrees !== undefined ? Number(parsed.headRollDegrees) : -(vision?.face?.rollAngle ?? 0);
+  const headRollDegrees = Math.max(-15, Math.min(15, rawRoll));
 
   const subjectOutline = Array.isArray(parsed.subjectOutline)
     ? (parsed.subjectOutline as Array<Record<string, unknown>>).slice(0, 64).map((pt) => ({

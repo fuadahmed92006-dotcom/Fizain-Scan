@@ -5,6 +5,8 @@ import type { ColorMode, DocumentBlock, ExportMode, ScanJob, TextAlignMode, Work
 import {
   auth,
   ensureUserProfile,
+  getDriveAccessToken,
+  requestDriveAccessToken,
   signInWithGoogle,
   signOutUser,
   subscribeUserScans,
@@ -464,6 +466,19 @@ function FizainScanWorkspace() {
     }
   };
 
+  const handleConnectDrive = async () => {
+    setAuthError(null);
+    setAccountMenuOpen(false);
+    try {
+      const token = await requestDriveAccessToken();
+      if (token) {
+        setNotice('Google Drive connected for Triple-AI OCR & PDF export.');
+      }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Could not connect Google Drive.');
+    }
+  };
+
   const handleSignOut = async () => {
     setAuthError(null);
     setAccountMenuOpen(false);
@@ -700,6 +715,16 @@ function FizainScanWorkspace() {
                       </p>
                     )}
                   </div>
+                  {!getDriveAccessToken() && (
+                    <button
+                      type="button"
+                      onClick={() => void handleConnectDrive()}
+                      className="w-full px-3.5 py-2 text-left text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30 inline-flex items-center gap-2 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Connect Google Drive</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void handleSwitchAccount()}
