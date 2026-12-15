@@ -1,0 +1,58 @@
+export type ColorMode = 'color' | 'bw';
+export type ScanType = 'nid' | 'document';
+export type ExportMode = 'image' | 'text' | 'both';
+export type TextAlignMode = 'left' | 'center' | 'justify';
+export type PrintStatus = 'ready' | 'printed';
+
+export interface BoundingBox {
+  ymin: number;
+  xmin: number;
+  ymax: number;
+  xmax: number;
+}
+
+export interface UserProfile {
+  uid: string;
+  displayName: string;
+  email: string;
+  defaultColorMode: ColorMode;
+  darkMode: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ScanJob {
+  id: string;
+  ownerId: string;
+  title: string;
+  scanType: ScanType;
+  colorMode: ColorMode;
+  pickupCode: string;
+  copies: number;
+  paperSize: 'A4';
+  language: string;
+  extractedText: string;
+  exportMode: ExportMode;
+  fontSize: number;
+  lineHeight: number;
+  textAlign: TextAlignMode;
+  frontImageData: string;
+  backImageData: string;
+  printStatus: PrintStatus;
+  expiresAtMs: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface NidAnalyzeResponse {
+  boundingBox: BoundingBox;
+  rotationDegrees: number;
+  qualityNote: string;
+}
+
+export interface DocumentExtractResponse {
+  detectedLanguage: string;
+  suggestedTitle: string;
+  extractedText: string;
+  boundingBox: BoundingBox;
+}

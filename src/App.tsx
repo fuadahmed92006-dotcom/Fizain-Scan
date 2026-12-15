@@ -1,0 +1,453 @@
+import { useEffect, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { Camera, CreditCard, FileText, LogIn, LogOut, Moon, Sun, X } from 'lucide-react';
+import type { ColorMode, ScanJob, ScanType } from './types';
+import {
+  auth,
+  ensureUserProfile,
+  signInWithGoogle,
+  signOutUser,
+  subscribeUserScans,
+  updateUserPreferences,
+} from './lib/firebase';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { NidStudio } from './components/NidStudio';
+import { DocumentStudio } from './components/DocumentStudio';
+import { SyncQueuePanel } from './components/SyncQueuePanel';
+
+function FizainScanWorkspace() {
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('fizain_dark') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [colorMode, setColorMode] = useState<ColorMode>('bw');
+  const [colorSelected, setColorSelected] = useState(false);
+  const [scanType, setScanType] = useState<ScanType | null>(null);
+
+  const [scans, setScans] = useState<ScanJob[]>([]);
+  const [scansLoading, setScansLoading] = useState(false);
+  const [editingJob, setEditingJob] = useState<ScanJob | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+    try {
+      localStorage.setItem('fizain_dark', String(darkMode));
+    } catch {
+      // Ignore storage failures
+    }
+  }, [darkMode]);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (currentUser) => {
+      setUser(currentUser);
+      setAuthReady(true);
+      if (currentUser) {
+        try {
+          const profile = await ensureUserProfile(currentUser, {
+            defaultColorMode: colorMode,
+            darkMode,
+          });
+          setColorMode(profile.defaultColorMode);
+          setDarkMode(profile.darkMode);
+        } catch (err) {
+          setAuthError(err instanceof Error ? err.message : 'Profile sync error');
+        }
+      } else {
+        setScans([]);
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    if (!authReady || !user) return;
+    setScansLoading(true);
+    const unsub = subscribeUserScans(
+      user.uid,
+      (items) => {
+        setScans(items);
+        setScansLoading(false);
+      },
+      (err) => {
+        setScansLoading(false);
+        setAuthError(err.message);
+      }
+    );
+    return () => unsub();
+  }, [authReady, user]);
+
+  const handleToggleDarkMode = () => {
+    const next = !darkMode;
+    setDarkMode(next);
+    if (user) {
+      void updateUserPreferences(user.uid, { darkMode: next }).catch(() => {});
+    }
+  };
+
+  const handleLoginClick = async () => {
+    setAuthError(null);
+    try {
+      if (user) {
+        await signOutUser();
+        setNotice('Signed out.');
+      } else {
+        await signInWithGoogle();
+        setNotice(null);
+      }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Google sign-in failed.');
+    }
+  };
+
+  const handleCameraIconClick = () => {
+    setCameraOpen((prev) => !prev);
+    setNotice(null);
+  };
+
+  const handleColorPick = (mode: ColorMode) => {
+    setColorMode(mode);
+    setColorSelected(true);
+    if (user) {
+      void updateUserPreferences(user.uid, { defaultColorMode: mode }).catch(() => {});
+    }
+  };
+
+  const handleEditJob = (job: ScanJob) => {
+    setEditingJob(job);
+    setColorMode(job.colorMode);
+    setColorSelected(true);
+    setScanType(job.scanType);
+    setCameraOpen(true);
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors">
+      {/* Minimalist Top Bar: Brand left + Dark Mode, Camera Icon, Login Icon top right */}
+      <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+          <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0">
+            Fizain Scan
+          </span>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleToggleDarkMode}
+              aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+              title={darkMode ? 'Light mode' : 'Dark mode'}
+              className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              {darkMode ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCameraIconClick}
+              aria-label="Open camera scanner options"
+              title="Scan with camera"
+              className={`min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl border transition-colors cursor-pointer ${
+                cameraOpen
+                  ? 'bg-blue-600 border-blue-600 text-white'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Camera className="w-5 h-5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleLoginClick()}
+              aria-label={user ? `Sign out (${user.email ?? 'Google'})` : 'Sign in with Google'}
+              title={user ? `Signed in as ${user.displayName || user.email} (click to sign out)` : 'Sign in with Google'}
+              className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors overflow-hidden cursor-pointer"
+            >
+              {user?.photoURL ? (
+                <img
+                  src={user.photoURL}
+                  alt={user.displayName || 'User'}
+                  referrerPolicy="no-referrer"
+                  className="w-6 h-6 rounded-full object-cover"
+                />
+              ) : user ? (
+                <LogOut className="w-5 h-5" />
+              ) : (
+                <LogIn className="w-5 h-5" />
+              )}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6">
+        {authError && (
+          <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+            {authError}
+          </div>
+        )}
+
+        {notice && (
+          <div className="p-3.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 text-xs text-blue-800 dark:text-blue-200 flex items-center justify-between gap-3">
+            <span>{notice}</span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              aria-label="Dismiss notice"
+              className="text-blue-600 dark:text-blue-300 hover:opacity-75 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {cameraOpen ? (
+          <div className="space-y-6">
+            {/* Step 1: Choose Color or Black & White */}
+            {!colorSelected && !editingJob ? (
+              <section className="max-w-xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                      Select Document Color Type
+                    </h1>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      Choose how your scanned output will be saved into A4 PDF.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCameraOpen(false)}
+                    aria-label="Close scanner options"
+                    className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => handleColorPick('color')}
+                    className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-1 cursor-pointer"
+                  >
+                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">Color</p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Full color photos, stamps, and ink with cleaned white background.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleColorPick('bw')}
+                    className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-1 cursor-pointer"
+                  >
+                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">Black & White</p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Crisp monochrome photostat contrast on clean white A4 paper.
+                    </p>
+                  </button>
+                </div>
+              </section>
+            ) : !scanType ? (
+              /* Step 2: Choose NID or Document */
+              <section className="max-w-xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                      Choose Scan Option
+                    </h1>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      Output: {colorMode === 'bw' ? 'Black & White' : 'Color'} · A4 PDF
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setColorSelected(false)}
+                    className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                  >
+                    Change Color
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setScanType('nid')}
+                    className="p-5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-2 cursor-pointer"
+                  >
+                    <CreditCard className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      NID (Front & Back)
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Scan both sides, auto-crop, and align vertically on one A4 PDF page.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setScanType('document')}
+                    className="p-5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-2 cursor-pointer"
+                  >
+                    <FileText className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Document
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Clean background, preserve exact text in any language, edit & export A4 PDF.
+                    </p>
+                  </button>
+                </div>
+              </section>
+            ) : (
+              /* Active Scanner Workspace */
+              <div className="space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-xl">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setScanType('nid');
+                        setEditingJob(null);
+                      }}
+                      className={`min-h-[40px] px-4 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer ${
+                        scanType === 'nid'
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      <CreditCard className="w-3.5 h-3.5" />
+                      <span>NID</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setScanType('document');
+                        setEditingJob(null);
+                      }}
+                      className={`min-h-[40px] px-4 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer ${
+                        scanType === 'document'
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Document</span>
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-xl">
+                      <button
+                        type="button"
+                        onClick={() => handleColorPick('color')}
+                        className={`min-h-[36px] px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                          colorMode === 'color'
+                            ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        Color
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleColorPick('bw')}
+                        className={`min-h-[36px] px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                          colorMode === 'bw'
+                            ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        Black & White
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setCameraOpen(false)}
+                      aria-label="Close scanner"
+                      className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {scanType === 'nid' ? (
+                  <NidStudio
+                    user={user}
+                    onRequestLogin={handleLoginClick}
+                    colorMode={colorMode}
+                    onColorModeChange={handleColorPick}
+                    editingJob={editingJob}
+                    onClearEditing={() => setEditingJob(null)}
+                    onSaved={(_id, code) =>
+                      setNotice(`NID saved to your Google account (Ref ${code}) · Synced across devices for 2 hours.`)
+                    }
+                  />
+                ) : (
+                  <DocumentStudio
+                    user={user}
+                    onRequestLogin={handleLoginClick}
+                    colorMode={colorMode}
+                    onColorModeChange={handleColorPick}
+                    editingJob={editingJob}
+                    onClearEditing={() => setEditingJob(null)}
+                    onSaved={(_id, code) =>
+                      setNotice(`Document saved to your Google account (Ref ${code}) · Synced across devices for 2 hours.`)
+                    }
+                  />
+                )}
+              </div>
+            )}
+          </div>
+        ) : null}
+
+        {/* Synced 2-Hour Scans Queue (shown when signed in) */}
+        {user && (scans.length > 0 || !cameraOpen) && (
+          <SyncQueuePanel
+            uid={user.uid}
+            scans={scans}
+            loading={scansLoading}
+            onEditJob={handleEditJob}
+            onStartNewScan={() => setCameraOpen(true)}
+          />
+        )}
+
+        {/* Minimalist Empty Canvas when camera is closed and signed out */}
+        {!cameraOpen && !user && (
+          <div className="min-h-[55vh] flex flex-col items-center justify-center text-center gap-3">
+            <button
+              type="button"
+              onClick={() => setCameraOpen(true)}
+              aria-label="Open camera scanner"
+              className="w-14 h-14 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center hover:border-blue-600 dark:hover:border-blue-500 transition-colors cursor-pointer"
+            >
+              <Camera className="w-6 h-6" />
+            </button>
+            <p className="text-sm text-slate-500 dark:text-slate-400">
+              Tap the camera icon to scan
+            </p>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <FizainScanWorkspace />
+    </ErrorBoundary>
+  );
+}

@@ -1,0 +1,202 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user settings and preferences for scanning and printing.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "User display name from Google sign-in."
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Verified email address of the user."
+        },
+        "defaultColorMode": {
+          "type": "string",
+          "enum": ["color", "bw"],
+          "description": "Default document scan color mode."
+        },
+        "darkMode": {
+          "type": "boolean",
+          "description": "Whether dark mode is enabled for the UI."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "defaultColorMode",
+        "darkMode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScanJob": {
+      "title": "ScanJob",
+      "description": "Cross-device synced NID or Document A4 PDF job that expires after 2 hours.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Document identifier."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140,
+          "description": "Human-readable document title."
+        },
+        "scanType": {
+          "type": "string",
+          "enum": ["nid", "document"],
+          "description": "Scan mode: NID front/back or plain document."
+        },
+        "colorMode": {
+          "type": "string",
+          "enum": ["color", "bw"],
+          "description": "Output color mode: Color or Black & White."
+        },
+        "pickupCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 16,
+          "pattern": "^[A-Z0-9\\-]+$",
+          "description": "Short local print counter reference code."
+        },
+        "copies": {
+          "type": "integer",
+          "description": "Requested print copy count (1 to 50)."
+        },
+        "paperSize": {
+          "type": "string",
+          "enum": ["A4"],
+          "description": "Output PDF paper size."
+        },
+        "language": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Detected or selected document language."
+        },
+        "extractedText": {
+          "type": "string",
+          "maxLength": 25000,
+          "description": "Verbatim extracted and user-edited document text."
+        },
+        "exportMode": {
+          "type": "string",
+          "enum": ["image", "text", "both"],
+          "description": "A4 PDF export composition mode."
+        },
+        "fontSize": {
+          "type": "number",
+          "description": "PDF text font size in pt (8 to 24)."
+        },
+        "lineHeight": {
+          "type": "number",
+          "description": "PDF text line height multiplier (1.0 to 2.5)."
+        },
+        "textAlign": {
+          "type": "string",
+          "enum": ["left", "center", "justify"],
+          "description": "PDF text alignment."
+        },
+        "frontImageData": {
+          "type": "string",
+          "maxLength": 350000,
+          "description": "Compressed enhanced JPEG data URL for front/primary page."
+        },
+        "backImageData": {
+          "type": "string",
+          "maxLength": 350000,
+          "description": "Compressed enhanced JPEG data URL for NID back side or empty string."
+        },
+        "printStatus": {
+          "type": "string",
+          "enum": ["ready", "printed"],
+          "description": "Local print pickup readiness status."
+        },
+        "expiresAtMs": {
+          "type": "integer",
+          "description": "UTC epoch milliseconds after which the scan is deleted (2 hours from creation)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "scanType",
+        "colorMode",
+        "pickupCode",
+        "copies",
+        "paperSize",
+        "language",
+        "extractedText",
+        "exportMode",
+        "fontSize",
+        "lineHeight",
+        "textAlign",
+        "frontImageData",
+        "backImageData",
+        "printStatus",
+        "expiresAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Private user profile and scanner preferences."
+    },
+    "/users/{userId}/scans/{scanId}": {
+      "schema": {
+        "$ref": "#/entities/ScanJob"
+      },
+      "description": "User's cross-device synced NID and Document A4 scans with 2-hour expiration."
+    }
+  }
+}

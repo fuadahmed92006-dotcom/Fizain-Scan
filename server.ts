@@ -1,0 +1,291 @@
+import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const MAX_IMAGE_BASE64_LENGTH = 6_000_000;
+const FIREBASE_PROJECT_ID = 'gen-lang-client-0222308995';
+
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function verifyBearerToken(req: express.Request, res: express.Response, next: express.NextFunction): void {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Google sign-in is required to process scans.' });
+    return;
+  }
+  const token = authHeader.slice('Bearer '.length).trim();
+  const segments = token.split('.');
+  if (segments.length !== 3) {
+    res.status(401).json({ error: 'Invalid authentication session token.' });
+    return;
+  }
+  try {
+    const payloadJson = Buffer.from(segments[1], 'base64url').toString('utf8');
+    const payload = JSON.parse(payloadJson) as { aud?: string; exp?: number; sub?: string };
+    if (!payload.sub || payload.aud !== FIREBASE_PROJECT_ID) {
+      res.status(401).json({ error: 'Authentication token does not match this application.' });
+      return;
+    }
+    if (typeof payload.exp === 'number' && payload.exp * 1000 < Date.now() - 60_000) {
+      res.status(401).json({ error: 'Your sign-in session expired. Please refresh or sign in again.' });
+      return;
+    }
+    next();
+  } catch {
+    res.status(401).json({ error: 'Could not validate authentication session.' });
+  }
+}
+
+function validateImagePayload(body: unknown): { imageBase64: string; mimeType: string } | { error: string } {
+  if (!body || typeof body !== 'object') {
+    return { error: 'Invalid request payload.' };
+  }
+  const record = body as Record<string, unknown>;
+  const mimeType = typeof record.mimeType === 'string' ? record.mimeType.trim() : '';
+  const rawBase64 = typeof record.imageBase64 === 'string' ? record.imageBase64.trim() : '';
+
+  if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+    return { error: 'Unsupported image format. Please capture or upload JPEG, PNG, or WebP.' };
+  }
+  const cleanBase64 = rawBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+  if (!cleanBase64 || cleanBase64.length > MAX_IMAGE_BASE64_LENGTH) {
+    return { error: 'Image size is missing or exceeds the 4.5 MB upload limit.' };
+  }
+  return { imageBase64: cleanBase64, mimeType };
+}
+
+function formatGeminiError(err: unknown): { status: number; message: string } {
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  if (rawMessage.includes('GEMINI_API_KEY')) {
+    return {
+      status: 503,
+      message: 'Gemini AI service is not configured in Settings > Secrets yet.',
+    };
+  }
+  if (rawMessage.includes('429') || rawMessage.includes('RESOURCE_EXHAUSTED')) {
+    return {
+      status: 429,
+      message: 'AI processing quota reached. Please wait a moment and try again.',
+    };
+  }
+  if (rawMessage.includes('403') || rawMessage.includes('PERMISSION_DENIED') || rawMessage.includes('API_KEY_INVALID')) {
+    return {
+      status: 403,
+      message: 'Gemini API key permission check failed. Please check Settings > Secrets.',
+    };
+  }
+  return {
+    status: 500,
+    message: 'Document analysis encountered an issue. Please retry with a clearer photo.',
+  };
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '8mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      model: 'gemini-4-hydrogen',
+      configured: Boolean(process.env.GEMINI_API_KEY),
+    });
+  });
+
+  app.post('/api/scan/analyze-nid', verifyBearerToken, async (req, res) => {
+    const validated = validateImagePayload(req.body);
+    if ('error' in validated) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    const side = (req.body as Record<string, unknown>).side === 'back' ? 'back' : 'front';
+
+    try {
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: validated.mimeType,
+                data: validated.imageBase64,
+              },
+            },
+            {
+              text:
+                `Locate the ${side} side of the physical ID / NID card in this photograph so it can be cropped tightly and aligned cleanly onto an A4 sheet. ` +
+                `Return normalized bounding box coordinates from 0 to 1000 (ymin, xmin, ymax, xmax) tightly wrapping the card edges without cutting off any text, photo, barcode, or MRZ. ` +
+                `Also estimate clockwise rotation correction in degrees (-15 to 15) needed to level the card horizontally, and a brief 1-sentence clarity note.`,
+            },
+          ],
+        },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              ymin: { type: Type.INTEGER, description: 'Top edge 0-1000' },
+              xmin: { type: Type.INTEGER, description: 'Left edge 0-1000' },
+              ymax: { type: Type.INTEGER, description: 'Bottom edge 0-1000' },
+              xmax: { type: Type.INTEGER, description: 'Right edge 0-1000' },
+              rotationDegrees: { type: Type.NUMBER, description: 'Small rotation angle -15 to 15' },
+              qualityNote: { type: Type.STRING, description: 'Short clarity assessment' },
+            },
+            required: ['ymin', 'xmin', 'ymax', 'xmax', 'rotationDegrees', 'qualityNote'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        ymin?: number;
+        xmin?: number;
+        ymax?: number;
+        xmax?: number;
+        rotationDegrees?: number;
+        qualityNote?: string;
+      };
+
+      const ymin = Math.max(0, Math.min(900, Number(parsed.ymin ?? 60)));
+      const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? 60)));
+      const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 940)));
+      const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 940)));
+
+      res.json({
+        boundingBox: { ymin, xmin, ymax, xmax },
+        rotationDegrees: Math.max(-15, Math.min(15, Number(parsed.rotationDegrees ?? 0))),
+        qualityNote: typeof parsed.qualityNote === 'string' ? parsed.qualityNote : 'Card framing detected.',
+      });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.post('/api/scan/extract-document', verifyBearerToken, async (req, res) => {
+    const validated = validateImagePayload(req.body);
+    if ('error' in validated) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    try {
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: validated.mimeType,
+                data: validated.imageBase64,
+              },
+            },
+            {
+              text:
+                'Transcribe EVERY visible word, number, heading, date, and line from this document image verbatim in its original language(s). ' +
+                'CRITICAL RULES: Do NOT translate, paraphrase, summarize, fix spelling, or alter any text. Preserve line breaks and paragraph structure faithfully. ' +
+                'Also detect the paper page bounding box (0 to 1000) so borders outside the sheet can be trimmed cleanly, identify the primary language name, and provide a short 3-6 word document title.',
+            },
+          ],
+        },
+        config: {
+          systemInstruction:
+            'You are a high-accuracy multilingual optical character recognition engine. Never alter, translate, or omit source text. Output exact verbatim transcription.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              detectedLanguage: { type: Type.STRING, description: 'Detected language(s) e.g. English, Bengali, Arabic' },
+              suggestedTitle: { type: Type.STRING, description: 'Short 3-6 word title of the document' },
+              extractedText: { type: Type.STRING, description: 'Exact verbatim text preserving line breaks' },
+              ymin: { type: Type.INTEGER, description: 'Document top edge 0-1000' },
+              xmin: { type: Type.INTEGER, description: 'Document left edge 0-1000' },
+              ymax: { type: Type.INTEGER, description: 'Document bottom edge 0-1000' },
+              xmax: { type: Type.INTEGER, description: 'Document right edge 0-1000' },
+            },
+            required: ['detectedLanguage', 'suggestedTitle', 'extractedText', 'ymin', 'xmin', 'ymax', 'xmax'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        detectedLanguage?: string;
+        suggestedTitle?: string;
+        extractedText?: string;
+        ymin?: number;
+        xmin?: number;
+        ymax?: number;
+        xmax?: number;
+      };
+
+      const ymin = Math.max(0, Math.min(900, Number(parsed.ymin ?? 20)));
+      const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? 20)));
+      const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 980)));
+      const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 980)));
+
+      res.json({
+        detectedLanguage: typeof parsed.detectedLanguage === 'string' && parsed.detectedLanguage ? parsed.detectedLanguage : 'Auto-detected',
+        suggestedTitle: typeof parsed.suggestedTitle === 'string' && parsed.suggestedTitle ? parsed.suggestedTitle.slice(0, 80) : 'Scanned Document',
+        extractedText: typeof parsed.extractedText === 'string' ? parsed.extractedText : '',
+        boundingBox: { ymin, xmin, ymax, xmax },
+      });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('/{*splat}', (_req, res) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build artifacts not found.');
+      }
+    });
+  }
+
+  const port = Number(process.env.PORT ?? 3000);
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`PressDesk server listening on http://0.0.0.0:${port}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
