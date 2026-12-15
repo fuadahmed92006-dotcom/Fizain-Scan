@@ -273,12 +273,19 @@ export function CameraScanner({
 
       try {
         const preferHorizontal = mode === 'nid' && window.innerWidth >= window.innerHeight;
-        // Document scanning uses portrait mode; NID adapts cleanly whether screen auto-rotate is on or off
+        const portraitScreenRatio =
+          window.innerHeight > window.innerWidth
+            ? Math.max(0.45, Math.min(0.75, window.innerWidth / Math.max(1, window.innerHeight)))
+            : 9 / 16;
+        // Live scanning camera opens in portrait full-screen mode (NID landscape only if viewport itself is landscape)
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: requestedFacing },
             width: { ideal: mode === 'document' ? 1080 : preferHorizontal ? 1920 : 1080 },
             height: { ideal: mode === 'document' ? 1920 : preferHorizontal ? 1080 : 1920 },
+            aspectRatio: {
+              ideal: preferHorizontal ? 16 / 9 : portraitScreenRatio,
+            },
           },
           audio: false,
         });
@@ -346,32 +353,55 @@ export function CameraScanner({
     };
   }, [facingMode, startCamera, stopStream]);
 
-  const videoFrameBox = useMemo(() => {
+  const videoDisplayLayout = useMemo(() => {
     const cw = Math.max(100, viewportSize.w);
     const ch = Math.max(100, viewportSize.h);
     if (!videoDims || !videoDims.w || !videoDims.h) {
-      return { w: cw, h: ch };
+      return { w: cw, h: ch, isCover: false };
     }
-    const scale = Math.min(cw / videoDims.w, ch / videoDims.h);
+    const sameOrientation = (videoDims.h >= videoDims.w) === (ch >= cw);
+    const containScale = Math.min(cw / videoDims.w, ch / videoDims.h);
+    const coverScale = Math.max(cw / videoDims.w, ch / videoDims.h);
+    const zoomRatio = coverScale / Math.max(0.0001, containScale);
+
+    // Fill portrait full-screen edge-to-edge without appearing zoomed in (<= 1.35x ratio match)
+    if (sameOrientation && zoomRatio <= 1.35) {
+      return { w: cw, h: ch, isCover: true };
+    }
     return {
-      w: Math.max(100, Math.round(videoDims.w * scale)),
-      h: Math.max(100, Math.round(videoDims.h * scale)),
+      w: Math.max(100, Math.round(videoDims.w * containScale)),
+      h: Math.max(100, Math.round(videoDims.h * containScale)),
+      isCover: false,
     };
   }, [videoDims, viewportSize]);
 
-  // Normal uncropped zoom: analyze the entire sensor frame (zero edge cropping)
-  const getVisibleSourceRegion = useCallback((srcW: number, srcH: number) => {
-    return { sx: 0, sy: 0, sw: srcW, sh: srcH, cw: srcW, ch: srcH };
-  }, []);
+  // Extract exact visible sensor sub-region so live corner probes & overlays align 1:1 with full-screen display
+  const getVisibleSourceRegion = useCallback(
+    (srcW: number, srcH: number) => {
+      if (!videoDisplayLayout.isCover) {
+        return { sx: 0, sy: 0, sw: srcW, sh: srcH, cw: srcW, ch: srcH };
+      }
+      const cw = Math.max(100, viewportSize.w);
+      const ch = Math.max(100, viewportSize.h);
+      const coverScale = Math.max(cw / srcW, ch / srcH);
+      const sw = Math.min(srcW, Math.max(64, Math.round(cw / coverScale)));
+      const sh = Math.min(srcH, Math.max(64, Math.round(ch / coverScale)));
+      const sx = Math.max(0, Math.round((srcW - sw) / 2));
+      const sy = Math.max(0, Math.round((srcH - sh) / 2));
+      return { sx, sy, sw, sh, cw: sw, ch: sh };
+    },
+    [videoDisplayLayout.isCover, viewportSize.h, viewportSize.w]
+  );
 
   const mapViewportQuadToSensorQuad = useCallback(
-    (vpQuad: QuadPoints, _sensorW: number, _sensorH: number): QuadPoints => {
+    (vpQuad: QuadPoints, sensorW: number, sensorH: number): QuadPoints => {
+      const { sx, sy, sw, sh } = getVisibleSourceRegion(sensorW, sensorH);
       return vpQuad.map((p) => ({
-        x: Math.max(0.005, Math.min(0.995, p.x)),
-        y: Math.max(0.005, Math.min(0.995, p.y)),
+        x: Math.max(0.005, Math.min(0.995, (sx + p.x * sw) / sensorW)),
+        y: Math.max(0.005, Math.min(0.995, (sy + p.y * sh) / sensorH)),
       })) as QuadPoints;
     },
-    []
+    [getVisibleSourceRegion]
   );
 
   const captureHighResPhoto = useCallback(
@@ -829,10 +859,10 @@ export function CameraScanner({
     }
   };
 
-  // Build crisp pixel-space polygon + minimalist corner brackets inside exact uncropped videoFrameBox
+  // Build crisp pixel-space polygon + minimalist corner brackets inside exact videoDisplayLayout
   const overlayGeometry = useMemo(() => {
     if (!liveQuad) return null;
-    const { w, h } = videoFrameBox;
+    const { w, h } = videoDisplayLayout;
     const pts = liveQuad.map((p) => ({ x: p.x * w, y: p.y * h }));
     const polyPoints = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
     const bracketPaths = pts.map((curr, i) => {
@@ -853,7 +883,7 @@ export function CameraScanner({
       return `M ${p1x.toFixed(1)} ${p1y.toFixed(1)} L ${curr.x.toFixed(1)} ${curr.y.toFixed(1)} L ${p2x.toFixed(1)} ${p2y.toFixed(1)}`;
     });
     return { w, h, polyPoints, bracketPaths };
-  }, [liveQuad, videoFrameBox]);
+  }, [liveQuad, videoDisplayLayout]);
 
   const strokeColor =
     alignState === 'locked' ? '#10b981' : alignState === 'blurry' ? '#f59e0b' : '#38bdf8';
@@ -879,89 +909,15 @@ export function CameraScanner({
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-black flex flex-col select-none">
-      {/* Simple Top Bar with Top-Left Back */}
-      <div className="relative z-20 flex items-center justify-between gap-2 px-3 sm:px-4 py-2.5 bg-black/80 backdrop-blur-md border-b border-white/10">
-        <div className="flex items-center gap-2.5 min-w-0">
-          {onCancel && (
-            <button
-              type="button"
-              onClick={() => {
-                stopStream();
-                onCancel();
-              }}
-              aria-label="Back to previous screen"
-              className="min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-lg border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex items-center gap-1 shrink-0 cursor-pointer"
-            >
-              <ArrowLeft className="w-4 h-4" />
-              <span>Back</span>
-            </button>
-          )}
-          <div className="min-w-0">
-            <p className="text-sm font-semibold text-white truncate">{label}</p>
-            <p className="text-xs text-slate-300 truncate">
-              {visibleObjects.length > 0 ? visibleObjects.join(', ') : 'Detecting 4 corners...'}
-            </p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowLiveText((prev) => !prev)}
-            title={showLiveText ? 'Hide live text' : 'Show live text'}
-            className="min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-lg border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
-          >
-            {showLiveText ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-            <span className="hidden sm:inline">Text</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setAutoCapture((prev) => !prev)}
-            className={`min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
-              autoCapture
-                ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
-                : 'border-white/20 bg-white/10 text-slate-200'
-            }`}
-          >
-            Auto {autoCapture ? 'On' : 'Off'}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'))}
-            aria-label="Flip camera"
-            className="min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-lg border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Flip</span>
-          </button>
-
-          {onCancel && (
-            <button
-              type="button"
-              onClick={() => {
-                stopStream();
-                onCancel();
-              }}
-              aria-label="Close camera"
-              className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Live Camera Viewport (Normal 1x uncropped FOV) */}
+    <div className="fixed inset-0 h-[100dvh] w-full z-50 bg-black overflow-hidden select-none">
+      {/* True Portrait Full-Screen Live Camera Viewport */}
       <div
         ref={containerRef}
-        className="relative flex-1 w-full overflow-hidden flex items-center justify-center bg-black"
+        className="absolute inset-0 w-full h-full overflow-hidden flex items-center justify-center bg-black"
       >
         <div
           className="relative flex items-center justify-center overflow-hidden"
-          style={{ width: `${videoFrameBox.w}px`, height: `${videoFrameBox.h}px` }}
+          style={{ width: `${videoDisplayLayout.w}px`, height: `${videoDisplayLayout.h}px` }}
         >
           <video
             ref={videoRef}
@@ -979,7 +935,9 @@ export function CameraScanner({
                 setVideoDims({ w: v.videoWidth, h: v.videoHeight });
               }
             }}
-            className={`w-full h-full object-contain ${cameraActive ? 'opacity-100' : 'opacity-0'}`}
+            className={`w-full h-full ${videoDisplayLayout.isCover ? 'object-cover' : 'object-contain'} ${
+              cameraActive ? 'opacity-100' : 'opacity-0'
+            }`}
           />
 
           {/* Minimalist Perspective Outline + Corner Brackets */}
@@ -1009,9 +967,9 @@ export function CameraScanner({
             </svg>
           )}
 
-          {/* Target Area Guide when searching (Portrait for Documents; Responsive NID Area even without Auto-Rotate) */}
+          {/* Target Area Guide when searching (Portrait Full-Screen for Documents; Responsive NID Area) */}
           {cameraActive && !liveQuad && (
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-5">
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-5 pt-16 pb-24">
               {mode === 'nid' ? (
                 isLandscapeViewport ? (
                   <div className="w-[74%] max-w-[660px] max-h-[82%] aspect-[1.586/1] border-2 border-dashed border-sky-300/80 rounded-xl flex items-center justify-center bg-sky-500/5">
@@ -1023,7 +981,7 @@ export function CameraScanner({
                   <div
                     className={`${
                       physicalHorizontal
-                        ? 'h-[66%] max-w-[82%] aspect-[1/1.586]'
+                        ? 'h-[62%] max-w-[82%] aspect-[1/1.586]'
                         : 'w-[84%] max-w-[440px] aspect-[1.586/1]'
                     } border-2 border-dashed border-sky-300/80 rounded-xl flex items-center justify-center bg-sky-500/5 transition-all duration-200`}
                   >
@@ -1037,43 +995,14 @@ export function CameraScanner({
                   </div>
                 )
               ) : (
-                <div className="h-[82%] max-w-[92%] aspect-[210/297] border border-dashed border-white/45 rounded-md" />
+                <div className="h-[88%] max-w-[94%] aspect-[210/297] border border-dashed border-white/50 rounded-md" />
               )}
             </div>
           )}
         </div>
 
-        {/* Optional Live Text Drawer */}
-        {cameraActive && showLiveText && liveSeenText && (
-          <div className="absolute left-3 right-3 top-3 z-20 max-w-lg mx-auto rounded-lg bg-black/70 backdrop-blur-sm border border-white/15 px-3 py-2 text-white">
-            <p
-              dir="auto"
-              className="text-xs text-slate-100 leading-relaxed max-h-20 overflow-y-auto whitespace-pre-wrap"
-            >
-              {liveSeenText}
-            </p>
-          </div>
-        )}
-
-        {/* Live Angle & Placement Subtitle */}
-        {cameraActive && (
-          <div className="pointer-events-none absolute inset-x-4 bottom-4 z-20 flex justify-center">
-            <p
-              className={`px-3 py-1 rounded-md text-xs font-medium text-center shadow-sm backdrop-blur-sm transition-colors ${
-                alignState === 'locked'
-                  ? 'bg-emerald-950/80 text-emerald-200 border border-emerald-500/40'
-                  : alignState === 'blurry'
-                    ? 'bg-amber-950/80 text-amber-200 border border-amber-500/40'
-                    : 'bg-black/70 text-slate-100 border border-white/15'
-              }`}
-            >
-              {capturing ? 'Capturing...' : subtitleText}
-            </p>
-          </div>
-        )}
-
         {!cameraActive && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center gap-3">
+          <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center gap-3 z-10">
             <div className="w-14 h-14 rounded-2xl bg-slate-800 text-slate-200 flex items-center justify-center">
               <Camera className="w-7 h-7" />
             </div>
@@ -1093,8 +1022,111 @@ export function CameraScanner({
         )}
       </div>
 
-      {/* Bottom Shutter Bar */}
-      <div className="relative z-20 px-3 sm:px-4 py-3.5 bg-black/85 backdrop-blur-md border-t border-white/10 flex items-center justify-between gap-2 sm:gap-4">
+      {/* Floating Top Bar over Full-Screen Camera */}
+      <div className="absolute top-0 inset-x-0 z-20 flex items-center justify-between gap-2 px-3 sm:px-4 pt-[max(0.625rem,env(safe-area-inset-top))] pb-4 bg-gradient-to-b from-black/80 via-black/45 to-transparent">
+        <div className="flex items-center gap-2.5 min-w-0">
+          {onCancel && (
+            <button
+              type="button"
+              onClick={() => {
+                stopStream();
+                onCancel();
+              }}
+              aria-label="Back to previous screen"
+              className="min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-lg border border-white/25 bg-black/45 backdrop-blur-sm text-white hover:bg-white/20 transition-colors inline-flex items-center gap-1 shrink-0 cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>Back</span>
+            </button>
+          )}
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-white truncate drop-shadow-xs">{label}</p>
+            <p className="text-xs text-slate-200 truncate drop-shadow-xs">
+              {visibleObjects.length > 0 ? visibleObjects.join(', ') : 'Detecting 4 corners...'}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowLiveText((prev) => !prev)}
+            title={showLiveText ? 'Hide live text' : 'Show live text'}
+            className="min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-lg border border-white/25 bg-black/45 backdrop-blur-sm text-white hover:bg-white/20 transition-colors inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+          >
+            {showLiveText ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+            <span className="hidden sm:inline">Text</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setAutoCapture((prev) => !prev)}
+            className={`min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-lg border backdrop-blur-sm transition-colors whitespace-nowrap cursor-pointer ${
+              autoCapture
+                ? 'border-emerald-400/70 bg-emerald-500/30 text-emerald-100'
+                : 'border-white/25 bg-black/45 text-slate-200'
+            }`}
+          >
+            Auto {autoCapture ? 'On' : 'Off'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'))}
+            aria-label="Flip camera"
+            className="min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-lg border border-white/25 bg-black/45 backdrop-blur-sm text-white hover:bg-white/20 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Flip</span>
+          </button>
+
+          {onCancel && (
+            <button
+              type="button"
+              onClick={() => {
+                stopStream();
+                onCancel();
+              }}
+              aria-label="Close camera"
+              className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg border border-white/25 bg-black/45 backdrop-blur-sm text-white hover:bg-white/20 transition-colors cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Optional Live Text Drawer */}
+      {cameraActive && showLiveText && liveSeenText && (
+        <div className="absolute left-3 right-3 top-16 z-20 max-w-lg mx-auto rounded-lg bg-black/75 backdrop-blur-sm border border-white/15 px-3 py-2 text-white">
+          <p
+            dir="auto"
+            className="text-xs text-slate-100 leading-relaxed max-h-20 overflow-y-auto whitespace-pre-wrap"
+          >
+            {liveSeenText}
+          </p>
+        </div>
+      )}
+
+      {/* Live Angle & Placement Subtitle floating above Bottom Shutter Bar */}
+      {cameraActive && (
+        <div className="pointer-events-none absolute inset-x-4 bottom-20 z-20 flex justify-center">
+          <p
+            className={`px-3 py-1 rounded-md text-xs font-medium text-center shadow-sm backdrop-blur-sm transition-colors ${
+              alignState === 'locked'
+                ? 'bg-emerald-950/85 text-emerald-200 border border-emerald-500/45'
+                : alignState === 'blurry'
+                  ? 'bg-amber-950/85 text-amber-200 border border-amber-500/45'
+                  : 'bg-black/70 text-slate-100 border border-white/20'
+            }`}
+          >
+            {capturing ? 'Capturing...' : subtitleText}
+          </p>
+        </div>
+      )}
+
+      {/* Floating Bottom Shutter Bar */}
+      <div className="absolute bottom-0 inset-x-0 z-20 px-3 sm:px-4 pt-5 pb-[max(0.875rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-black/90 via-black/60 to-transparent flex items-center justify-between gap-2 sm:gap-4">
         <input
           ref={fileInputRef}
           type="file"
@@ -1107,7 +1139,7 @@ export function CameraScanner({
           type="button"
           onClick={() => fileInputRef.current?.click()}
           disabled={disabled || capturing}
-          className="min-h-[44px] px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-xl border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+          className="min-h-[44px] px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-xl border border-white/25 bg-black/45 backdrop-blur-sm text-white hover:bg-white/20 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
         >
           <Upload className="w-4 h-4" />
           <span>Upload</span>
@@ -1117,7 +1149,7 @@ export function CameraScanner({
           type="button"
           onClick={() => void captureHighResPhoto(liveQuad, true)}
           disabled={!cameraActive || disabled || capturing}
-          className="min-h-[44px] px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-xl border border-white/25 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          className="min-h-[44px] px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-xl border border-white/25 bg-black/45 backdrop-blur-sm text-white hover:bg-white/20 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
         >
           <Crop className="w-4 h-4" />
           <span>Manual Corners</span>
@@ -1127,7 +1159,7 @@ export function CameraScanner({
           type="button"
           onClick={() => void captureHighResPhoto(liveQuad, !liveQuad)}
           disabled={!cameraActive || disabled || capturing}
-          className="min-h-[44px] px-4 sm:px-6 py-2 text-xs sm:text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          className="min-h-[44px] px-4 sm:px-6 py-2 text-xs sm:text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shadow-md"
         >
           <Camera className="w-4 h-4" />
           <span>
