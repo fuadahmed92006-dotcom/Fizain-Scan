@@ -565,7 +565,7 @@ export function NidStudio({
                     src={front.enhanced}
                     alt="NID Front"
                     referrerPolicy="no-referrer"
-                    className="w-[35.5%] aspect-[1.586/1] object-fill bg-white border border-black"
+                    className="w-[35.5%] aspect-[1.586/1] object-fill bg-white"
                   />
                 ) : (
                   <div className="w-[35.5%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1">
@@ -578,7 +578,7 @@ export function NidStudio({
                     src={back.enhanced}
                     alt="NID Back"
                     referrerPolicy="no-referrer"
-                    className="w-[35.5%] aspect-[1.586/1] object-fill bg-white border border-black"
+                    className="w-[35.5%] aspect-[1.586/1] object-fill bg-white"
                   />
                 ) : (
                   <div className="w-[35.5%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1">

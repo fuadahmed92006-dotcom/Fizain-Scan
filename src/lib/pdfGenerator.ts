@@ -72,11 +72,6 @@ export async function generateNidA4Pdf(opts: NidPdfOptions): Promise<GeneratedPd
   doc.addImage(opts.frontImageData, 'JPEG', cardX, frontY, cardW, cardH);
   doc.addImage(opts.backImageData, 'JPEG', cardX, backY, cardW, cardH);
 
-  doc.setDrawColor(0, 0, 0);
-  doc.setLineWidth(0.35);
-  doc.rect(cardX, frontY, cardW, cardH, 'S');
-  doc.rect(cardX, backY, cardW, cardH, 'S');
-
   const blob = doc.output('blob');
   const dataUri = doc.output('datauristring');
   return {
