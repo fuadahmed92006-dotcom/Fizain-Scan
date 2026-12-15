@@ -1,6 +1,10 @@
 {
   "name": "Fizain Scan",
   "description": "Fizain Scan — Scan NID cards and plain paper documents on your camera into enhanced A4 PDFs, synced across devices for 2 hours.",
-  "requestFramePermissions": ["camera"],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }
