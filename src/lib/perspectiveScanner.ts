@@ -1532,10 +1532,19 @@ export function warpPerspectiveToCanvas(
       const sx = (h0 * x + rowBaseX) / denom;
       const sy = (h3 * x + rowBaseY) / denom;
 
-      const ix = sx < 0 ? 0 : sx >= maxX ? maxX : Math.floor(sx);
-      const iy = sy < 0 ? 0 : sy >= maxY ? maxY : Math.floor(sy);
-      const fx = sx <= 0 ? 0 : sx >= maxX ? 0 : sx - ix;
-      const fy = sy <= 0 ? 0 : sy >= maxY ? 0 : sy - iy;
+      if (sx < 0 || sx > maxX || sy < 0 || sy > maxY) {
+        const outIdx = (y * outW + x) * 4;
+        dst[outIdx] = 255;
+        dst[outIdx + 1] = 255;
+        dst[outIdx + 2] = 255;
+        dst[outIdx + 3] = 255;
+        continue;
+      }
+
+      const ix = sx >= maxX ? maxX : Math.floor(sx);
+      const iy = sy >= maxY ? maxY : Math.floor(sy);
+      const fx = sx >= maxX ? 0 : sx - ix;
+      const fy = sy >= maxY ? 0 : sy - iy;
 
       // Catmull-Rom bicubic weights (a = -0.5) preserve sharp character edges without blur
       const fx2 = fx * fx;

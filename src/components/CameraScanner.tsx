@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Camera, Crop, Eye, EyeOff, RefreshCw, Upload, X } from 'lucide-react';
-import type { LiveVisionResponse, WorkspaceMode } from '../types';
+import type { LiveVisionResponse, PassportBgColor, WorkspaceMode } from '../types';
 import {
   detectQuadFromImageUrl,
   fileToDataUrl,
@@ -32,6 +32,8 @@ interface CameraScannerProps {
   onCancel?: () => void;
   getAuthToken?: () => Promise<string | null>;
   disabled?: boolean;
+  passportBg?: PassportBgColor;
+  passportPrompt?: string;
 }
 
 interface ImageCaptureLike {
@@ -116,7 +118,7 @@ export function CameraScanner({
   const [starting, setStarting] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [autoCapture, setAutoCapture] = useState(true);
-  const [showLiveText, setShowLiveText] = useState(false);
+  const [showLiveText, setShowLiveText] = useState(true);
   const [liveQuad, setLiveQuad] = useState<QuadPoints | null>(null);
   const [alignState, setAlignState] = useState<'searching' | 'aligning' | 'blurry' | 'locked'>('searching');
   const [subtitleText, setSubtitleText] = useState<string>(
@@ -700,11 +702,11 @@ export function CameraScanner({
         const aiConfirmed = Boolean(freshAiStatus?.isDocument);
         const lockedElapsed = now - quadFirstSeenAtRef.current;
 
-        // Immediately capture as soon as all 4 corners are locked cleanly & sharp
+        // Immediately capture as soon as all 4 corners lock cleanly & sharp
         const readyToSnap = usingStrictAi
-          ? (aiConfirmed && clearTicksRef.current >= 2 && lockedElapsed >= 160) ||
-            (Boolean(localQuad) && lockedElapsed >= 540 && clearTicksRef.current >= 3 && sharpness >= 14.8)
-          : Boolean(localQuad) && clearTicksRef.current >= 2 && sharpness >= 14.5;
+          ? (aiConfirmed && clearTicksRef.current >= 1 && lockedElapsed >= 70) ||
+            (Boolean(localQuad) && lockedElapsed >= 240 && clearTicksRef.current >= 2 && sharpness >= 14.5)
+          : Boolean(localQuad) && clearTicksRef.current >= 1 && lockedElapsed >= 80 && sharpness >= 14.2;
 
         if (autoCapture) {
           if (readyToSnap && detected) {
@@ -768,19 +770,19 @@ export function CameraScanner({
 
         try {
           const { sx, sy, sw, sh, cw, ch } = getVisibleSourceRegion(video.videoWidth, video.videoHeight);
-          const maxVis = 512;
-          const vwOut = cw >= ch ? maxVis : Math.max(288, Math.round((cw / ch) * maxVis));
-          const vhOut = ch >= cw ? maxVis : Math.max(288, Math.round((ch / cw) * maxVis));
+          const maxVis = 640;
+          const vwOut = cw >= ch ? maxVis : Math.max(320, Math.round((cw / ch) * maxVis));
+          const vhOut = ch >= cw ? maxVis : Math.max(320, Math.round((ch / cw) * maxVis));
           if (visionCanvas.width !== vwOut || visionCanvas.height !== vhOut) {
             visionCanvas.width = vwOut;
             visionCanvas.height = vhOut;
           }
 
           vCtx.drawImage(video, sx, sy, sw, sh, 0, 0, vwOut, vhOut);
-          const frameDataUrl = visionCanvas.toDataURL('image/jpeg', 0.72);
+          const frameDataUrl = visionCanvas.toDataURL('image/jpeg', 0.78);
 
           const controller = new AbortController();
-          const timeout = window.setTimeout(() => controller.abort(), 2600);
+          const timeout = window.setTimeout(() => controller.abort(), 3200);
           const res = await fetch('/api/scan/live-vision', {
             method: 'POST',
             signal: controller.signal,
@@ -832,9 +834,10 @@ export function CameraScanner({
             if (orientDeg === 0 || orientDeg === 90 || orientDeg === 180 || orientDeg === 270) {
               liveMetaRef.current.orientationDegrees = orientDeg;
             }
-            if (data.liveText?.trim()) {
-              setLiveSeenText(data.liveText.trim());
-              liveMetaRef.current.liveText = data.liveText.trim();
+            const trimmedLiveText = data.liveText?.trim() || '';
+            if (trimmedLiveText) {
+              setLiveSeenText(trimmedLiveText);
+              liveMetaRef.current.liveText = trimmedLiveText;
             } else if (!isDoc) {
               setLiveSeenText('');
             }
@@ -1057,12 +1060,18 @@ export function CameraScanner({
         </div>
       )}
 
-      {/* Optional Live Text Drawer */}
+      {/* Live Detected Text Drawer (Any Language) */}
       {cameraActive && showLiveText && liveSeenText && (
-        <div className="absolute left-3 right-3 top-3 z-20 max-w-lg mx-auto rounded-lg bg-black/75 backdrop-blur-sm border border-white/15 px-3 py-2 text-white">
+        <div
+          className={`pointer-events-none absolute z-20 rounded-lg bg-black/75 backdrop-blur-sm border border-white/15 px-3 py-2 text-white ${
+            isLandscapeViewport
+              ? 'right-3 top-2.5 max-w-[44%]'
+              : 'left-3 right-3 top-3 max-w-lg mx-auto'
+          }`}
+        >
           <p
             dir="auto"
-            className="text-xs text-slate-100 leading-relaxed max-h-20 overflow-y-auto whitespace-pre-wrap"
+            className="text-xs text-slate-100 leading-relaxed max-h-24 overflow-y-auto whitespace-pre-wrap"
           >
             {liveSeenText}
           </p>

@@ -330,7 +330,7 @@ export async function detectQuadFromImageUrl(
   if (!ctx) return null;
   ctx.drawImage(img, 0, 0, w, h);
   const rgba = ctx.getImageData(0, 0, w, h).data;
-  return detectDocumentQuad(rgba, w, h, mode);
+  return detectDocumentQuad(rgba, w, h, mode === 'nid' ? 'nid' : 'document');
 }
 
 /**
@@ -352,13 +352,13 @@ export async function refineQuadOnImageUrl(
   if (!ctx) return seedQuad;
   ctx.drawImage(img, 0, 0, w, h);
   const rgba = ctx.getImageData(0, 0, w, h).data;
-  return snapQuadToDocumentEdges(rgba, w, h, seedQuad, mode);
+  return snapQuadToDocumentEdges(rgba, w, h, seedQuad, mode === 'nid' ? 'nid' : 'document');
 }
 
 /**
- * Flood-fills inward from the 4 edges to wipe out clear/frosted lamination plastic parts,
- * glare rims, fold border shadows, and table background slivers to pure #ffffff — while strictly
- * preserving opaque card artwork, crisp black printed borders, and document text.
+ * Checks all 4 edges independently after perspective warp & flood-fills inward to strip any
+ * remaining desk, shadow, colored table, or clear/frosted lamination plastic rim to pure #ffffff
+ * while strictly preserving opaque card artwork, crisp black printed borders, and document text.
  */
 function stripOuterPlasticRim(
   data: Uint8ClampedArray,
@@ -368,8 +368,8 @@ function stripOuterPlasticRim(
   preIllum = false
 ): Uint8Array {
   const maxDepth = Math.max(
-    18,
-    Math.round(Math.min(w, h) * (scanType === 'nid' ? 0.095 : 0.055))
+    24,
+    Math.round(Math.min(w, h) * (scanType === 'nid' ? 0.105 : 0.12))
   );
   const visited = new Uint8Array(w * h);
   const cleaned = new Uint8Array(w * h);
@@ -377,27 +377,47 @@ function stripOuterPlasticRim(
   let head = 0;
   let tail = 0;
 
-  // Estimate dominant outer 2px rim color so clear lamination plastic over desks peels cleanly
-  const rSamples: number[] = [];
-  const gSamples: number[] = [];
-  const bSamples: number[] = [];
-  const innerLumSamples: number[] = [];
-
-  const pushSample = (idx: number) => {
-    const p = idx * 4;
-    rSamples.push(data[p]);
-    gSamples.push(data[p + 1]);
-    bSamples.push(data[p + 2]);
+  const sampleEdgeRgb = (indices: number[]) => {
+    const rs: number[] = [];
+    const gs: number[] = [];
+    const bs: number[] = [];
+    for (const idx of indices) {
+      const p = idx * 4;
+      rs.push(data[p]);
+      gs.push(data[p + 1]);
+      bs.push(data[p + 2]);
+    }
+    rs.sort((a, b) => a - b);
+    gs.sort((a, b) => a - b);
+    bs.sort((a, b) => a - b);
+    const m = rs.length >> 1;
+    return {
+      r: rs[m] ?? 240,
+      g: gs[m] ?? 240,
+      b: bs[m] ?? 240,
+    };
   };
-  for (let x = 0; x < w; x += 3) {
-    pushSample(x);
-    pushSample((h - 1) * w + x);
+
+  const topEdgeIndices: number[] = [];
+  const botEdgeIndices: number[] = [];
+  const lftEdgeIndices: number[] = [];
+  const rgtEdgeIndices: number[] = [];
+  for (let x = 0; x < w; x += 2) {
+    topEdgeIndices.push(x);
+    botEdgeIndices.push((h - 1) * w + x);
   }
-  for (let y = 1; y < h - 1; y += 3) {
-    pushSample(y * w);
-    pushSample(y * w + (w - 1));
+  for (let y = 1; y < h - 1; y += 2) {
+    lftEdgeIndices.push(y * w);
+    rgtEdgeIndices.push(y * w + (w - 1));
   }
-  const innerStep = Math.max(6, Math.round(Math.min(w, h) * 0.04));
+
+  const topRim = sampleEdgeRgb(topEdgeIndices);
+  const botRim = sampleEdgeRgb(botEdgeIndices);
+  const lftRim = sampleEdgeRgb(lftEdgeIndices);
+  const rgtRim = sampleEdgeRgb(rgtEdgeIndices);
+
+  const innerLumSamples: number[] = [];
+  const innerStep = Math.max(8, Math.round(Math.min(w, h) * 0.08));
   for (let y = innerStep; y < h - innerStep; y += Math.max(12, Math.floor(h / 24))) {
     for (let x = innerStep; x < w - innerStep; x += Math.max(12, Math.floor(w / 24))) {
       const p = (y * w + x) * 4;
@@ -406,16 +426,9 @@ function stripOuterPlasticRim(
       if (lum >= 120 && sat <= 34) innerLumSamples.push(lum);
     }
   }
-
-  rSamples.sort((a, b) => a - b);
-  gSamples.sort((a, b) => a - b);
-  bSamples.sort((a, b) => a - b);
   innerLumSamples.sort((a, b) => a - b);
-  const midIdx = rSamples.length >> 1;
-  const rimR = rSamples[midIdx] ?? 240;
-  const rimG = gSamples[midIdx] ?? 240;
-  const rimB = bSamples[midIdx] ?? 240;
-  const paperRefLum = innerLumSamples.length > 0 ? innerLumSamples[Math.floor(innerLumSamples.length * 0.6)] : 225;
+  const paperRefLum =
+    innerLumSamples.length > 0 ? innerLumSamples[Math.floor(innerLumSamples.length * 0.6)] : 225;
 
   const isCleanPaperPixel = (idx: number): boolean => {
     const p = idx * 4;
@@ -424,8 +437,8 @@ function stripOuterPlasticRim(
     const b = data[p + 2];
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
     const sat = Math.max(r, g, b) - Math.min(r, g, b);
-    const thresh = preIllum ? Math.max(152, paperRefLum - 26) : 198;
-    return lum >= thresh && sat <= 32;
+    const thresh = preIllum ? Math.max(156, paperRefLum - 22) : 206;
+    return lum >= thresh && sat <= 28;
   };
 
   // Preserve crisp thin black printed borders or lines sitting next to bright paper inward
@@ -451,6 +464,18 @@ function stripOuterPlasticRim(
     return false;
   };
 
+  const getNearestSideRim = (x: number, y: number) => {
+    const dTop = y;
+    const dBot = h - 1 - y;
+    const dLft = x;
+    const dRgt = w - 1 - x;
+    const minD = Math.min(dTop, dBot, dLft, dRgt);
+    if (minD === dTop) return topRim;
+    if (minD === dBot) return botRim;
+    if (minD === dLft) return lftRim;
+    return rgtRim;
+  };
+
   const isRimNoise = (idx: number): boolean => {
     const p = idx * 4;
     const r = data[p];
@@ -461,13 +486,14 @@ function stripOuterPlasticRim(
     const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
     const sat = maxC - minC;
 
-    if (lum < 86 && sat <= 32 && isPrintedBlackBorder(idx)) return false;
+    if (lum < 84 && sat <= 30 && isPrintedBlackBorder(idx)) return false;
 
     const x = idx % w;
     const y = (idx - x) / w;
     const edgeDist = Math.min(x, w - 1 - x, y, h - 1 - y);
+    const sideRim = getNearestSideRim(x, y);
     const distFromRim =
-      (Math.abs(r - rimR) + Math.abs(g - rimG) + Math.abs(b - rimB)) * 0.3333;
+      (Math.abs(r - sideRim.r) + Math.abs(g - sideRim.g) + Math.abs(b - sideRim.b)) * 0.3333;
 
     if (scanType === 'nid') {
       if (edgeDist >= 4 && distFromRim >= 34 && (sat >= 36 || lum < 120)) return false;
@@ -477,18 +503,17 @@ function stripOuterPlasticRim(
       return true;
     }
 
-    // Document mode:
+    // Document mode: per-edge background & shadow check
     if (preIllum) {
-      // On raw warped image, wipe outer colored desk / shadow / plastic rims cleanly before illumination
-      const cleanPaperCut = Math.max(162, paperRefLum - 22);
-      if (lum >= cleanPaperCut && sat <= 24) return false;
-      if (edgeDist >= 4 && lum < 92 && sat <= 28) return false; // protect printed black text near margins
-      if (edgeDist <= 4 && (sat >= 22 || lum < cleanPaperCut - 8)) return true;
-      return distFromRim <= 32 || sat >= 24 || lum < cleanPaperCut - 16;
+      const cleanPaperCut = Math.max(166, paperRefLum - 18);
+      if (lum >= cleanPaperCut && sat <= 20) return false;
+      if (edgeDist >= 4 && lum < 86 && sat <= 26) return false;
+      if (edgeDist <= 6 && (sat >= 20 || lum < cleanPaperCut - 6)) return true;
+      return distFromRim <= 36 || sat >= 22 || lum < cleanPaperCut - 14;
     }
 
-    if (lum >= 226 && sat <= 22) return false;
-    if (edgeDist >= 3 && lum < 140 && sat <= 38) return false;
+    if (lum >= 232 && sat <= 18) return false;
+    if (edgeDist >= 4 && lum < 130 && sat <= 32) return false;
     return true;
   };
 
@@ -527,8 +552,112 @@ function stripOuterPlasticRim(
     if (y < h - 1) trySeed(curr + w);
   }
 
-  // Clean outer 3px perimeter plastic/shadow remnants (preserving crisp dark text & printed borders)
-  const edgePad = scanType === 'nid' ? 4 : 3;
+  // Row/column outer-band check on all 4 edges: catch flat background/shadow strips left after warp
+  if (scanType === 'document') {
+    const bandMaxY = Math.min(maxDepth, Math.round(h * 0.085));
+    const bandMaxX = Math.min(maxDepth, Math.round(w * 0.085));
+
+    const isOuterBandPixel = (p: number): boolean => {
+      const r = data[p];
+      const g = data[p + 1];
+      const b = data[p + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      const cut = preIllum ? Math.max(166, paperRefLum - 18) : 234;
+      return sat > 22 || lum < cut;
+    };
+
+    // Sweep top rows inward
+    for (let y = 0; y < bandMaxY; y++) {
+      let bgCount = 0;
+      let total = 0;
+      for (let x = 0; x < w; x += 3) {
+        if (isOuterBandPixel((y * w + x) * 4)) bgCount++;
+        total++;
+      }
+      if (total > 0 && bgCount / total >= 0.45) {
+        for (let x = 0; x < w; x++) {
+          const idx = y * w + x;
+          const p = idx * 4;
+          data[p] = 255;
+          data[p + 1] = 255;
+          data[p + 2] = 255;
+          cleaned[idx] = 1;
+        }
+      } else {
+        break;
+      }
+    }
+
+    // Sweep bottom rows inward
+    for (let y = h - 1; y >= h - bandMaxY; y--) {
+      let bgCount = 0;
+      let total = 0;
+      for (let x = 0; x < w; x += 3) {
+        if (isOuterBandPixel((y * w + x) * 4)) bgCount++;
+        total++;
+      }
+      if (total > 0 && bgCount / total >= 0.45) {
+        for (let x = 0; x < w; x++) {
+          const idx = y * w + x;
+          const p = idx * 4;
+          data[p] = 255;
+          data[p + 1] = 255;
+          data[p + 2] = 255;
+          cleaned[idx] = 1;
+        }
+      } else {
+        break;
+      }
+    }
+
+    // Sweep left columns inward
+    for (let x = 0; x < bandMaxX; x++) {
+      let bgCount = 0;
+      let total = 0;
+      for (let y = 0; y < h; y += 3) {
+        if (isOuterBandPixel((y * w + x) * 4)) bgCount++;
+        total++;
+      }
+      if (total > 0 && bgCount / total >= 0.45) {
+        for (let y = 0; y < h; y++) {
+          const idx = y * w + x;
+          const p = idx * 4;
+          data[p] = 255;
+          data[p + 1] = 255;
+          data[p + 2] = 255;
+          cleaned[idx] = 1;
+        }
+      } else {
+        break;
+      }
+    }
+
+    // Sweep right columns inward
+    for (let x = w - 1; x >= w - bandMaxX; x--) {
+      let bgCount = 0;
+      let total = 0;
+      for (let y = 0; y < h; y += 3) {
+        if (isOuterBandPixel((y * w + x) * 4)) bgCount++;
+        total++;
+      }
+      if (total > 0 && bgCount / total >= 0.45) {
+        for (let y = 0; y < h; y++) {
+          const idx = y * w + x;
+          const p = idx * 4;
+          data[p] = 255;
+          data[p + 1] = 255;
+          data[p + 2] = 255;
+          cleaned[idx] = 1;
+        }
+      } else {
+        break;
+      }
+    }
+  }
+
+  // Clean outer 4px perimeter plastic/shadow remnants (preserving crisp dark printed borders)
+  const edgePad = scanType === 'nid' ? 4 : 5;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       if (x < edgePad || x >= w - edgePad || y < edgePad || y >= h - edgePad) {
@@ -536,11 +665,13 @@ function stripOuterPlasticRim(
         const p = idx * 4;
         const lum = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
         const sat = Math.max(data[p], data[p + 1], data[p + 2]) - Math.min(data[p], data[p + 1], data[p + 2]);
-        if (sat > 24 || (lum >= 88 && lum < 230)) {
-          data[p] = 255;
-          data[p + 1] = 255;
-          data[p + 2] = 255;
-          cleaned[idx] = 1;
+        if (sat > 20 || lum >= 88) {
+          if (lum < 252 || sat > 10) {
+            data[p] = 255;
+            data[p + 1] = 255;
+            data[p + 2] = 255;
+            cleaned[idx] = 1;
+          }
         }
       }
     }
@@ -824,7 +955,8 @@ export async function processAndEnhanceScan(
   // Pre-illumination peel of any outer lamination plastic sleeve / desk slivers / cast border shadows
   let imageData = ctx.getImageData(0, 0, outW, outH);
   let data = imageData.data;
-  stripOuterPlasticRim(data, outW, outH, options.scanType, true);
+  const rimType: 'nid' | 'document' = options.scanType === 'nid' ? 'nid' : 'document';
+  stripOuterPlasticRim(data, outW, outH, rimType, true);
   ctx.putImageData(imageData, 0, 0);
 
   // Deskew document text lines strictly straight (in any script) when tiny residual slant >= 0.75° is detected
@@ -911,38 +1043,27 @@ export async function processAndEnhanceScan(
           data[i + 1] = Math.round(g);
           data[i + 2] = Math.round(b);
         }
-      } else if (normLum >= whiteThresh) {
-        data[i] = 255;
-        data[i + 1] = 255;
-        data[i + 2] = 255;
-      } else if (normLum <= inkCut) {
-        // Sharp unbroken printed & handwritten ink without jagged blur
-        const cAmt = Math.max(1.04, Math.min(1.42, contrast * 1.06));
-        const cLum = Math.max(0, Math.min(normLum, (normLum - 154) * cAmt + 136));
-        if (options.colorMode === 'bw') {
-          const bw = Math.round(cLum);
-          data[i] = bw;
-          data[i + 1] = bw;
-          data[i + 2] = bw;
-        } else {
-          const scale = normLum > 1 ? cLum / normLum : 1;
-          data[i] = Math.max(0, Math.min(255, Math.round(normR * scale)));
-          data[i + 1] = Math.max(0, Math.min(255, Math.round(normG * scale)));
-          data[i + 2] = Math.max(0, Math.min(255, Math.round(normB * scale)));
-        }
       } else {
-        // Smooth anti-aliased edge transition between crisp ink and #ffffff white paper
-        const t = (normLum - inkCut) / Math.max(1, whiteThresh - inkCut);
-        const whiteBlend = t * t * (3 - 2 * t);
-        if (options.colorMode === 'bw') {
-          const c = Math.round(normLum + (255 - normLum) * whiteBlend);
-          data[i] = c;
-          data[i + 1] = c;
-          data[i + 2] = c;
+        const crispCut = inkCut + (whiteThresh - inkCut) * 0.44;
+        if (normLum >= crispCut) {
+          data[i] = 255;
+          data[i + 1] = 255;
+          data[i + 2] = 255;
         } else {
-          data[i] = Math.round(normR + (255 - normR) * whiteBlend);
-          data[i + 1] = Math.round(normG + (255 - normG) * whiteBlend);
-          data[i + 2] = Math.round(normB + (255 - normB) * whiteBlend);
+          // Crisp solid ink without soft smoothstep edge blending
+          const cAmt = Math.max(1.06, Math.min(1.44, contrast * 1.08));
+          const cLum = Math.max(0, Math.min(normLum, (normLum - 152) * cAmt + 132));
+          if (options.colorMode === 'bw') {
+            const bw = Math.round(cLum);
+            data[i] = bw;
+            data[i + 1] = bw;
+            data[i + 2] = bw;
+          } else {
+            const scale = normLum > 1 ? cLum / normLum : 1;
+            data[i] = Math.max(0, Math.min(255, Math.round(normR * scale)));
+            data[i + 1] = Math.max(0, Math.min(255, Math.round(normG * scale)));
+            data[i + 2] = Math.max(0, Math.min(255, Math.round(normB * scale)));
+          }
         }
       }
     } else {
@@ -980,7 +1101,7 @@ export async function processAndEnhanceScan(
   }
 
   applySharpen(data, outW, outH, options.scanType === 'nid' ? 0.36 : 0.24, photoMask);
-  stripOuterPlasticRim(data, outW, outH, options.scanType, false);
+  stripOuterPlasticRim(data, outW, outH, rimType, false);
   ctx.putImageData(imageData, 0, 0);
 
   // High-detail output for zero-blur A4 PDF export
@@ -1239,15 +1360,18 @@ export async function regenerateDetailedPlainDocument(
   const imageData = ctx.getImageData(0, 0, outW, outH);
   const data = imageData.data;
 
+  // Check & wipe any remaining post-warp outer edge background prior to paper removal
+  stripOuterPlasticRim(data, outW, outH, 'document', true);
   removePaperDustSpeckles(data, outW, outH);
 
   // Smooth paper surface illumination map
   const illum = buildIlluminationMap(data, outW, outH, 12, 5, 4);
   const photoMask = buildPhotoRegionMask(data, outW, outH, illum);
 
-  const inkBoost = Math.max(1.04, Math.min(1.42, contrast));
-  const whiteThresh = Math.max(192, Math.min(238, 226 - brightness * 0.48));
+  const inkBoost = Math.max(1.06, Math.min(1.44, contrast * 1.06));
+  const whiteThresh = Math.max(192, Math.min(238, 224 - brightness * 0.48));
   const inkCut = whiteThresh - 24;
+  const crispCut = inkCut + (whiteThresh - inkCut) * 0.44;
 
   for (let p = 0; p < outW * outH; p++) {
     const i = p * 4;
@@ -1296,12 +1420,12 @@ export async function regenerateDetailedPlainDocument(
       continue;
     }
 
-    if (normLum >= whiteThresh) {
+    if (normLum >= crispCut) {
       data[i] = 255;
       data[i + 1] = 255;
       data[i + 2] = 255;
-    } else if (normLum <= inkCut) {
-      const cLum = Math.max(0, Math.min(normLum, (normLum - 150) * inkBoost + 136));
+    } else {
+      const cLum = Math.max(0, Math.min(normLum, (normLum - 150) * inkBoost + 132));
       if (optionsColorIsBw(colorMode)) {
         const val = Math.round(cLum);
         data[i] = val;
@@ -1313,27 +1437,79 @@ export async function regenerateDetailedPlainDocument(
         data[i + 1] = Math.max(0, Math.min(255, Math.round(normG * scale)));
         data[i + 2] = Math.max(0, Math.min(255, Math.round(normB * scale)));
       }
-    } else {
-      const t = (normLum - inkCut) / Math.max(1, whiteThresh - inkCut);
-      const whiteBlend = t * t * (3 - 2 * t);
-      if (optionsColorIsBw(colorMode)) {
-        const val = Math.round(normLum + (255 - normLum) * whiteBlend);
-        data[i] = val;
-        data[i + 1] = val;
-        data[i + 2] = val;
-      } else {
-        data[i] = Math.round(normR + (255 - normR) * whiteBlend);
-        data[i + 1] = Math.round(normG + (255 - normG) * whiteBlend);
-        data[i + 2] = Math.round(normB + (255 - normB) * whiteBlend);
-      }
     }
   }
 
-  // Crisp gentle detail restoration (keeps #ffffff white spotless & text unbroken)
+  // Crisp stroke restoration + final edge verification
   applySharpen(data, outW, outH, 0.24, photoMask);
-
+  stripOuterPlasticRim(data, outW, outH, 'document', false);
   ctx.putImageData(imageData, 0, 0);
-  return canvas.toDataURL('image/jpeg', 0.95);
+
+  // Extract pure paper-free document contents (ink/text/tables/seals/photos) & place cleanly onto pure #ffffff page
+  const marginEdge = 6;
+  let minX = outW;
+  let minY = outH;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = marginEdge; y < outH - marginEdge; y++) {
+    let rowInk = 0;
+    for (let x = marginEdge; x < outW - marginEdge; x += 2) {
+      const p = (y * outW + x) * 4;
+      if (data[p] < 242 || data[p + 1] < 242 || data[p + 2] < 242) {
+        rowInk++;
+      }
+    }
+    if (rowInk >= 2) {
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+
+  for (let x = marginEdge; x < outW - marginEdge; x++) {
+    let colInk = 0;
+    for (let y = Math.max(marginEdge, minY); y <= Math.min(outH - marginEdge - 1, maxY); y += 2) {
+      const p = (y * outW + x) * 4;
+      if (data[p] < 242 || data[p + 1] < 242 || data[p + 2] < 242) {
+        colInk++;
+      }
+    }
+    if (colInk >= 2) {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+    }
+  }
+
+  const contentW = maxX - minX + 1;
+  const contentH = maxY - minY + 1;
+  if (contentW >= outW * 0.12 && contentH >= outH * 0.08) {
+    const pageW = outW >= outH ? outW : 1654;
+    const pageH = outW >= outH ? outH : 2339;
+    const padX = Math.round(pageW * 0.045);
+    const padY = Math.round(pageH * 0.045);
+    const availW = pageW - padX * 2;
+    const availH = pageH - padY * 2;
+    const fitScale = Math.min(availW / contentW, availH / contentH);
+    const drawW = Math.round(contentW * fitScale);
+    const drawH = Math.round(contentH * fitScale);
+    const drawX = Math.round((pageW - drawW) / 2);
+    const drawY = Math.round((pageH - drawH) / 2);
+
+    const whitePage = document.createElement('canvas');
+    whitePage.width = pageW;
+    whitePage.height = pageH;
+    const wCtx = whitePage.getContext('2d');
+    if (wCtx) {
+      wCtx.fillStyle = '#ffffff';
+      wCtx.fillRect(0, 0, pageW, pageH);
+      wCtx.imageSmoothingEnabled = true;
+      wCtx.imageSmoothingQuality = 'high';
+      wCtx.drawImage(canvas, minX, minY, contentW, contentH, drawX, drawY, drawW, drawH);
+      return whitePage.toDataURL('image/jpeg', 0.96);
+    }
+  }
+
+  return canvas.toDataURL('image/jpeg', 0.96);
 }
 
 function optionsColorIsBw(colorMode: ColorMode): boolean {

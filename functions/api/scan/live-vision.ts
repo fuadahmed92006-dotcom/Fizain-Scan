@@ -74,7 +74,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                   `placementOk (true ONLY IF all 4 corners fit inside the frame cleanly), ` +
                   `poseReady (true ONLY IF isDocument && angleOk && placementOk and details look sharp), ` +
                   `guidance (short 2-5 word camera angle & placement subtitle, e.g. "Angle accurate · Placed properly", "Hold camera flat above", "Fit all 4 corners inside", "${mode === 'nid' ? 'Show NID card in view' : 'Place a document in view'}"), ` +
-                  `liveText (short verbatim text in original language), detectedName (person name from Name field or ""), ` +
+                  `liveText (whenever ANY text is visible in ANY language/script — Latin, Bengali, Arabic, Devanagari, Urdu, CJK, Cyrillic, etc. — immediately transcribe clearly visible lines/words verbatim in their exact original language without translating or altering, else ""), detectedName (person name from Name field or ""), ` +
                   `corners (4 tight edges [TL, TR, BR, BL] in 0..1000 hugging ONLY the inner physical card/paper boundary — strictly EXCLUDE clear lamination plastic sleeves, glossy pouches, shadows, and desk surface, only when isDocument is true, else []).`,
               },
             ],

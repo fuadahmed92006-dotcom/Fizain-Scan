@@ -374,7 +374,7 @@ async function startServer() {
                 `7) poseReady: true ONLY IF isDocument && angleOk && placementOk.\n` +
                 `8) guidance: Short 2-5 word camera angle & placement subtitle.\n` +
                 `9) corners: Exact 4 corners [TL, TR, BR, BL] normalized 0..1000 hugging ONLY the physical ${mode === 'nid' ? 'inner opaque printed ID card' : '4 true paper corners'} (strictly EXCLUDE clear/frosted lamination plastic borders, sealed plastic rims, fingers, shadows, and desk background). Return [] if isDocument=false.\n` +
-                `10) liveText: Short verbatim text snippet in original language, and detectedName if Name field visible.`,
+                `10) liveText: Whenever ANY text is visible on a document/card/page in ANY language or script (Latin, Bengali, Arabic, Devanagari, Urdu, CJK, Cyrillic, etc.), IMMEDIATELY transcribe all clearly readable visible lines/words verbatim in their original script (do NOT translate or alter), even while the camera is still positioning; return empty string only when no text is visible. Also extract detectedName if a Name field is visible.`,
             },
           ],
         },
@@ -396,7 +396,7 @@ async function startServer() {
               placementOk: { type: Type.BOOLEAN, description: 'True when all 4 corners fit cleanly in frame' },
               poseReady: { type: Type.BOOLEAN, description: 'True when strict match, angle, placement, and clarity are ready' },
               guidance: { type: Type.STRING, description: 'Short subtitle on camera angle and placement' },
-              liveText: { type: Type.STRING, description: 'Visible text seen verbatim in original language' },
+              liveText: { type: Type.STRING, description: 'Immediate verbatim visible text in any language/script' },
               detectedName: { type: Type.STRING, description: 'Name found in Name field, or empty string' },
               corners: {
                 type: Type.ARRAY,

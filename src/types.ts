@@ -1,15 +1,33 @@
 export type ColorMode = 'color' | 'bw';
-export type ScanType = 'nid' | 'document';
+export type ScanType = 'nid' | 'document' | 'passport';
 export type WorkspaceMode = ScanType;
 export type ExportMode = 'image' | 'text' | 'both';
 export type TextAlignMode = 'left' | 'center' | 'justify';
 export type PrintStatus = 'ready' | 'printed';
+export type PassportBgColor = 'skyblue' | 'blue' | 'white' | 'lightgray';
+export type PassportSizeId = '45x55' | '35x45' | '51x51';
+
+export interface PassportPromptPalette {
+  label: string;
+  centerRgb: [number, number, number];
+  edgeRgb: [number, number, number];
+}
 
 export interface BoundingBox {
   ymin: number;
   xmin: number;
   ymax: number;
   xmax: number;
+}
+
+export interface PassportAnalyzeResponse {
+  faceBox: BoundingBox;
+  headTopY: number;
+  headRollDegrees: number;
+  subjectOutline: Array<{ x: number; y: number }>;
+  exposureDelta: number;
+  warmCast: number;
+  promptBg?: PassportPromptPalette;
 }
 
 export interface UserProfile {

@@ -164,7 +164,7 @@ export function clearWorkspaceState(): void {
 }
 
 export async function saveStudioDraft<T>(
-  studioKey: 'nid' | 'document',
+  studioKey: 'nid' | 'document' | 'passport',
   data: T,
   existingExpiresAtMs?: number,
   ownerUid: string = LOCAL_PROJECTS_UID
@@ -188,7 +188,7 @@ export async function saveStudioDraft<T>(
 }
 
 export async function loadStudioDraft<T>(
-  studioKey: 'nid' | 'document',
+  studioKey: 'nid' | 'document' | 'passport',
   ownerUid: string = LOCAL_PROJECTS_UID
 ): Promise<{ data: T; expiresAtMs: number } | null> {
   const uidKey = ownerUid || LOCAL_PROJECTS_UID;
@@ -207,7 +207,7 @@ export async function loadStudioDraft<T>(
 }
 
 export async function clearStudioDraft(
-  studioKey: 'nid' | 'document',
+  studioKey: 'nid' | 'document' | 'passport',
   ownerUid: string = LOCAL_PROJECTS_UID
 ): Promise<void> {
   const uidKey = ownerUid || LOCAL_PROJECTS_UID;

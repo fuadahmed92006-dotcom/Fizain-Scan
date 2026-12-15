@@ -393,11 +393,17 @@ export function DocumentStudio({
             contrast: p.contrast,
             brightness: p.brightness,
           });
+          const nextWhitePage = await regenerateDetailedPlainDocument(
+            nextEnhanced,
+            colorMode,
+            p.contrast,
+            p.brightness
+          );
           return {
             ...p,
             enhancedImage: nextEnhanced,
-            regeneratedImage: null,
-            pageSourceMode: 'photo' as const,
+            regeneratedImage: nextWhitePage,
+            pageSourceMode: p.pageSourceMode,
             loadedSynced: false,
           };
         })
@@ -429,11 +435,17 @@ export function DocumentStudio({
         contrast: page.contrast,
         brightness: page.brightness,
       });
+      const nextWhitePage = await regenerateDetailedPlainDocument(
+        nextEnhanced,
+        activeMode,
+        page.contrast,
+        page.brightness
+      );
       updatePageById(page.id, (curr) => ({
         ...curr,
         enhancedImage: nextEnhanced,
-        regeneratedImage: null,
-        pageSourceMode: 'photo',
+        regeneratedImage: nextWhitePage,
+        pageSourceMode: curr.pageSourceMode,
         loadedSynced: false,
       }));
     },
@@ -473,7 +485,7 @@ export function DocumentStudio({
       enhancedImage: null,
       layoutBlocks: [],
       regeneratedImage: null,
-      pageSourceMode: 'photo',
+      pageSourceMode: 'regenerated',
       quad: detectedQuad,
       boundingBox: fullBox,
       uprightRotation: initialOrient,
@@ -528,7 +540,7 @@ export function DocumentStudio({
     });
 
     try {
-      // Stage 1: Straighten perspective & crop outer background while keeping paper & text natural
+      // Stage 1: Straighten perspective & crop outer background with crisp edge check
       const resolvedQuad = detectedQuad ?? (await detectQuadFromImageUrl(dataUrl, 'document'));
       const enhanced = await processAndEnhanceScan(dataUrl, {
         quad: resolvedQuad,
@@ -540,17 +552,24 @@ export function DocumentStudio({
         contrast: 1.18,
         brightness: 2,
       });
+      // Stage 2: Extract paper contents cleanly without paper onto pure #ffffff white page
+      const whitePage = await regenerateDetailedPlainDocument(
+        enhanced,
+        colorModeRef.current,
+        1.18,
+        2
+      );
 
       updatePageById(pageId, (curr) => ({
         ...curr,
         quad: resolvedQuad,
         uprightRotation: initialOrient,
         enhancedImage: enhanced,
-        regeneratedImage: null,
-        pageSourceMode: 'photo',
+        regeneratedImage: whitePage,
+        pageSourceMode: 'regenerated',
         loadedSynced: false,
       }));
-      setStatusMessage('Document captured straight with pure white paper & razor-sharp text.');
+      setStatusMessage('Document captured, edges cleaned, and contents placed on pure white page.');
 
       // Flush crisp single-pass page to draft store immediately
       const nextPagesSnapshot = retakeTargetId
@@ -560,8 +579,8 @@ export function DocumentStudio({
                   ...basePage,
                   quad: resolvedQuad,
                   enhancedImage: enhanced,
-                  regeneratedImage: null,
-                  pageSourceMode: 'photo' as const,
+                  regeneratedImage: whitePage,
+                  pageSourceMode: 'regenerated' as const,
                 }
               : p
           )
@@ -571,8 +590,8 @@ export function DocumentStudio({
               ...basePage,
               quad: resolvedQuad,
               enhancedImage: enhanced,
-              regeneratedImage: null,
-              pageSourceMode: 'photo' as const,
+              regeneratedImage: whitePage,
+              pageSourceMode: 'regenerated' as const,
             },
           ];
       void saveStudioDraft(
@@ -597,7 +616,7 @@ export function DocumentStudio({
         draftExpiresAtRef.current = exp;
       });
 
-      // Stage 3: OCR text extraction & AI orientation verification
+      // Stage 3: OCR text extraction, strict post-warp edge verification & orientation check
       if (user) {
         void (async () => {
           try {
@@ -634,8 +653,8 @@ export function DocumentStudio({
               let trimmedByAi = false;
               if (resolvedQuad && data.boundingBox) {
                 const b = data.boundingBox;
-                const trimsEdge = b.ymin >= 15 || b.xmin >= 15 || b.ymax <= 985 || b.xmax <= 985;
-                const saneSpan = b.xmax - b.xmin >= 720 && b.ymax - b.ymin >= 720;
+                const trimsEdge = b.ymin >= 4 || b.xmin >= 4 || b.ymax <= 996 || b.xmax <= 996;
+                const saneSpan = b.xmax - b.xmin >= 520 && b.ymax - b.ymin >= 520;
                 if (trimsEdge && saneSpan) {
                   finalQuad = refineQuadWithBoundingBox(resolvedQuad, b, initialOrient, false);
                   trimmedByAi = true;
@@ -645,6 +664,7 @@ export function DocumentStudio({
               const nextBox = !finalQuad && data.boundingBox ? data.boundingBox : fullBox;
 
               let finalEnhanced = enhanced;
+              let finalWhitePage = whitePage;
               if ((!finalQuad && data.boundingBox) || trimmedByAi || deltaOrient !== 0) {
                 finalEnhanced = await processAndEnhanceScan(dataUrl, {
                   quad: finalQuad,
@@ -656,6 +676,12 @@ export function DocumentStudio({
                   contrast: 1.18,
                   brightness: 2,
                 });
+                finalWhitePage = await regenerateDetailedPlainDocument(
+                  finalEnhanced,
+                  colorModeRef.current,
+                  1.18,
+                  2
+                );
               }
 
               const extractedName =
@@ -678,7 +704,8 @@ export function DocumentStudio({
                 boundingBox: nextBox,
                 uprightRotation: totalOrient,
                 enhancedImage: finalEnhanced,
-                regeneratedImage: null,
+                regeneratedImage: finalWhitePage,
+                pageSourceMode: curr.pageSourceMode,
                 language: data.detectedLanguage || curr.language,
                 extractedText: nextText,
                 layoutBlocks: nextBlocks,
@@ -686,7 +713,7 @@ export function DocumentStudio({
                 loadedSynced: false,
               }));
 
-              setStatusMessage(`Ready · Readable text & layout verified (${data.detectedLanguage}).`);
+              setStatusMessage(`Ready · Contents extracted on white page (${data.detectedLanguage}).`);
             } else {
               updatePageById(pageId, (curr) => ({ ...curr, extracting: false }));
             }
@@ -714,15 +741,21 @@ export function DocumentStudio({
       contrast: target.contrast,
       brightness: target.brightness,
     });
+    const whitePage = await regenerateDetailedPlainDocument(
+      enhanced,
+      colorMode,
+      target.contrast,
+      target.brightness
+    );
     updatePageById(pageId, (curr) => ({
       ...curr,
       quad: nextQuad,
       enhancedImage: enhanced,
-      regeneratedImage: null,
-      pageSourceMode: 'photo',
+      regeneratedImage: whitePage,
+      pageSourceMode: 'regenerated',
       loadedSynced: false,
     }));
-    setStatusMessage('Perspective corners applied with crisp readable text.');
+    setStatusMessage('Perspective corners applied & contents placed cleanly on white page.');
   };
 
   const getPageSheetImage = (page: DocumentPageState | null): string | null => {
@@ -1318,7 +1351,7 @@ export function DocumentStudio({
                 }`}
               >
                 <Sparkles className="w-3 h-3 text-blue-600" />
-                <span>AI Regenerated</span>
+                <span>White Page</span>
               </button>
             )}
             <button
