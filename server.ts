@@ -135,10 +135,11 @@ async function startServer() {
             },
             {
               text:
-                `Locate the ${side} side of the physical ID / NID card in this photograph (the user may have rotated their phone to any orientation: upright, sideways left/right, or upside-down). ` +
+                `Inspect the ${side} side of the physical ID / NID card in this photograph (captured in any phone rotation: upright, sideways left/right, or upside-down). ` +
+                `First determine cardTopEdge: look carefully at the letters/numbers, portrait photo (hair/head top), national header/emblem, or barcode to identify which edge of THIS image the TOP of the card currently points toward ("top", "right", "bottom", or "left"). ` +
                 `Return normalized bounding box coordinates from 0 to 1000 (ymin, xmin, ymax, xmax) tightly wrapping the card edges without cutting off any text, photo, barcode, or MRZ. ` +
-                `Carefully inspect the cardholder portrait photo (head at top), national emblem/header, and text direction to determine orientationDegrees: the EXACT clockwise rotation (0, 90, 180, or 270) needed to turn THIS image right-side-up so the head is at the top and text reads horizontally left-to-right (0 = already upright, 90 = rotated 90° CCW so turn 90° CW, 180 = upside-down, 270 = rotated 90° CW so turn 270° CW). ` +
-                `Also return fine rotationDegrees (-15 to 15), a brief 1-sentence clarity note, and ` +
+                `Also set orientationDegrees (0 if cardTopEdge="top", 90 if "left", 180 if "bottom", 270 if "right"), ` +
+                `fine rotationDegrees (-15 to 15), a brief 1-sentence clarity note, and ` +
                 `if a Name field (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. in any language — NOT father/mother/guardian name) is visible, extract that person's exact name into detectedName (or empty string if none).`,
             },
           ],
@@ -153,12 +154,13 @@ async function startServer() {
               xmin: { type: Type.INTEGER, description: 'Left edge 0-1000' },
               ymax: { type: Type.INTEGER, description: 'Bottom edge 0-1000' },
               xmax: { type: Type.INTEGER, description: 'Right edge 0-1000' },
+              cardTopEdge: { type: Type.STRING, description: 'Edge of this image that the card top points to: top, right, bottom, or left' },
               orientationDegrees: { type: Type.INTEGER, description: '0, 90, 180, or 270 clockwise degrees to read upright horizontally' },
               rotationDegrees: { type: Type.NUMBER, description: 'Small fine rotation angle -15 to 15' },
               qualityNote: { type: Type.STRING, description: 'Short clarity assessment' },
               detectedName: { type: Type.STRING, description: 'Cardholder name found in Name field in any language, or empty string' },
             },
-            required: ['ymin', 'xmin', 'ymax', 'xmax', 'orientationDegrees', 'rotationDegrees', 'qualityNote', 'detectedName'],
+            required: ['ymin', 'xmin', 'ymax', 'xmax', 'cardTopEdge', 'orientationDegrees', 'rotationDegrees', 'qualityNote', 'detectedName'],
           },
         },
       });
@@ -168,6 +170,7 @@ async function startServer() {
         xmin?: number;
         ymax?: number;
         xmax?: number;
+        cardTopEdge?: string;
         orientationDegrees?: number;
         rotationDegrees?: number;
         qualityNote?: string;
@@ -178,8 +181,18 @@ async function startServer() {
       const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? 60)));
       const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 940)));
       const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 940)));
+      const topEdge = typeof parsed.cardTopEdge === 'string' ? parsed.cardTopEdge.trim().toLowerCase() : '';
+      const edgeToDeg: Record<string, 0 | 90 | 180 | 270> = {
+        top: 0,
+        left: 90,
+        bottom: 180,
+        right: 270,
+      };
       const rawOrient = Number(parsed.orientationDegrees ?? 0);
-      const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+      const orientationDegrees: 0 | 90 | 180 | 270 =
+        topEdge in edgeToDeg
+          ? edgeToDeg[topEdge]
+          : (([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270);
       const detectedName = typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '';
 
       res.json({
@@ -218,7 +231,7 @@ async function startServer() {
               text:
                 'Transcribe EVERY visible word, number, heading, date, and line from this document image verbatim in its original language(s), even if the phone/camera captured it sideways or upside-down. ' +
                 'CRITICAL RULES: Do NOT translate, paraphrase, summarize, fix spelling, or alter any text. Preserve line breaks and paragraph structure faithfully. ' +
-                'Inspect text baselines and headers carefully to return orientationDegrees (0, 90, 180, or 270 clockwise rotation needed to turn THIS image upright right-side-up: 0 = already upright, 90 = turn 90° CW, 180 = upside-down, 270 = turn 270° CW). ' +
+                'First determine documentTopEdge ("top", "right", "bottom", or "left"): which edge of THIS image does the top of the page/letters point toward? Then set orientationDegrees (0 if "top", 90 if "left", 180 if "bottom", 270 if "right"). ' +
                 'If the document contains a Name field in ANY language (e.g. Name:, Full Name:, Applicant Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, Nama:, 姓名:, etc. — ignoring Father/Mother/Guardian fields), put that person\'s exact name in detectedName (empty string if none). ' +
                 'Also return blocks (ordered array of {type: "heading" | "subheading" | "paragraph" | "bullet", text, align: "left" | "center" | "right"}) reproducing the document layout verbatim so it can be rendered onto a crisp white A4 page. ' +
                 'Detect the paper page bounding box (0 to 1000), identify the primary language name, and provide suggestedTitle (use detectedName if present, otherwise a short 3-6 word document title).',
@@ -236,6 +249,7 @@ async function startServer() {
               detectedLanguage: { type: Type.STRING, description: 'Detected language(s) e.g. English, Bengali, Arabic' },
               detectedName: { type: Type.STRING, description: 'Person name from any Name field in any language, or empty string' },
               suggestedTitle: { type: Type.STRING, description: 'detectedName if present, else short 3-6 word title' },
+              documentTopEdge: { type: Type.STRING, description: 'Edge of this image the document top points toward: top, right, bottom, or left' },
               orientationDegrees: { type: Type.INTEGER, description: '0, 90, 180, or 270 clockwise rotation needed to read upright' },
               extractedText: { type: Type.STRING, description: 'Exact verbatim text preserving line breaks' },
               blocks: {
@@ -256,7 +270,7 @@ async function startServer() {
               ymax: { type: Type.INTEGER, description: 'Document bottom edge 0-1000' },
               xmax: { type: Type.INTEGER, description: 'Document right edge 0-1000' },
             },
-            required: ['detectedLanguage', 'detectedName', 'suggestedTitle', 'orientationDegrees', 'extractedText', 'blocks', 'ymin', 'xmin', 'ymax', 'xmax'],
+            required: ['detectedLanguage', 'detectedName', 'suggestedTitle', 'documentTopEdge', 'orientationDegrees', 'extractedText', 'blocks', 'ymin', 'xmin', 'ymax', 'xmax'],
           },
         },
       });
@@ -265,6 +279,7 @@ async function startServer() {
         detectedLanguage?: string;
         detectedName?: string;
         suggestedTitle?: string;
+        documentTopEdge?: string;
         orientationDegrees?: number;
         extractedText?: string;
         blocks?: Array<{ type?: string; text?: string; align?: string }>;
@@ -296,8 +311,18 @@ async function startServer() {
             }))
         : [];
 
+      const topEdge = typeof parsed.documentTopEdge === 'string' ? parsed.documentTopEdge.trim().toLowerCase() : '';
+      const edgeToDeg: Record<string, 0 | 90 | 180 | 270> = {
+        top: 0,
+        left: 90,
+        bottom: 180,
+        right: 270,
+      };
       const rawOrient = Number(parsed.orientationDegrees ?? 0);
-      const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+      const orientationDegrees: 0 | 90 | 180 | 270 =
+        topEdge in edgeToDeg
+          ? edgeToDeg[topEdge]
+          : (([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270);
 
       res.json({
         detectedLanguage: typeof parsed.detectedLanguage === 'string' && parsed.detectedLanguage ? parsed.detectedLanguage : 'Auto-detected',

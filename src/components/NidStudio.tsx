@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { Check, CloudUpload, Crop, Download, Loader2, LogIn, RotateCcw, RotateCw, Share2, SlidersHorizontal } from 'lucide-react';
+import { ArrowUpDown, Check, CloudUpload, Crop, Download, Loader2, LogIn, RotateCcw, RotateCw, Share2, SlidersHorizontal } from 'lucide-react';
 import type { BoundingBox, ColorMode, NidAnalyzeResponse, ScanJob } from '../types';
 import { CameraScanner, type LiveCaptureMeta } from './CameraScanner';
 import { CornerAdjustModal } from './CornerAdjustModal';
@@ -72,12 +72,21 @@ export function NidStudio({
   const [adjustingSide, setAdjustingSide] = useState<'front' | 'back' | null>(null);
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [analyzingSides, setAnalyzingSides] = useState<{ front: boolean; back: boolean }>({
+    front: false,
+    back: false,
+  });
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pickupCode, setPickupCode] = useState<string>(() => makePickupCode());
   const [savedId, setSavedId] = useState<string | null>(null);
   const titleEditedRef = useRef(false);
   const savedIdRef = useRef<string | null>(null);
+  const settingsRef = useRef({ colorMode, contrast, brightness });
+
+  useEffect(() => {
+    settingsRef.current = { colorMode, contrast, brightness };
+  }, [colorMode, contrast, brightness]);
 
   useEffect(() => {
     titleEditedRef.current = titleEditedManually;
@@ -223,11 +232,12 @@ export function NidStudio({
       }
 
       if (user) {
+        setAnalyzingSides((prev) => ({ ...prev, [side]: true }));
         void (async () => {
           try {
             const payloadImage = await compressForCloudSync(quad ? enhanced : rawDataUrl, 1_200_000);
             const controller = new AbortController();
-            const timer = window.setTimeout(() => controller.abort(), 8000);
+            const timer = window.setTimeout(() => controller.abort(), 9000);
             const token = await user.getIdToken();
             const mimeMatch = payloadImage.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
             const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
@@ -266,32 +276,37 @@ export function NidStudio({
               if (!quad || orient !== 0) {
                 const nextBox = quad ? fullBox : data.boundingBox;
                 const nextRot = quad ? 0 : data.rotationDegrees;
+                const liveSettings = settingsRef.current;
                 const refined = await processAndEnhanceScan(rawDataUrl, {
                   quad,
                   boundingBox: nextBox,
                   rotationDegrees: nextRot,
                   uprightRotation: orient,
                   disableAutoTurn: true,
-                  colorMode,
+                  colorMode: liveSettings.colorMode,
                   scanType: 'nid',
-                  contrast,
-                  brightness,
+                  contrast: liveSettings.contrast,
+                  brightness: liveSettings.brightness,
                 });
-                const updated: CapturedSide = {
-                  raw: rawDataUrl,
-                  enhanced: refined,
-                  quad,
-                  box: nextBox,
-                  rotation: nextRot,
-                  uprightRotation: orient,
-                  aiOriented: true,
-                };
-                if (side === 'front') setFront(updated);
-                else setBack(updated);
+                const setter = side === 'front' ? setFront : setBack;
+                setter((prev) => {
+                  if (!prev || prev.raw !== rawDataUrl) return prev;
+                  return {
+                    ...prev,
+                    enhanced: refined,
+                    quad,
+                    box: nextBox,
+                    rotation: nextRot,
+                    uprightRotation: orient,
+                    aiOriented: true,
+                  };
+                });
               }
             }
           } catch {
             // Keep instant local crop
+          } finally {
+            setAnalyzingSides((prev) => ({ ...prev, [side]: false }));
           }
         })();
       }
@@ -307,6 +322,7 @@ export function NidStudio({
     const enhanced = await processAndEnhanceScan(target.raw, {
       quad,
       uprightRotation: target.uprightRotation,
+      disableAutoTurn: Boolean(target.aiOriented),
       colorMode,
       scanType: 'nid',
       contrast,
@@ -325,6 +341,13 @@ export function NidStudio({
       const nextRot = (((prev.uprightRotation + 90) % 360) as 0 | 90 | 180 | 270);
       return { ...prev, uprightRotation: nextRot };
     });
+  };
+
+  const handleSwapSides = () => {
+    if (!front || !back) return;
+    setFront(back);
+    setBack(front);
+    setStatusMessage('Swapped Front and Back order.');
   };
 
   const handleSaveToCloud = async () => {
@@ -541,6 +564,16 @@ export function NidStudio({
                     </button>
                   </>
                 )}
+                {front && back && (
+                  <button
+                    type="button"
+                    onClick={handleSwapSides}
+                    className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <ArrowUpDown className="w-3.5 h-3.5" />
+                    <span>Swap Order</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setActiveCapture('front')}
@@ -558,17 +591,24 @@ export function NidStudio({
               </div>
             </div>
 
+            {(analyzingSides.front || analyzingSides.back) && (
+              <div className="flex items-center gap-2 text-xs text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 rounded-lg px-3 py-2">
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span>Checking upright card orientation...</span>
+              </div>
+            )}
+
             <div className="bg-slate-100 dark:bg-slate-950 rounded-xl p-4 sm:p-6 flex justify-center">
-              <div className="w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 flex flex-col items-center justify-center gap-3.5 px-6 py-8">
+              <div className="w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 flex flex-col items-center justify-center gap-2.5 px-6 py-8">
                 {front ? (
                   <img
                     src={front.enhanced}
                     alt="NID Front"
                     referrerPolicy="no-referrer"
-                    className="w-[35.5%] aspect-[1.586/1] object-fill bg-white"
+                    className="w-[28.6%] aspect-[1.586/1] object-fill bg-white border border-black"
                   />
                 ) : (
-                  <div className="w-[35.5%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1">
+                  <div className="w-[28.6%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1">
                     Front pending
                   </div>
                 )}
@@ -578,10 +618,10 @@ export function NidStudio({
                     src={back.enhanced}
                     alt="NID Back"
                     referrerPolicy="no-referrer"
-                    className="w-[35.5%] aspect-[1.586/1] object-fill bg-white"
+                    className="w-[28.6%] aspect-[1.586/1] object-fill bg-white border border-black"
                   />
                 ) : (
-                  <div className="w-[35.5%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1">
+                  <div className="w-[28.6%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1">
                     Back pending
                   </div>
                 )}
@@ -763,7 +803,7 @@ export function NidStudio({
         <div className="space-y-2.5 pt-2">
           <button
             type="button"
-            disabled={!front || !back || saving}
+            disabled={!front || !back || saving || analyzingSides.front || analyzingSides.back}
             onClick={() => void handleSaveToCloud()}
             className="w-full min-h-[44px] px-4 py-2.5 text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
@@ -786,7 +826,7 @@ export function NidStudio({
           <div className="grid grid-cols-2 gap-2.5">
             <button
               type="button"
-              disabled={!front || !back || exporting}
+              disabled={!front || !back || exporting || analyzingSides.front || analyzingSides.back}
               onClick={() => void handleDownloadPdf()}
               className="min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 transition-opacity inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -796,7 +836,7 @@ export function NidStudio({
 
             <button
               type="button"
-              disabled={!front || !back || exporting}
+              disabled={!front || !back || exporting || analyzingSides.front || analyzingSides.back}
               onClick={() => void handleSharePdf()}
               className="min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
