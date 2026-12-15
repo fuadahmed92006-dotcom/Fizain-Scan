@@ -314,7 +314,7 @@ export async function processAndEnhanceScan(
     // rotate quad corners 90° so it warps un-stretched into horizontal 1400x883.
     if (options.scanType === 'nid') {
       const sz = quadPixelSize(warpQuad, srcW, srcH);
-      if (sz.height > sz.width * 1.03) {
+      if (sz.height > sz.width * 1.1) {
         const [tl, tr, br, bl] = warpQuad;
         warpQuad = [bl, tl, tr, br];
       }

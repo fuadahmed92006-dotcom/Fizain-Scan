@@ -63,7 +63,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  `Inspect the ${side} side of the ID / NID card in this photograph (user may rotate phone to any side: 0°, 90°, 180°, 270°). Look at the letters/words, portrait photo (head/hair top), header/emblem, or barcode to determine cardTopEdge ("top", "right", "bottom", or "left"): which edge of THIS image does the TOP of the card currently point toward? Return JSON with normalized coordinates 0-1000: ymin, xmin, ymax, xmax, cardTopEdge, orientationDegrees (0 if top, 90 if left, 180 if bottom, 270 if right), rotationDegrees (-15 to 15), qualityNote, and detectedName (person name found in any Name/নাম/الاسم/नाम/Nombre/Nom field in any language, excluding father/mother/guardian names, or empty string if none).`,
+                  `Locate the ${side} side of the ID / NID card in this photograph (user may rotate phone to any side: 0°, 90°, 180°, 270°). Carefully inspect the portrait photo (head at top), national emblem/header, and text direction to determine orientationDegrees: exact clockwise rotation (0, 90, 180, or 270) needed to turn THIS image upright right-side-up (0 = already upright, 90 = turn 90° CW, 180 = upside-down, 270 = turn 270° CW). Return JSON with normalized coordinates 0-1000: ymin, xmin, ymax, xmax, orientationDegrees, rotationDegrees (-15 to 15), qualityNote, and detectedName (person name found in any Name/নাম/الاسم/नाम/Nombre/Nom field in any language, excluding father/mother/guardian names, or empty string if none).`,
               },
             ],
           },
@@ -90,18 +90,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? 60)));
   const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 940)));
   const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 940)));
-  const topEdge = typeof parsed.cardTopEdge === 'string' ? parsed.cardTopEdge.trim().toLowerCase() : '';
-  const edgeToDeg: Record<string, 0 | 90 | 180 | 270> = {
-    top: 0,
-    left: 90,
-    bottom: 180,
-    right: 270,
-  };
   const rawOrient = Number(parsed.orientationDegrees ?? 0);
-  const orientationDegrees: 0 | 90 | 180 | 270 =
-    topEdge in edgeToDeg
-      ? edgeToDeg[topEdge]
-      : (([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270);
+  const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
   const detectedName = typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '';
 
   return jsonResponse({
