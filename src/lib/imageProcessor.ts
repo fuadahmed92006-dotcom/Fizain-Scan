@@ -40,6 +40,7 @@ export interface EnhanceOptions {
   contrast?: number;
   brightness?: number;
   maxDimension?: number;
+  disableAutoTurn?: boolean;
 }
 
 /**
@@ -377,7 +378,8 @@ export async function processAndEnhanceScan(
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
 
-    const autoTurn90 = options.scanType === 'nid' && cropH > cropW * 1.1 ? -90 : 0;
+    const autoTurn90 =
+      !options.disableAutoTurn && options.scanType === 'nid' && cropH > cropW * 1.1 ? -90 : 0;
     const totalDeg = (options.rotationDegrees ?? 0) + autoTurn90 + extraRot;
     const normQuarter = (((Math.round(totalDeg / 90) * 90) % 360) + 360) % 360;
     const rotRad = (totalDeg * Math.PI) / 180;

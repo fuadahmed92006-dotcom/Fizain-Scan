@@ -63,7 +63,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  `Locate the ${side} side of the ID / NID card in this photograph. Return JSON with normalized coordinates 0-1000: ymin, xmin, ymax, xmax, orientationDegrees (0, 90, 180, or 270 clockwise degrees to read horizontally upright), rotationDegrees (-15 to 15), qualityNote, and detectedName (person name found in any Name/নাম/الاسم/नाम/Nombre/Nom field in any language, excluding father/mother/guardian names, or empty string if none).`,
+                  `Locate the ${side} side of the ID / NID card in this photograph (user may rotate phone to any side: 0°, 90°, 180°, 270°). Carefully inspect the portrait photo (head at top), national emblem/header, and text direction to determine orientationDegrees: exact clockwise rotation (0, 90, 180, or 270) needed to turn THIS image upright right-side-up (0 = already upright, 90 = turn 90° CW, 180 = upside-down, 270 = turn 270° CW). Return JSON with normalized coordinates 0-1000: ymin, xmin, ymax, xmax, orientationDegrees, rotationDegrees (-15 to 15), qualityNote, and detectedName (person name found in any Name/নাম/الاسم/नाम/Nombre/Nom field in any language, excluding father/mother/guardian names, or empty string if none).`,
               },
             ],
           },

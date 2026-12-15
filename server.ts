@@ -135,10 +135,10 @@ async function startServer() {
             },
             {
               text:
-                `Locate the ${side} side of the physical ID / NID card in this photograph so it can be cropped tightly and aligned cleanly onto an A4 sheet. ` +
+                `Locate the ${side} side of the physical ID / NID card in this photograph (the user may have rotated their phone to any orientation: upright, sideways left/right, or upside-down). ` +
                 `Return normalized bounding box coordinates from 0 to 1000 (ymin, xmin, ymax, xmax) tightly wrapping the card edges without cutting off any text, photo, barcode, or MRZ. ` +
-                `Also return orientationDegrees (0, 90, 180, or 270 clockwise rotation needed so the card text reads horizontally upright right-side-up), ` +
-                `fine rotationDegrees (-15 to 15), a brief 1-sentence clarity note, and ` +
+                `Carefully inspect the cardholder portrait photo (head at top), national emblem/header, and text direction to determine orientationDegrees: the EXACT clockwise rotation (0, 90, 180, or 270) needed to turn THIS image right-side-up so the head is at the top and text reads horizontally left-to-right (0 = already upright, 90 = rotated 90° CCW so turn 90° CW, 180 = upside-down, 270 = rotated 90° CW so turn 270° CW). ` +
+                `Also return fine rotationDegrees (-15 to 15), a brief 1-sentence clarity note, and ` +
                 `if a Name field (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. in any language — NOT father/mother/guardian name) is visible, extract that person's exact name into detectedName (or empty string if none).`,
             },
           ],
@@ -216,9 +216,9 @@ async function startServer() {
             },
             {
               text:
-                'Transcribe EVERY visible word, number, heading, date, and line from this document image verbatim in its original language(s). ' +
+                'Transcribe EVERY visible word, number, heading, date, and line from this document image verbatim in its original language(s), even if the phone/camera captured it sideways or upside-down. ' +
                 'CRITICAL RULES: Do NOT translate, paraphrase, summarize, fix spelling, or alter any text. Preserve line breaks and paragraph structure faithfully. ' +
-                'Return orientationDegrees (0, 90, 180, or 270 clockwise rotation needed so the document reads upright right-side-up). ' +
+                'Inspect text baselines and headers carefully to return orientationDegrees (0, 90, 180, or 270 clockwise rotation needed to turn THIS image upright right-side-up: 0 = already upright, 90 = turn 90° CW, 180 = upside-down, 270 = turn 270° CW). ' +
                 'If the document contains a Name field in ANY language (e.g. Name:, Full Name:, Applicant Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, Nama:, 姓名:, etc. — ignoring Father/Mother/Guardian fields), put that person\'s exact name in detectedName (empty string if none). ' +
                 'Also return blocks (ordered array of {type: "heading" | "subheading" | "paragraph" | "bullet", text, align: "left" | "center" | "right"}) reproducing the document layout verbatim so it can be rendered onto a crisp white A4 page. ' +
                 'Detect the paper page bounding box (0 to 1000), identify the primary language name, and provide suggestedTitle (use detectedName if present, otherwise a short 3-6 word document title).',
@@ -345,12 +345,12 @@ async function startServer() {
                     '3) Write a short 2-5 word guidance message (e.g. "Perfect pose — hold steady", "Look straight at camera", "Hold still — focusing", "Move back slightly"). ' +
                     '4) Return 4 corners [Top-Left, Top-Right, Bottom-Right, Bottom-Left] in 0..1000 framing a tight 1.77:2.17 crop around head and upper shoulders (or [] if no person). ' +
                     '5) Return empty string for liveText and detectedName.'
-                  : `Act as an intelligent human scanner inspecting this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in any orientation' : 'looking for a document or white paper sheet'}). ` +
-                    `1) Recognize the exact primary object in view (e.g. "National ID Card", "Printed Document", "Handwritten Paper", "Receipt", or "No Document"). ` +
+                  : `Act as an intelligent human scanner inspecting this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in ANY rotation — 0°, 90°, 180°, or 270° as user turns their phone' : 'looking for a document or white paper sheet in any orientation'}). ` +
+                    `1) Recognize the exact primary object in view regardless of rotation (e.g. "National ID Card", "Printed Document", "Handwritten Paper", "Receipt", or "No Document"). ` +
                     `2) Set isDocument=true ONLY if an actual physical card or paper sheet is clearly visible (false for empty desk, hand, keyboard, wall). Set poseReady=true only when the document is crisp/in-focus and all 4 corners are clear. ` +
                     `3) Return a short 2-5 word guidance note (e.g. "Sharp & aligned", "Hold still — blurred", "Show all 4 corners"). ` +
-                    `4) Return its 4 tight paper/card corners in corners as [Top-Left, Top-Right, Bottom-Right, Bottom-Left] using 0..1000. IMPORTANT: Include any printed black border line on the paper/card itself, while excluding clear plastic lamination pouches or desk shadows! Return [] if no card/sheet is visible. ` +
-                    `5) Read visible live text verbatim in original language(s) into liveText, and detectedName if a Name field is visible.`,
+                    `4) Return its 4 tight paper/card corners in corners as [Top-Left, Top-Right, Bottom-Right, Bottom-Left] in image coordinates using 0..1000. IMPORTANT: Include any printed black border line on the paper/card itself, while excluding clear plastic lamination pouches or desk shadows! Return [] if no card/sheet is visible. ` +
+                    `5) Read visible live text verbatim in original language(s) into liveText regardless of orientation, and detectedName if a Name field is visible.`,
             },
           ],
         },

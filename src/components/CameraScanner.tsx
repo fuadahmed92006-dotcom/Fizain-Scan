@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Camera, Eye, EyeOff, RefreshCw, RotateCw, Sparkles, Upload, X } from 'lucide-react';
+import { Camera, Eye, EyeOff, RefreshCw, Sparkles, Upload, X } from 'lucide-react';
 import type { LiveVisionResponse, PassportBgColor, WorkspaceMode } from '../types';
 import { fileToDataUrl, loadImageElement } from '../lib/imageProcessor';
 import {
@@ -123,21 +123,37 @@ export function CameraScanner({
   const [recognizedObject, setRecognizedObject] = useState<string>('');
   const [liveSeenText, setLiveSeenText] = useState<string>('');
 
+  const lastLandscapeRef = useRef<boolean>(window.innerWidth >= window.innerHeight);
+  const startCameraRef = useRef<((requestedFacing: 'environment' | 'user') => Promise<void>) | null>(null);
+
   useEffect(() => {
+    let orientTimer: number | null = null;
     const updateViewportOrient = () => {
-      setIsLandscapeViewport(window.innerWidth >= window.innerHeight);
+      const nextLandscape = window.innerWidth >= window.innerHeight;
+      setIsLandscapeViewport(nextLandscape);
       const v = videoRef.current;
       if (v && v.videoWidth && v.videoHeight) {
         setResolutionLabel(`${v.videoWidth}×${v.videoHeight}`);
+      }
+      if (nextLandscape !== lastLandscapeRef.current) {
+        lastLandscapeRef.current = nextLandscape;
+        if (orientTimer) window.clearTimeout(orientTimer);
+        orientTimer = window.setTimeout(() => {
+          const streamLandscape = v && v.videoWidth && v.videoHeight ? v.videoWidth >= v.videoHeight : nextLandscape;
+          if (streamRef.current && streamLandscape !== nextLandscape) {
+            void startCameraRef.current?.(facingMode);
+          }
+        }, 220);
       }
     };
     window.addEventListener('resize', updateViewportOrient);
     window.addEventListener('orientationchange', updateViewportOrient);
     return () => {
+      if (orientTimer) window.clearTimeout(orientTimer);
       window.removeEventListener('resize', updateViewportOrient);
       window.removeEventListener('orientationchange', updateViewportOrient);
     };
-  }, []);
+  }, [facingMode]);
 
   const stopStream = useCallback(() => {
     if (streamRef.current) {
@@ -177,8 +193,8 @@ export function CameraScanner({
       setCameraError(null);
 
       try {
-        // For NID scan, prefer horizontal/landscape sensor resolution for highest card detail
-        const preferHorizontal = mode === 'nid' || window.innerWidth >= window.innerHeight;
+        // Match user's actual phone orientation so rotating any way works naturally without side bias
+        const preferHorizontal = window.innerWidth >= window.innerHeight;
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: requestedFacing },
@@ -202,8 +218,10 @@ export function CameraScanner({
             }
             const constraintPatch: MediaTrackConstraints & { advanced?: Array<Record<string, unknown>> } = {};
             if (maxW && maxH) {
-              constraintPatch.width = { ideal: Math.min(4096, maxW) };
-              constraintPatch.height = { ideal: Math.min(4096, maxH) };
+              const longSide = Math.max(maxW, maxH);
+              const shortSide = Math.min(maxW, maxH);
+              constraintPatch.width = { ideal: Math.min(4096, preferHorizontal ? longSide : shortSide) };
+              constraintPatch.height = { ideal: Math.min(4096, preferHorizontal ? shortSide : longSide) };
             }
             if (advanced.length > 0) {
               constraintPatch.advanced = advanced;
@@ -241,6 +259,10 @@ export function CameraScanner({
     },
     [getAuthToken, mode, stopStream]
   );
+
+  useEffect(() => {
+    startCameraRef.current = startCamera;
+  }, [startCamera]);
 
   useEffect(() => {
     void startCamera(facingMode);
@@ -802,8 +824,8 @@ export function CameraScanner({
                     ? alignState === 'locked'
                       ? 'Corners locked · Live BG Cutout'
                       : 'Live BG Cutout active — hold steady...'
-                    : mode === 'nid' && !isLandscapeViewport
-                      ? 'Hold NID horizontally along tall frame (or rotate phone) for HD'
+                    : mode === 'nid'
+                      ? 'Align NID inside frame (rotate phone any way)'
                       : 'Searching white paper / card corners...'}
             {resolutionLabel ? ` · ${resolutionLabel}` : ''}
           </p>
@@ -978,24 +1000,19 @@ export function CameraScanner({
           </div>
         )}
 
-        {/* Framing Hint: Horizontal HD Guide for NID, Portrait A4 Guide for Document */}
+        {/* Framing Hint: Natural horizontal NID guide in any phone orientation, Portrait A4 Guide for Document */}
         {cameraActive && !liveQuad && mode !== 'passport' && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-5">
             {mode === 'nid' ? (
-              isLandscapeViewport ? (
-                <div className="w-[76%] max-w-[680px] max-h-[82%] aspect-[1.586/1] border border-dashed border-white/60 rounded-lg flex items-center justify-center">
-                  <span className="text-xs font-medium text-white/95 bg-black/60 px-3 py-1.5 rounded">
-                    Align NID horizontally for HD scan
-                  </span>
-                </div>
-              ) : (
-                <div className="h-[76%] max-w-[82%] aspect-[1/1.586] border border-dashed border-white/60 rounded-lg flex items-center justify-center">
-                  <span className="text-xs font-medium text-white/95 bg-black/65 px-3 py-1.5 rounded inline-flex items-center gap-1.5 -rotate-90 whitespace-nowrap">
-                    <RotateCw className="w-3.5 h-3.5" />
-                    Align NID lengthwise (auto-rotates)
-                  </span>
-                </div>
-              )
+              <div
+                className={`${
+                  isLandscapeViewport ? 'w-[76%] max-w-[680px] max-h-[82%]' : 'w-[88%] max-w-[440px]'
+                } aspect-[1.586/1] border border-dashed border-white/60 rounded-lg flex items-center justify-center`}
+              >
+                <span className="text-xs font-medium text-white/95 bg-black/65 px-3 py-1.5 rounded text-center">
+                  Align NID inside frame (any phone side)
+                </span>
+              </div>
             ) : (
               <div className="h-[82%] max-w-[92%] aspect-[210/297] border border-dashed border-white/60 rounded-md flex items-center justify-center">
                 <span className="text-xs font-medium text-white/95 bg-black/60 px-3 py-1.5 rounded">

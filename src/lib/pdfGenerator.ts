@@ -58,10 +58,11 @@ export async function generateNidA4Pdf(opts: NidPdfOptions): Promise<GeneratedPd
   doc.setFillColor(255, 255, 255);
   doc.rect(0, 0, pageW, pageH, 'F');
 
-  // Identical exact size for both Front and Back (ISO ID-1 proportional: 92mm x 58mm)
-  const cardW = 92;
-  const cardH = 58;
-  const gapMm = 18;
+  // Compact equal size for both Front and Back (74mm x 46.66mm, exact 1.586:1 ISO ID-1)
+  // Sized so users choosing A5 paper during printing get clean margins without oversized cards.
+  const cardW = 74;
+  const cardH = 46.66;
+  const gapMm = 10;
   const totalH = cardH * 2 + gapMm;
 
   const cardX = (pageW - cardW) / 2;

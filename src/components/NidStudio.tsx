@@ -31,6 +31,7 @@ interface CapturedSide {
   box: BoundingBox;
   rotation: number;
   uprightRotation: 0 | 90 | 180 | 270;
+  aiOriented?: boolean;
 }
 
 function makePickupCode(): string {
@@ -122,6 +123,7 @@ export function NidStudio({
           boundingBox: front.box,
           rotationDegrees: front.rotation,
           uprightRotation: front.uprightRotation,
+          disableAutoTurn: Boolean(front.aiOriented),
           colorMode,
           scanType: 'nid',
           contrast,
@@ -137,6 +139,7 @@ export function NidStudio({
           boundingBox: back.box,
           rotationDegrees: back.rotation,
           uprightRotation: back.uprightRotation,
+          disableAutoTurn: Boolean(back.aiOriented),
           colorMode,
           scanType: 'nid',
           contrast,
@@ -159,10 +162,16 @@ export function NidStudio({
     brightness,
     front?.raw,
     front?.quad,
+    front?.box,
+    front?.rotation,
     front?.uprightRotation,
+    front?.aiOriented,
     back?.raw,
     back?.quad,
+    back?.box,
+    back?.rotation,
     back?.uprightRotation,
+    back?.aiOriented,
   ]);
 
   const getAuthToken = useCallback(async () => {
@@ -252,11 +261,8 @@ export function NidStudio({
               }
 
               const rawOrient = data.orientationDegrees ?? 0;
-              const orient: 0 | 90 | 180 | 270 = quad
-                ? rawOrient === 180
-                  ? 180
-                  : 0
-                : rawOrient;
+              const orient: 0 | 90 | 180 | 270 =
+                rawOrient === 90 || rawOrient === 180 || rawOrient === 270 ? rawOrient : 0;
               if (!quad || orient !== 0) {
                 const nextBox = quad ? fullBox : data.boundingBox;
                 const nextRot = quad ? 0 : data.rotationDegrees;
@@ -265,6 +271,7 @@ export function NidStudio({
                   boundingBox: nextBox,
                   rotationDegrees: nextRot,
                   uprightRotation: orient,
+                  disableAutoTurn: true,
                   colorMode,
                   scanType: 'nid',
                   contrast,
@@ -277,6 +284,7 @@ export function NidStudio({
                   box: nextBox,
                   rotation: nextRot,
                   uprightRotation: orient,
+                  aiOriented: true,
                 };
                 if (side === 'front') setFront(updated);
                 else setBack(updated);
@@ -551,16 +559,16 @@ export function NidStudio({
             </div>
 
             <div className="bg-slate-100 dark:bg-slate-950 rounded-xl p-4 sm:p-6 flex justify-center">
-              <div className="w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 flex flex-col items-center justify-center gap-6 px-10 py-10">
+              <div className="w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 flex flex-col items-center justify-center gap-3.5 px-6 py-8">
                 {front ? (
                   <img
                     src={front.enhanced}
                     alt="NID Front"
                     referrerPolicy="no-referrer"
-                    className="w-[210px] sm:w-[230px] aspect-[1.586/1] object-fill bg-white"
+                    className="w-[35.5%] aspect-[1.586/1] object-fill bg-white"
                   />
                 ) : (
-                  <div className="w-[210px] sm:w-[230px] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-xs text-slate-400">
+                  <div className="w-[35.5%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1">
                     Front pending
                   </div>
                 )}
@@ -570,10 +578,10 @@ export function NidStudio({
                     src={back.enhanced}
                     alt="NID Back"
                     referrerPolicy="no-referrer"
-                    className="w-[210px] sm:w-[230px] aspect-[1.586/1] object-fill bg-white"
+                    className="w-[35.5%] aspect-[1.586/1] object-fill bg-white"
                   />
                 ) : (
-                  <div className="w-[210px] sm:w-[230px] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-xs text-slate-400">
+                  <div className="w-[35.5%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1">
                     Back pending
                   </div>
                 )}
