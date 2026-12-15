@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Share2,
   SlidersHorizontal,
+  Sparkles,
 } from 'lucide-react';
 import type {
   ColorMode,
@@ -25,6 +26,7 @@ import {
   PASSPORT_BG_PALETTE,
   processPassportPortrait,
   renderPassportA4SheetImage,
+  resolvePromptPaletteFallback,
 } from '../lib/passportProcessor';
 import type { QuadPoints } from '../lib/perspectiveScanner';
 import { generatePassportA4Pdf } from '../lib/pdfGenerator';
@@ -66,6 +68,7 @@ export function PassportStudio({
   onSaved,
 }: PassportStudioProps) {
   const [bgColor, setBgColor] = useState<PassportBgColor>('skyblue');
+  const [bgPrompt, setBgPrompt] = useState('');
   const [bgChosen, setBgChosen] = useState(false);
 
   const [rawImage, setRawImage] = useState<string | null>(null);
@@ -125,6 +128,7 @@ export function PassportStudio({
 
       const processed = await processPassportPortrait(rawImage, {
         bgColor,
+        bgPrompt,
         quad,
         analysis,
         zoom,
@@ -146,6 +150,7 @@ export function PassportStudio({
   }, [
     analysis,
     bgColor,
+    bgPrompt,
     brightnessOffset,
     colorMode,
     copies,
@@ -161,6 +166,59 @@ export function PassportStudio({
     return user.getIdToken();
   }, [user]);
 
+  const runPassportAnalysis = useCallback(
+    async (
+      srcUrl: string,
+      srcQuad: QuadPoints | null,
+      promptText: string,
+      presetColor: PassportBgColor
+    ) => {
+      if (!user) return;
+      setAnalyzing(true);
+      try {
+        const analysisSource = srcQuad ? await cropQuadToDataUrl(srcUrl, srcQuad) : srcUrl;
+        const payloadImage = await compressForCloudSync(analysisSource, 900_000);
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 8500);
+        const token = await user.getIdToken();
+        const mimeMatch = payloadImage.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
+        const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+
+        const res = await fetch('/api/scan/analyze-passport', {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            imageBase64: payloadImage,
+            mimeType,
+            bgPrompt: promptText,
+            bgColor: presetColor,
+          }),
+        });
+        window.clearTimeout(timer);
+
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const aiResult = (await res.json()) as PassportAnalyzeResponse;
+          setAnalysis(aiResult);
+          const bgName =
+            aiResult.promptBg?.label || resolvePromptPaletteFallback(promptText, presetColor).label;
+          setStatusMessage(
+            `Studio portrait generated (${bgName} BG · 1.77 × 2.17 in).`
+          );
+        }
+      } catch {
+        // Keep fast local geodesic studio cutout
+      } finally {
+        setAnalyzing(false);
+      }
+    },
+    [user]
+  );
+
   const handleCapturePassport = async (dataUrl: string, detectedQuad: QuadPoints | null) => {
     isLoadedPhotoRef.current = false;
     setSavedId(null);
@@ -174,6 +232,7 @@ export function PassportStudio({
     try {
       const processed = await processPassportPortrait(dataUrl, {
         bgColor,
+        bgPrompt,
         quad: detectedQuad,
         zoom,
         offsetY,
@@ -186,44 +245,7 @@ export function PassportStudio({
       setA4SheetImage(sheet);
 
       if (user) {
-        setAnalyzing(true);
-        void (async () => {
-          try {
-            const analysisSource = detectedQuad
-              ? await cropQuadToDataUrl(dataUrl, detectedQuad)
-              : dataUrl;
-            const payloadImage = await compressForCloudSync(analysisSource, 900_000);
-            const controller = new AbortController();
-            const timer = window.setTimeout(() => controller.abort(), 8500);
-            const token = await user.getIdToken();
-            const mimeMatch = payloadImage.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
-            const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
-
-            const res = await fetch('/api/scan/analyze-passport', {
-              method: 'POST',
-              signal: controller.signal,
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${token}`,
-              },
-              body: JSON.stringify({ imageBase64: payloadImage, mimeType }),
-            });
-            window.clearTimeout(timer);
-
-            const contentType = res.headers.get('content-type') || '';
-            if (res.ok && contentType.includes('application/json')) {
-              const aiResult = (await res.json()) as PassportAnalyzeResponse;
-              setAnalysis(aiResult);
-              setStatusMessage(
-                `Studio cutout & lighting refined (${PASSPORT_BG_PALETTE[bgColor].label} background · 1.77 × 2.17 in).`
-              );
-            }
-          } catch {
-            // Keep fast local studio cutout
-          } finally {
-            setAnalyzing(false);
-          }
-        })();
+        void runPassportAnalysis(dataUrl, detectedQuad, bgPrompt, bgColor);
       }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Could not process passport photo.');
@@ -400,6 +422,7 @@ export function PassportStudio({
                 type="button"
                 onClick={() => {
                   setBgColor(option);
+                  setBgPrompt('');
                   setBgChosen(true);
                 }}
                 className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-3 cursor-pointer"
@@ -430,17 +453,52 @@ export function PassportStudio({
             );
           })}
         </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (bgPrompt.trim()) setBgChosen(true);
+          }}
+          className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2"
+        >
+          <label
+            htmlFor="passport-bg-prompt-init"
+            className="block text-xs font-medium text-slate-600 dark:text-slate-300"
+          >
+            Or describe studio background (Free Gemini)
+          </label>
+          <div className="flex items-center gap-2">
+            <input
+              id="passport-bg-prompt-init"
+              type="text"
+              maxLength={120}
+              value={bgPrompt}
+              onChange={(e) => setBgPrompt(e.target.value)}
+              placeholder="e.g. soft sky blue studio, warm ivory, light gray..."
+              className="flex-1 min-h-[42px] px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+            <button
+              type="submit"
+              disabled={!bgPrompt.trim()}
+              className="min-h-[42px] px-4 py-2 text-xs font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-40"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Open Camera</span>
+            </button>
+          </div>
+        </form>
       </section>
     );
   }
 
-  // Step 2: Live 1.77 × 2.17 in Camera Capture
+  // Step 2: Live 1.77 × 2.17 in Camera Capture with Pose Auto-Capture
   if (!rawImage) {
     return (
       <CameraScanner
         mode="passport"
         label="Passport Photo (1.77 × 2.17 in)"
         passportBg={bgColor}
+        passportPrompt={bgPrompt}
         getAuthToken={user ? getAuthToken : undefined}
         onCapture={(url, detectedQuad) => void handleCapturePassport(url, detectedQuad)}
         onCancel={() => setBgChosen(false)}
@@ -458,7 +516,8 @@ export function PassportStudio({
               A4 Passport Sheet Preview
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-              1.77 × 2.17 in · {PASSPORT_BG_PALETTE[bgColor].label} BG · {copies}{' '}
+              1.77 × 2.17 in ·{' '}
+              {(analysis?.promptBg?.label || resolvePromptPaletteFallback(bgPrompt, bgColor).label)} BG · {copies}{' '}
               {copies === 1 ? 'copy' : 'copies'} · Black borders
             </p>
           </div>
@@ -679,20 +738,24 @@ export function PassportStudio({
           </div>
         </div>
 
-        {/* Background Color Switcher */}
-        <div className="space-y-2">
+        {/* Background Color Switcher & Free Gemini Prompt */}
+        <div className="space-y-2.5">
           <span className="block text-xs font-medium text-slate-600 dark:text-slate-300">
-            Background Color
+            Studio Background Color or Prompt
           </span>
           <div className="grid grid-cols-3 gap-2">
             {(['skyblue', 'blue', 'white'] as PassportBgColor[]).map((option) => {
               const meta = PASSPORT_BG_PALETTE[option];
-              const active = bgColor === option;
+              const active = bgColor === option && !bgPrompt.trim();
               return (
                 <button
                   key={option}
                   type="button"
-                  onClick={() => setBgColor(option)}
+                  onClick={() => {
+                    setBgColor(option);
+                    setBgPrompt('');
+                    setAnalysis((prev) => (prev ? { ...prev, promptBg: undefined } : prev));
+                  }}
                   className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer ${
                     active
                       ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
@@ -708,6 +771,33 @@ export function PassportStudio({
               );
             })}
           </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (rawImage && user) {
+                void runPassportAnalysis(rawImage, quad, bgPrompt, bgColor);
+              }
+            }}
+            className="flex items-center gap-2"
+          >
+            <input
+              type="text"
+              maxLength={120}
+              value={bgPrompt}
+              onChange={(e) => setBgPrompt(e.target.value)}
+              placeholder="Custom BG prompt (e.g. soft sky blue, ivory, light gray)..."
+              className="flex-1 min-h-[38px] px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+            <button
+              type="submit"
+              disabled={!bgPrompt.trim() || analyzing}
+              className="min-h-[38px] px-3 py-1.5 text-xs font-medium rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40 inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-40"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Generate BG</span>
+            </button>
+          </form>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

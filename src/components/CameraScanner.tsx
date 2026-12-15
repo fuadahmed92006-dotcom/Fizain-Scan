@@ -2,8 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, Eye, EyeOff, RefreshCw, RotateCw, Sparkles, Upload, X } from 'lucide-react';
 import type { LiveVisionResponse, PassportBgColor, WorkspaceMode } from '../types';
 import { fileToDataUrl, loadImageElement } from '../lib/imageProcessor';
-import { PASSPORT_ASPECT, PASSPORT_BG_PALETTE } from '../lib/passportProcessor';
 import {
+  checkPassportPoseFromRgba,
+  PASSPORT_ASPECT,
+  PASSPORT_BG_PALETTE,
+  resolvePromptPaletteFallback,
+} from '../lib/passportProcessor';
+import {
+  computeSharpnessScore,
   detectDocumentQuad,
   orderQuadPoints,
   quadArea,
@@ -21,6 +27,7 @@ interface CameraScannerProps {
   mode: WorkspaceMode;
   label: string;
   passportBg?: PassportBgColor;
+  passportPrompt?: string;
   onCapture: (dataUrl: string, detectedQuad: QuadPoints | null, liveMeta?: LiveCaptureMeta) => void;
   onCancel?: () => void;
   getAuthToken?: () => Promise<string | null>;
@@ -70,6 +77,7 @@ export function CameraScanner({
   mode,
   label,
   passportBg = 'skyblue',
+  passportPrompt,
   onCapture,
   onCancel,
   getAuthToken,
@@ -81,22 +89,29 @@ export function CameraScanner({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const smoothQuadRef = useRef<QuadPoints | null>(null);
+  const targetQuadRef = useRef<QuadPoints | null>(null);
   const lastStableQuadRef = useRef<QuadPoints | null>(null);
+  const prevProbeLumaRef = useRef<Uint8Array | null>(null);
+  const outlierTicksRef = useRef(0);
   const stableTicksRef = useRef(0);
   const missedFramesRef = useRef(0);
   const capturedLockRef = useRef(false);
   const aiCornersRef = useRef<{ quad: QuadPoints; at: number } | null>(null);
+  const aiStatusRef = useRef<{ isDocument: boolean; poseReady: boolean; guidance: string; at: number } | null>(null);
   const liveMetaRef = useRef<LiveCaptureMeta>({});
 
-  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [facingMode, setFacingMode] = useState<'environment' | 'user'>(() =>
+    mode === 'passport' ? 'environment' : 'environment'
+  );
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [capturing, setCapturing] = useState(false);
-  const [autoCapture, setAutoCapture] = useState(() => mode !== 'passport');
+  const [autoCapture, setAutoCapture] = useState(true);
   const [showLiveText, setShowLiveText] = useState(true);
   const [liveQuad, setLiveQuad] = useState<QuadPoints | null>(null);
-  const [alignState, setAlignState] = useState<'searching' | 'aligning' | 'locked'>('searching');
+  const [alignState, setAlignState] = useState<'searching' | 'aligning' | 'blurry' | 'locked'>('searching');
+  const [liveGuidance, setLiveGuidance] = useState<string>('');
   const [resolutionLabel, setResolutionLabel] = useState<string>('');
   const [isLandscapeViewport, setIsLandscapeViewport] = useState<boolean>(
     () => window.innerWidth >= window.innerHeight
@@ -144,12 +159,17 @@ export function CameraScanner({
       capturedLockRef.current = false;
       stableTicksRef.current = 0;
       missedFramesRef.current = 0;
+      outlierTicksRef.current = 0;
       smoothQuadRef.current = null;
+      targetQuadRef.current = null;
       lastStableQuadRef.current = null;
+      prevProbeLumaRef.current = null;
       aiCornersRef.current = null;
+      aiStatusRef.current = null;
       liveMetaRef.current = {};
       setLiveQuad(null);
       setAlignState('searching');
+      setLiveGuidance('');
       setRecognizedObject('');
       setLiveSeenText('');
       setGeminiState(getAuthToken ? 'scanning' : 'off');
@@ -398,21 +418,42 @@ export function CameraScanner({
     ]
   );
 
-  // 1) Dynamic-aspect fast white-corner detector + Gemini corner fusion (~18 fps)
-  // For Passport mode, keeps exact 1.77 × 2.17 in live perspective studio frame
+  // 1) 60fps velocity-adaptive corner smoothing (rock-steady on lock, snappy in motion)
   useEffect(() => {
     if (!cameraActive || disabled) return;
+    let rafId = 0;
 
-    if (mode === 'passport') {
-      const updatePassportFrame = () => {
-        const quad = getCenteredPassportViewportQuad();
-        setLiveQuad(quad);
-        setAlignState('aligning');
-      };
-      updatePassportFrame();
-      const timer = window.setInterval(updatePassportFrame, 120);
-      return () => window.clearInterval(timer);
-    }
+    const tickSmooth = () => {
+      const target = targetQuadRef.current;
+      if (target) {
+        const cur = smoothQuadRef.current;
+        if (!cur) {
+          smoothQuadRef.current = target;
+          setLiveQuad(target);
+        } else {
+          const dist = maxCornerMove(cur, target);
+          if (dist > 0.0007) {
+            // Adaptive human-eye smoothing: suppress micro-jitter when steady, track swiftly when panning
+            const alpha = dist < 0.014 ? 0.18 : dist < 0.045 ? 0.38 : 0.72;
+            const next = lerpQuad(cur, target, alpha);
+            smoothQuadRef.current = next;
+            setLiveQuad(next);
+          }
+        }
+      } else if (smoothQuadRef.current) {
+        smoothQuadRef.current = null;
+        setLiveQuad(null);
+      }
+      rafId = window.requestAnimationFrame(tickSmooth);
+    };
+
+    rafId = window.requestAnimationFrame(tickSmooth);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [cameraActive, disabled]);
+
+  // 2) Intelligent human-like vision detector (blur gate + motion stability + Passport pose & corner check)
+  useEffect(() => {
+    if (!cameraActive || disabled) return;
 
     const probeCanvas = document.createElement('canvas');
     const probeCtx = probeCanvas.getContext('2d', { willReadFrequently: true });
@@ -430,65 +471,158 @@ export function CameraScanner({
       if (probeCanvas.width !== pw || probeCanvas.height !== ph) {
         probeCanvas.width = pw;
         probeCanvas.height = ph;
+        prevProbeLumaRef.current = null;
       }
 
       probeCtx.drawImage(video, sx, sy, sw, sh, 0, 0, pw, ph);
       const rgba = probeCtx.getImageData(0, 0, pw, ph).data;
 
+      // Fast frame-to-frame hand-shake / motion detector on subsampled luma grid
+      const lumaGrid = new Uint8Array(Math.ceil((pw * ph) / 4));
+      let li = 0;
+      let motionSum = 0;
+      const prevLuma = prevProbeLumaRef.current;
+      for (let i = 0; i < pw * ph; i += 4) {
+        const p = i * 4;
+        const l = (0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]) | 0;
+        lumaGrid[li] = l;
+        if (prevLuma && li < prevLuma.length) {
+          motionSum += Math.abs(l - prevLuma[li]);
+        }
+        li++;
+      }
+      const motionMad = prevLuma && li > 0 ? motionSum / li : 0;
+      prevProbeLumaRef.current = lumaGrid;
+
+      const freshAiStatus =
+        aiStatusRef.current && Date.now() - aiStatusRef.current.at < 3200 ? aiStatusRef.current : null;
+
+      if (mode === 'passport') {
+        const passportQuad = getCenteredPassportViewportQuad();
+        targetQuadRef.current = passportQuad;
+
+        const sharpness = computeSharpnessScore(rgba, pw, ph, passportQuad);
+        const pose = checkPassportPoseFromRgba(rgba, pw, ph, passportQuad);
+        const isBlurryOrMoving = sharpness < 13.5 || motionMad > 13.5;
+
+        if (isBlurryOrMoving) {
+          stableTicksRef.current = 0;
+          setAlignState('blurry');
+          setLiveGuidance(motionMad > 13.5 ? 'Hand moving — hold steady' : 'Camera blurred — focusing...');
+          return;
+        }
+
+        // Fuse Gemini human pose critique when available
+        const aiBlocksPose =
+          freshAiStatus && (!freshAiStatus.isDocument || !freshAiStatus.poseReady);
+
+        if (!pose.poseOk || aiBlocksPose) {
+          stableTicksRef.current = 0;
+          setAlignState('aligning');
+          setLiveGuidance(
+            (aiBlocksPose && freshAiStatus?.guidance) || pose.hint
+          );
+          return;
+        }
+
+        if (autoCapture) {
+          stableTicksRef.current += 1;
+          if (stableTicksRef.current >= 3) {
+            setAlignState('locked');
+            setLiveGuidance('Perfect pose — capturing studio photo!');
+            void captureHighResPhoto(passportQuad);
+          } else {
+            setAlignState('aligning');
+            setLiveGuidance('Perfect pose — hold steady...');
+          }
+        } else {
+          setAlignState('aligning');
+          setLiveGuidance('Pose centered — tap Capture Scan');
+        }
+        return;
+      }
+
+      // Document & NID Corner + Sharpness Intelligence
       const localQuad = detectDocumentQuad(rgba, pw, ph);
       const freshAi =
-        aiCornersRef.current && Date.now() - aiCornersRef.current.at < 3500
+        aiCornersRef.current && Date.now() - aiCornersRef.current.at < 3200
           ? aiCornersRef.current.quad
           : null;
 
       let detected: QuadPoints | null = null;
       if (localQuad && freshAi) {
         const diverge = maxCornerMove(localQuad, freshAi);
-        detected = lerpQuad(localQuad, freshAi, diverge > 0.16 ? 0.45 : 0.25);
+        detected = lerpQuad(localQuad, freshAi, diverge > 0.16 ? 0.42 : 0.24);
       } else {
         detected = localQuad ?? freshAi;
       }
 
       if (detected) {
+        // Outlier rejection: ignore single-frame wild jumps unless sustained for 2 frames
+        const prevTarget = targetQuadRef.current;
+        if (prevTarget && maxCornerMove(prevTarget, detected) > 0.28 && outlierTicksRef.current < 1) {
+          outlierTicksRef.current += 1;
+          return;
+        }
+        outlierTicksRef.current = 0;
         missedFramesRef.current = 0;
-        const smoothed = smoothQuadRef.current
-          ? lerpQuad(smoothQuadRef.current, detected, 0.62)
-          : detected;
-        smoothQuadRef.current = smoothed;
-        setLiveQuad(smoothed);
+        targetQuadRef.current = detected;
+
+        const sharpness = computeSharpnessScore(rgba, pw, ph, detected);
+        const isBlurryOrShaking = sharpness < 15.5 || motionMad > 14.5;
+
+        if (isBlurryOrShaking) {
+          stableTicksRef.current = 0;
+          setAlignState('blurry');
+          setLiveGuidance(motionMad > 14.5 ? 'Camera moving — hold still' : 'Out of focus — hold steady...');
+          return;
+        }
+
+        // If Gemini Live Vision explicitly says no physical document/card is present, do not auto-snap
+        const aiRejectsDoc = freshAiStatus && !freshAiStatus.isDocument;
+        if (aiRejectsDoc) {
+          stableTicksRef.current = 0;
+          setAlignState('aligning');
+          setLiveGuidance(freshAiStatus.guidance || 'Aim squarely at card or document');
+          return;
+        }
 
         if (autoCapture) {
           const prevStable = lastStableQuadRef.current;
-          const move = prevStable ? maxCornerMove(prevStable, smoothed) : 1;
-          lastStableQuadRef.current = smoothed;
+          const move = prevStable ? maxCornerMove(prevStable, detected) : 1;
+          lastStableQuadRef.current = detected;
 
           const requiredTicks = localQuad && freshAi ? 2 : 3;
-          if (move < 0.036) {
+          if (move < 0.032) {
             stableTicksRef.current += 1;
             if (stableTicksRef.current >= requiredTicks) {
               setAlignState('locked');
-              void captureHighResPhoto(smoothed);
+              setLiveGuidance('Sharp & aligned — snapping!');
+              void captureHighResPhoto(smoothQuadRef.current ?? detected);
             } else {
               setAlignState('aligning');
+              setLiveGuidance(freshAiStatus?.guidance || 'Corners crisp — holding steady...');
             }
           } else {
             stableTicksRef.current = 0;
             setAlignState('aligning');
+            setLiveGuidance('Aligning corners...');
           }
         } else {
           setAlignState('aligning');
+          setLiveGuidance('Sharp corners ready');
         }
       } else {
         missedFramesRef.current += 1;
         if (missedFramesRef.current > 4) {
-          smoothQuadRef.current = null;
+          targetQuadRef.current = null;
           lastStableQuadRef.current = null;
           stableTicksRef.current = 0;
-          setLiveQuad(null);
           setAlignState('searching');
+          setLiveGuidance(freshAiStatus?.guidance || 'Searching white paper / card corners...');
         }
       }
-    }, 55);
+    }, 65);
 
     return () => window.clearInterval(timer);
   }, [
@@ -501,7 +635,7 @@ export function CameraScanner({
     mode,
   ]);
 
-  // 2) Fast sequential Gemini Live Scan loop (recognizes objects, tight paper/card corners & live texts)
+  // 3) Fast sequential Gemini Live Scan loop (human-like scene, pose, blur & tight edge intelligence)
   useEffect(() => {
     if (!cameraActive || disabled || !getAuthToken) {
       setGeminiState(getAuthToken ? 'scanning' : 'off');
@@ -514,12 +648,12 @@ export function CameraScanner({
     if (!vCtx) return;
 
     const runSequentialVision = async () => {
-      await new Promise((r) => window.setTimeout(r, 180));
+      await new Promise((r) => window.setTimeout(r, 160));
 
       while (!cancelled && !capturedLockRef.current) {
         const video = videoRef.current;
         if (!video || !video.videoWidth || !video.videoHeight) {
-          await new Promise((r) => window.setTimeout(r, 200));
+          await new Promise((r) => window.setTimeout(r, 180));
           continue;
         }
 
@@ -563,6 +697,12 @@ export function CameraScanner({
           if (!cancelled && res.ok && cType.includes('application/json')) {
             setGeminiState('active');
             const data = (await res.json()) as LiveVisionResponse;
+            aiStatusRef.current = {
+              isDocument: Boolean(data.isDocument),
+              poseReady: data.poseReady !== undefined ? Boolean(data.poseReady) : Boolean(data.isDocument),
+              guidance: (data.guidance || '').trim(),
+              at: Date.now(),
+            };
             if (data.objectType) {
               setRecognizedObject(data.objectType);
               liveMetaRef.current.objectType = data.objectType;
@@ -654,15 +794,17 @@ export function CameraScanner({
           <p className="text-[11px] text-slate-300 truncate">
             {capturing
               ? 'Capturing full-resolution frame...'
-              : mode === 'passport'
-                ? `1.77 × 2.17 in Studio Frame · ${PASSPORT_BG_PALETTE[passportBg].label} BG`
-                : liveQuad
-                  ? alignState === 'locked'
-                    ? 'White corners locked · Live BG Cutout'
-                    : 'Live BG Cutout active — hold steady...'
-                  : mode === 'nid' && !isLandscapeViewport
-                    ? 'Hold NID horizontally along tall frame (or rotate phone) for HD'
-                    : 'Searching white paper / card corners...'}
+              : liveGuidance
+                ? liveGuidance
+                : mode === 'passport'
+                  ? `1.77 × 2.17 in Pose Auto-Capture · ${resolvePromptPaletteFallback(passportPrompt, passportBg).label} BG`
+                  : liveQuad
+                    ? alignState === 'locked'
+                      ? 'Corners locked · Live BG Cutout'
+                      : 'Live BG Cutout active — hold steady...'
+                    : mode === 'nid' && !isLandscapeViewport
+                      ? 'Hold NID horizontally along tall frame (or rotate phone) for HD'
+                      : 'Searching white paper / card corners...'}
             {resolutionLabel ? ` · ${resolutionLabel}` : ''}
           </p>
         </div>
@@ -672,9 +814,15 @@ export function CameraScanner({
             <span className="min-h-[36px] px-2.5 py-1.5 text-xs font-medium rounded-lg border border-white/20 bg-white/10 text-white inline-flex items-center gap-1.5 whitespace-nowrap">
               <span
                 className="w-3 h-3 rounded-xs border border-white/60 shrink-0"
-                style={{ backgroundColor: PASSPORT_BG_PALETTE[passportBg].hex }}
+                style={{
+                  backgroundColor: passportPrompt?.trim()
+                    ? `rgb(${resolvePromptPaletteFallback(passportPrompt, passportBg).centerRgb.join(',')})`
+                    : PASSPORT_BG_PALETTE[passportBg].hex,
+                }}
               />
-              <span>{PASSPORT_BG_PALETTE[passportBg].label}</span>
+              <span className="max-w-[96px] truncate">
+                {resolvePromptPaletteFallback(passportPrompt, passportBg).label}
+              </span>
             </span>
           ) : (
             <button
@@ -688,19 +836,17 @@ export function CameraScanner({
             </button>
           )}
 
-          {mode !== 'passport' && (
-            <button
-              type="button"
-              onClick={() => setAutoCapture((prev) => !prev)}
-              className={`min-h-[40px] px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
-                autoCapture
-                  ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
-                  : 'border-white/20 bg-white/10 text-slate-200'
-              }`}
-            >
-              Auto: {autoCapture ? 'On' : 'Off'}
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setAutoCapture((prev) => !prev)}
+            className={`min-h-[40px] px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+              autoCapture
+                ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+                : 'border-white/20 bg-white/10 text-slate-200'
+            }`}
+          >
+            Auto: {autoCapture ? 'On' : 'Off'}
+          </button>
 
           <button
             type="button"
@@ -756,14 +902,18 @@ export function CameraScanner({
                     ? 'transparent'
                     : alignState === 'locked'
                       ? 'rgba(16, 185, 129, 0.08)'
-                      : 'rgba(59, 130, 246, 0.06)'
+                      : alignState === 'blurry'
+                        ? 'rgba(245, 158, 11, 0.08)'
+                        : 'rgba(59, 130, 246, 0.06)'
                 }
                 stroke={
-                  mode === 'passport'
-                    ? '#ffffff'
-                    : alignState === 'locked'
-                      ? '#10b981'
-                      : '#60a5fa'
+                  alignState === 'locked'
+                    ? '#10b981'
+                    : alignState === 'blurry'
+                      ? '#f59e0b'
+                      : mode === 'passport'
+                        ? '#ffffff'
+                        : '#60a5fa'
                 }
                 strokeWidth={mode === 'passport' ? '2.5' : '3'}
                 vectorEffect="non-scaling-stroke"
@@ -774,11 +924,13 @@ export function CameraScanner({
                 key={idx}
                 style={{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }}
                 className={`absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full border-2 border-white shadow-md ${
-                  mode === 'passport'
-                    ? 'bg-blue-600'
-                    : alignState === 'locked'
-                      ? 'bg-emerald-500'
-                      : 'bg-blue-500'
+                  alignState === 'locked'
+                    ? 'bg-emerald-500'
+                    : alignState === 'blurry'
+                      ? 'bg-amber-500'
+                      : mode === 'passport'
+                        ? 'bg-blue-600'
+                        : 'bg-blue-500'
                 }`}
               />
             ))}

@@ -242,7 +242,12 @@ function fillInteriorHoles(mask: Uint8Array, w: number, h: number): Uint8Array {
   return filled;
 }
 
-function extractQuadFromBinaryMask(mask: Uint8Array, w: number, h: number): QuadPoints | null {
+function extractQuadFromBinaryMask(
+  mask: Uint8Array,
+  w: number,
+  h: number,
+  rgba?: Uint8ClampedArray
+): QuadPoints | null {
   const n = w * h;
   const closed = fillInteriorHoles(morphClose(mask, w, h, 2), w, h);
 
@@ -397,6 +402,44 @@ function extractQuadFromBinaryMask(mask: Uint8Array, w: number, h: number): Quad
         y: Math.max(0.01, Math.min(0.99, pt.y)),
       });
       const refined: QuadPoints = [clampPt(cTL), clampPt(cTR), clampPt(cBR), clampPt(cBL)];
+
+      // Protect thin printed black borders right outside white paper margins from getting clipped
+      if (rgba) {
+        const cx = (refined[0].x + refined[1].x + refined[2].x + refined[3].x) * 0.25;
+        const cy = (refined[0].y + refined[1].y + refined[2].y + refined[3].y) * 0.25;
+        for (let e = 0; e < 4; e++) {
+          const a = refined[e];
+          const b = refined[(e + 1) % 4];
+          const mx = (a.x + b.x) * 0.5 - cx;
+          const my = (a.y + b.y) * 0.5 - cy;
+          const mLen = Math.hypot(mx, my) || 1;
+          const nx = mx / mLen;
+          const ny = my / mLen;
+
+          let blackHits = 0;
+          const samples = 12;
+          for (let s = 1; s <= samples; s++) {
+            const t = s / (samples + 1);
+            const px = Math.round((a.x + (b.x - a.x) * t + nx * 0.012) * (w - 1));
+            const py = Math.round((a.y + (b.y - a.y) * t + ny * 0.012) * (h - 1));
+            if (px >= 0 && px < w && py >= 0 && py < h) {
+              const idx = (py * w + px) * 4;
+              const r = rgba[idx];
+              const g = rgba[idx + 1];
+              const bl = rgba[idx + 2];
+              const lum = 0.299 * r + 0.587 * g + 0.114 * bl;
+              const sat = Math.max(r, g, bl) - Math.min(r, g, bl);
+              if (lum < 72 && sat < 28) blackHits++;
+            }
+          }
+          if (blackHits >= 5) {
+            const nudge = 0.011;
+            refined[e] = clampPt({ x: a.x + nx * nudge, y: a.y + ny * nudge });
+            refined[(e + 1) % 4] = clampPt({ x: b.x + nx * nudge, y: b.y + ny * nudge });
+          }
+        }
+      }
+
       const area = quadArea(refined);
       if (isConvexQuad(refined) && hasValidCornerAngles(refined) && area >= 0.055 && area <= 0.94) {
         return refined;
@@ -470,7 +513,7 @@ export function detectDocumentQuad(
         : 0;
   }
 
-  const strictQuad = extractQuadFromBinaryMask(strictMask, w, h);
+  const strictQuad = extractQuadFromBinaryMask(strictMask, w, h, rgba);
   if (strictQuad) return strictQuad;
 
   // Pass 2: Desk-relative white paper / ID card pass (handles warm indoor bulbs & softer shadows)
@@ -480,7 +523,73 @@ export function detectDocumentQuad(
     warmMask[i] = whiteScore[i] >= relThresh && lumArr[i] >= 92 && chromaArr[i] <= 76 ? 1 : 0;
   }
 
-  return extractQuadFromBinaryMask(warmMask, w, h);
+  return extractQuadFromBinaryMask(warmMask, w, h, rgba);
+}
+
+/**
+ * Fast Laplacian-energy sharpness estimator (< 1 ms) inside the active ROI or center frame.
+ * Used to prevent blurry captures when camera autofocus is hunting or hand is moving.
+ */
+export function computeSharpnessScore(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  quad?: QuadPoints | null
+): number {
+  let x0 = Math.floor(w * 0.18);
+  let x1 = Math.floor(w * 0.82);
+  let y0 = Math.floor(h * 0.18);
+  let y1 = Math.floor(h * 0.82);
+
+  if (quad) {
+    const xs = quad.map((p) => p.x);
+    const ys = quad.map((p) => p.y);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    // Focus check on the inner 70% of the subject/document to avoid outer desk edges
+    const padX = (maxX - minX) * 0.14;
+    const padY = (maxY - minY) * 0.14;
+    x0 = Math.max(2, Math.floor((minX + padX) * w));
+    x1 = Math.min(w - 3, Math.ceil((maxX - padX) * w));
+    y0 = Math.max(2, Math.floor((minY + padY) * h));
+    y1 = Math.min(h - 3, Math.ceil((maxY - padY) * h));
+  }
+
+  if (x1 - x0 < 12 || y1 - y0 < 12) return 0;
+
+  let sumSq = 0;
+  let strongEdges = 0;
+  let count = 0;
+
+  for (let y = y0; y <= y1; y += 2) {
+    for (let x = x0; x <= x1; x += 2) {
+      const p = (y * w + x) * 4;
+      const c = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
+
+      const pL = p - 4;
+      const pR = p + 4;
+      const pU = p - w * 4;
+      const pD = p + w * 4;
+
+      const l = 0.299 * rgba[pL] + 0.587 * rgba[pL + 1] + 0.114 * rgba[pL + 2];
+      const r = 0.299 * rgba[pR] + 0.587 * rgba[pR + 1] + 0.114 * rgba[pR + 2];
+      const u = 0.299 * rgba[pU] + 0.587 * rgba[pU + 1] + 0.114 * rgba[pU + 2];
+      const d = 0.299 * rgba[pD] + 0.587 * rgba[pD + 1] + 0.114 * rgba[pD + 2];
+
+      const lap = 4 * c - l - r - u - d;
+      const absLap = Math.abs(lap);
+      sumSq += lap * lap;
+      if (absLap > 18) strongEdges++;
+      count++;
+    }
+  }
+
+  if (count === 0) return 0;
+  const rms = Math.sqrt(sumSq / count);
+  const edgeDensity = (strongEdges / count) * 100;
+  return Math.min(100, rms * 1.45 + edgeDensity * 0.9);
 }
 
 function solveHomographyInverse(

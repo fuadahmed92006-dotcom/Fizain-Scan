@@ -49,6 +49,9 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     return jsonResponse({ error: 'Invalid or oversized image.' }, 400);
   }
 
+  const bgPrompt = typeof body.bgPrompt === 'string' ? body.bgPrompt.trim().slice(0, 160) : '';
+  const bgColor = typeof body.bgColor === 'string' ? body.bgColor.trim() : 'skyblue';
+
   const geminiRes = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${encodeURIComponent(apiKey)}`,
     {
@@ -61,7 +64,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  'Analyze this portrait photo for passport studio background replacement without modifying the face. Return JSON with normalized 0..1000: ymin, xmin, ymax, xmax (head/face box from top of hair to chin), exposureDelta (-15 to 30), warmCast (-18 to 18), and subjectOutline (16-24 {x, y} clockwise points around hair, head, neck, and shoulders down to bottom edge).',
+                  `Analyze this portrait photo for studio passport background removal & backdrop replacement without changing the face. Return JSON with normalized 0..1000: ymin, xmin, ymax, xmax (head/face box from top of hair to chin), exposureDelta (-15 to 30), warmCast (-18 to 18), subjectOutline (20-28 {x, y} clockwise points tightly around hair, head, neck, and shoulders down to bottom edge), plus studio background RGB for prompt "${bgPrompt || bgColor}": bgLabel, centerR, centerG, centerB, edgeR, edgeG, edgeB (0..255).`,
               },
             ],
           },
@@ -96,10 +99,29 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       }))
     : [];
 
+  const clampByte = (v: unknown, def: number) => Math.max(0, Math.min(255, Math.round(Number(v ?? def))));
+  const promptBg =
+    bgPrompt.length > 0 && parsed.centerR !== undefined
+      ? {
+          label: typeof parsed.bgLabel === 'string' && parsed.bgLabel ? parsed.bgLabel.slice(0, 40) : 'Custom Studio',
+          centerRgb: [
+            clampByte(parsed.centerR, 116),
+            clampByte(parsed.centerG, 198),
+            clampByte(parsed.centerB, 240),
+          ],
+          edgeRgb: [
+            clampByte(parsed.edgeR, 88),
+            clampByte(parsed.edgeG, 174),
+            clampByte(parsed.edgeB, 224),
+          ],
+        }
+      : undefined;
+
   return jsonResponse({
     faceBox: { ymin, xmin, ymax, xmax },
     subjectOutline,
     exposureDelta: Math.max(-15, Math.min(30, Number(parsed.exposureDelta ?? 8))),
     warmCast: Math.max(-18, Math.min(18, Number(parsed.warmCast ?? 0))),
+    promptBg,
   });
 }

@@ -73,9 +73,17 @@ export interface DocumentExtractResponse {
 export interface LiveVisionResponse {
   objectType: string;
   isDocument: boolean;
+  poseReady?: boolean;
+  guidance?: string;
   liveText: string;
   detectedName: string;
   corners: Array<{ x: number; y: number }> | null; // 4 corners [TL, TR, BR, BL] normalized 0..1000
+}
+
+export interface PassportPromptPalette {
+  label: string;
+  centerRgb: [number, number, number];
+  edgeRgb: [number, number, number];
 }
 
 export interface PassportAnalyzeResponse {
@@ -83,4 +91,5 @@ export interface PassportAnalyzeResponse {
   subjectOutline: Array<{ x: number; y: number }>;
   exposureDelta: number;
   warmCast: number;
+  promptBg?: PassportPromptPalette;
 }

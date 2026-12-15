@@ -339,16 +339,18 @@ async function startServer() {
             {
               text:
                 mode === 'passport'
-                  ? 'Analyze this live camera frame looking for a person portrait or passport-style photo. ' +
-                    '1) Set objectType (e.g. "Portrait Centered", "Head & Shoulders", "No Face Detected"). ' +
-                    '2) Set isDocument=true if a person head/shoulders or portrait photo is clearly visible. ' +
-                    '3) Return 4 corners [Top-Left, Top-Right, Bottom-Right, Bottom-Left] in 0..1000 framing a tight 1.77:2.17 portrait crop around their head and upper shoulders (or empty array [] if no person). ' +
-                    '4) Return empty string for liveText and detectedName.'
-                  : `Analyze this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in any orientation' : 'looking for a document or white paper sheet'}). ` +
-                    `1) Recognize the exact primary object in view (e.g. "National ID Card", "Printed Document", "Handwritten Paper", "Receipt", "Book Page", or "No Document"). ` +
-                    `2) Set isDocument=true ONLY if an actual physical ID card, printed sheet, receipt, or paper page is clearly visible (false for empty desk, hand, keyboard, wall). ` +
-                    `3) Return its 4 tight inner paper/card corners in corners as [Top-Left, Top-Right, Bottom-Right, Bottom-Left] using 0..1000. IMPORTANT: exclude any clear plastic lamination pouch, sleeve flap, or desk shadow around the card! Return empty array [] if no card/sheet is visible. ` +
-                    `4) Read visible live text verbatim in original language(s) into liveText, and detectedName if a Name field is visible.`,
+                  ? 'Act as a careful human portrait photographer inspecting a live camera frame for a 1.77x2.17 passport photo. ' +
+                    '1) Set objectType ("Perfect Pose", "Look Straight", "Center Face", "Camera Blurred", or "No Face"). ' +
+                    '2) Set poseReady=true AND isDocument=true ONLY if a single person is clearly centered facing straight forward, head upright (not tilted), eyes open, head+shoulders well framed, and image is sharp/in-focus (NOT motion-blurred). ' +
+                    '3) Write a short 2-5 word guidance message (e.g. "Perfect pose — hold steady", "Look straight at camera", "Hold still — focusing", "Move back slightly"). ' +
+                    '4) Return 4 corners [Top-Left, Top-Right, Bottom-Right, Bottom-Left] in 0..1000 framing a tight 1.77:2.17 crop around head and upper shoulders (or [] if no person). ' +
+                    '5) Return empty string for liveText and detectedName.'
+                  : `Act as an intelligent human scanner inspecting this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in any orientation' : 'looking for a document or white paper sheet'}). ` +
+                    `1) Recognize the exact primary object in view (e.g. "National ID Card", "Printed Document", "Handwritten Paper", "Receipt", or "No Document"). ` +
+                    `2) Set isDocument=true ONLY if an actual physical card or paper sheet is clearly visible (false for empty desk, hand, keyboard, wall). Set poseReady=true only when the document is crisp/in-focus and all 4 corners are clear. ` +
+                    `3) Return a short 2-5 word guidance note (e.g. "Sharp & aligned", "Hold still — blurred", "Show all 4 corners"). ` +
+                    `4) Return its 4 tight paper/card corners in corners as [Top-Left, Top-Right, Bottom-Right, Bottom-Left] using 0..1000. IMPORTANT: Include any printed black border line on the paper/card itself, while excluding clear plastic lamination pouches or desk shadows! Return [] if no card/sheet is visible. ` +
+                    `5) Read visible live text verbatim in original language(s) into liveText, and detectedName if a Name field is visible.`,
             },
           ],
         },
@@ -358,8 +360,10 @@ async function startServer() {
           responseSchema: {
             type: Type.OBJECT,
             properties: {
-              objectType: { type: Type.STRING, description: 'Recognized object label' },
-              isDocument: { type: Type.BOOLEAN, description: 'True if card or document is visible' },
+              objectType: { type: Type.STRING, description: 'Recognized object or pose status label' },
+              isDocument: { type: Type.BOOLEAN, description: 'True if valid document/card or ready portrait is visible' },
+              poseReady: { type: Type.BOOLEAN, description: 'True when framing, pose, and focus crispness are ready for auto-capture' },
+              guidance: { type: Type.STRING, description: 'Short 2-5 word guidance for the user' },
               liveText: { type: Type.STRING, description: 'Visible text seen verbatim in original language' },
               detectedName: { type: Type.STRING, description: 'Name found in Name field, or empty string' },
               corners: {
@@ -375,7 +379,7 @@ async function startServer() {
                 },
               },
             },
-            required: ['objectType', 'isDocument', 'liveText', 'detectedName', 'corners'],
+            required: ['objectType', 'isDocument', 'poseReady', 'guidance', 'liveText', 'detectedName', 'corners'],
           },
         },
       });
@@ -383,6 +387,8 @@ async function startServer() {
       const parsed = JSON.parse((response.text ?? '{}').trim()) as {
         objectType?: string;
         isDocument?: boolean;
+        poseReady?: boolean;
+        guidance?: string;
         liveText?: string;
         detectedName?: string;
         corners?: Array<{ x?: number; y?: number }>;
@@ -399,6 +405,8 @@ async function startServer() {
       res.json({
         objectType: typeof parsed.objectType === 'string' && parsed.objectType ? parsed.objectType.slice(0, 60) : 'Scanning...',
         isDocument: Boolean(parsed.isDocument),
+        poseReady: Boolean(parsed.poseReady),
+        guidance: typeof parsed.guidance === 'string' ? parsed.guidance.slice(0, 60) : '',
         liveText: typeof parsed.liveText === 'string' ? parsed.liveText.slice(0, 2000) : '',
         detectedName: typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '',
         corners,
@@ -416,6 +424,10 @@ async function startServer() {
       return;
     }
 
+    const record = req.body as Record<string, unknown>;
+    const bgPrompt = typeof record.bgPrompt === 'string' ? record.bgPrompt.trim().slice(0, 160) : '';
+    const bgColor = typeof record.bgColor === 'string' ? record.bgColor.trim() : 'skyblue';
+
     try {
       const ai = getGeminiClient();
       const response = await ai.models.generateContent({
@@ -430,10 +442,11 @@ async function startServer() {
             },
             {
               text:
-                'Analyze this portrait photo for passport studio background replacement without modifying the person face. ' +
+                'Analyze this portrait photo for studio passport background removal & backdrop replacement without changing the person face. ' +
                 '1) Return normalized 0..1000 faceBox (ymin top of hair, xmin left ear/cheek, ymax bottom of chin, xmax right ear/cheek). ' +
-                '2) Return subjectOutline: 16 to 24 {x, y} points (0..1000) ordered clockwise tracing closely around the outer silhouette of the person (top of hair -> right side of hair/ear -> right neck -> right shoulder to bottom edge -> bottom-left shoulder -> left neck/ear/hair -> top of hair). ' +
-                '3) Estimate exposureDelta (-15 to 30, positive if dark/underexposed) and warmCast (-18 to 18, positive if too yellow/warm) for neutral studio lighting.',
+                '2) Return subjectOutline: 20 to 28 {x, y} points (0..1000) ordered clockwise tracing accurately around the outer silhouette of the person (hair crown -> right ear/hair -> right neck -> right shoulder -> bottom edge -> left shoulder -> left neck/ear/hair -> hair crown). ' +
+                '3) Estimate exposureDelta (-15 to 30) and warmCast (-18 to 18) for balanced studio portrait lighting. ' +
+                `4) Choose a clean studio background palette matching user prompt "${bgPrompt || bgColor}" (preset options: skyblue, blue, white, or custom description): return bgLabel (short studio name), centerR/G/B (0..255 center backdrop), and edgeR/G/B (0..255 slightly deeper studio edge).`,
             },
           ],
         },
@@ -449,6 +462,13 @@ async function startServer() {
               xmax: { type: Type.INTEGER },
               exposureDelta: { type: Type.INTEGER },
               warmCast: { type: Type.INTEGER },
+              bgLabel: { type: Type.STRING },
+              centerR: { type: Type.INTEGER },
+              centerG: { type: Type.INTEGER },
+              centerB: { type: Type.INTEGER },
+              edgeR: { type: Type.INTEGER },
+              edgeG: { type: Type.INTEGER },
+              edgeB: { type: Type.INTEGER },
               subjectOutline: {
                 type: Type.ARRAY,
                 items: {
@@ -461,7 +481,22 @@ async function startServer() {
                 },
               },
             },
-            required: ['ymin', 'xmin', 'ymax', 'xmax', 'exposureDelta', 'warmCast', 'subjectOutline'],
+            required: [
+              'ymin',
+              'xmin',
+              'ymax',
+              'xmax',
+              'exposureDelta',
+              'warmCast',
+              'bgLabel',
+              'centerR',
+              'centerG',
+              'centerB',
+              'edgeR',
+              'edgeG',
+              'edgeB',
+              'subjectOutline',
+            ],
           },
         },
       });
@@ -473,6 +508,13 @@ async function startServer() {
         xmax?: number;
         exposureDelta?: number;
         warmCast?: number;
+        bgLabel?: string;
+        centerR?: number;
+        centerG?: number;
+        centerB?: number;
+        edgeR?: number;
+        edgeG?: number;
+        edgeB?: number;
         subjectOutline?: Array<{ x?: number; y?: number }>;
       };
 
@@ -490,11 +532,30 @@ async function startServer() {
             }))
         : [];
 
+      const clampByte = (v: unknown, def: number) => Math.max(0, Math.min(255, Math.round(Number(v ?? def))));
+      const promptBg =
+        bgPrompt.length > 0 && parsed.centerR !== undefined
+          ? {
+              label: typeof parsed.bgLabel === 'string' && parsed.bgLabel ? parsed.bgLabel.slice(0, 40) : 'Custom Studio',
+              centerRgb: [
+                clampByte(parsed.centerR, 116),
+                clampByte(parsed.centerG, 198),
+                clampByte(parsed.centerB, 240),
+              ] as [number, number, number],
+              edgeRgb: [
+                clampByte(parsed.edgeR, 88),
+                clampByte(parsed.edgeG, 174),
+                clampByte(parsed.edgeB, 224),
+              ] as [number, number, number],
+            }
+          : undefined;
+
       res.json({
         faceBox: { ymin, xmin, ymax, xmax },
         subjectOutline,
         exposureDelta: Math.max(-15, Math.min(30, Number(parsed.exposureDelta ?? 8))),
         warmCast: Math.max(-18, Math.min(18, Number(parsed.warmCast ?? 0))),
+        promptBg,
       });
     } catch (err) {
       const formatted = formatGeminiError(err);

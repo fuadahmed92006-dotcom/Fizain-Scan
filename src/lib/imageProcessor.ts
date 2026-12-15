@@ -166,15 +166,52 @@ export async function detectQuadFromImageUrl(sourceDataUrl: string): Promise<Qua
 }
 
 /**
- * Flood-fills inward from the 4 edges (up to ~4% depth) to wipe out any laminated
- * plastic pouch borders, rounded corner desk slivers, or scanner rim artifacts to #ffffff.
+ * Flood-fills inward from the 4 edges (up to ~3.2% depth) to wipe out colored desk slivers,
+ * shadows, and laminated plastic edges to #ffffff — while strictly preserving crisp black
+ * printed borders around documents or ID cards.
  */
 function stripOuterPlasticRim(data: Uint8ClampedArray, w: number, h: number): void {
-  const maxDepth = Math.max(12, Math.round(Math.min(w, h) * 0.042));
+  const maxDepth = Math.max(10, Math.round(Math.min(w, h) * 0.032));
   const visited = new Uint8Array(w * h);
   const queue = new Int32Array(w * h);
   let head = 0;
   let tail = 0;
+
+  const isCleanWhite = (idx: number): boolean => {
+    const p = idx * 4;
+    const r = data[p];
+    const g = data[p + 1];
+    const b = data[p + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const sat = Math.max(r, g, b) - Math.min(r, g, b);
+    return lum >= 196 && sat <= 32;
+  };
+
+  // Detect whether a dark perimeter pixel is part of a thin crisp black printed border
+  // sitting next to bright white paper inward (not a broad dark desk corner).
+  const isPrintedBlackBorder = (idx: number): boolean => {
+    const p = idx * 4;
+    const r = data[p];
+    const g = data[p + 1];
+    const b = data[p + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const sat = Math.max(r, g, b) - Math.min(r, g, b);
+    if (lum >= 78 || sat > 28) return false;
+
+    const x = idx % w;
+    const y = (idx - x) / w;
+    const dx = x < w * 0.5 ? 1 : -1;
+    const dy = y < h * 0.5 ? 1 : -1;
+    const probeMax = 22;
+
+    for (let step = 2; step <= probeMax; step += 2) {
+      const nx = x + dx * step;
+      if (nx >= 0 && nx < w && isCleanWhite(y * w + nx)) return true;
+      const ny = y + dy * step;
+      if (ny >= 0 && ny < h && isCleanWhite(ny * w + x)) return true;
+    }
+    return false;
+  };
 
   const isRimNoise = (idx: number): boolean => {
     const p = idx * 4;
@@ -185,8 +222,10 @@ function stripOuterPlasticRim(data: Uint8ClampedArray, w: number, h: number): vo
     const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
     const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
     const sat = maxC - minC;
-    // Clear anything touching the outer edge that isn't clean white paper surface
-    return lum < 212 || sat > 32;
+    if (lum >= 210 && sat <= 30) return false;
+    // Preserve crisp dark printed card/document borders
+    if (lum < 78 && sat <= 28 && isPrintedBlackBorder(idx)) return false;
+    return true;
   };
 
   const trySeed = (idx: number) => {
@@ -223,15 +262,20 @@ function stripOuterPlasticRim(data: Uint8ClampedArray, w: number, h: number): vo
     if (y < h - 1) trySeed(curr + w);
   }
 
-  // Clean outer 3px frame margin unconditionally so no hairline edge artifact survives
-  const edgePad = 3;
+  // Clean only non-border colored/gray noise in outer 2px margin (never erase crisp black borders)
+  const edgePad = 2;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       if (x < edgePad || x >= w - edgePad || y < edgePad || y >= h - edgePad) {
-        const p = (y * w + x) * 4;
-        data[p] = 255;
-        data[p + 1] = 255;
-        data[p + 2] = 255;
+        const idx = y * w + x;
+        const p = idx * 4;
+        const lum = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+        const sat = Math.max(data[p], data[p + 1], data[p + 2]) - Math.min(data[p], data[p + 1], data[p + 2]);
+        if (sat > 28 || (lum >= 82 && lum < 210)) {
+          data[p] = 255;
+          data[p + 1] = 255;
+          data[p + 2] = 255;
+        }
       }
     }
   }

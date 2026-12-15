@@ -64,10 +64,10 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               {
                 text:
                   mode === 'passport'
-                    ? 'Analyze this live camera frame looking for a person portrait or passport-style photo. Return JSON with: objectType (e.g. "Portrait Centered", "Head & Shoulders", "No Face Detected"), isDocument (boolean), liveText (empty string), detectedName (empty string), corners (4 objects {x, y} in 0..1000 framing a tight 1.77:2.17 portrait around head & upper shoulders, or []).'
-                    : `Analyze this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in any orientation' : 'looking for a document or white sheet'}). ` +
-                      `Return JSON with: objectType (recognized object label or "No Document"), isDocument (true ONLY if an actual physical card or paper sheet is clearly visible), liveText (verbatim visible text in original language), ` +
-                      `detectedName (name from any Name field or empty string), corners (array of 4 objects {x, y} in 0..1000 tracing tight inner paper/card edges [Top-Left, Top-Right, Bottom-Right, Bottom-Left] EXCLUDING any clear plastic pouch/sleeve or desk shadow, or [] if none).`,
+                    ? 'Act as a careful human portrait photographer inspecting a live camera frame for a 1.77x2.17 passport photo. Return JSON with: objectType, isDocument (true ONLY if single person is centered facing straight forward, upright, eyes open, sharp/not blurred), poseReady (boolean), guidance (short 2-5 word cue like "Perfect pose — hold steady", "Look straight forward", "Hold still — focusing"), liveText (empty string), detectedName (empty string), corners (4 objects {x, y} in 0..1000 framing a tight 1.77:2.17 portrait around head & upper shoulders, or []).'
+                    : `Act as an intelligent human scanner inspecting this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in any orientation' : 'looking for a document or white sheet'}). ` +
+                      `Return JSON with: objectType (recognized object label or "No Document"), isDocument (true ONLY if an actual physical card or paper sheet is clearly visible), poseReady (true when crisp/in-focus and all 4 corners clear), guidance (short 2-5 word cue), liveText (verbatim visible text in original language), ` +
+                      `detectedName (name from any Name field or empty string), corners (array of 4 objects {x, y} in 0..1000 tracing tight paper/card edges [Top-Left, Top-Right, Bottom-Right, Bottom-Left] INCLUDING any printed black card/document border while EXCLUDING clear plastic pouches or desk shadows, or [] if none).`,
               },
             ],
           },
@@ -104,6 +104,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   return jsonResponse({
     objectType: typeof parsed.objectType === 'string' && parsed.objectType ? parsed.objectType.slice(0, 60) : 'Scanning...',
     isDocument: Boolean(parsed.isDocument),
+    poseReady: Boolean(parsed.poseReady),
+    guidance: typeof parsed.guidance === 'string' ? parsed.guidance.slice(0, 60) : '',
     liveText: typeof parsed.liveText === 'string' ? parsed.liveText.slice(0, 2000) : '',
     detectedName: typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '',
     corners,
