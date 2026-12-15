@@ -44,6 +44,7 @@ interface NidStudioProps {
   onExitScanner?: () => void;
   onSaved: (jobId: string, pickupCode: string) => void;
   onOfflineSaved?: (job: ScanJob) => void;
+  onRegisterSaveNow?: (handler: (() => Promise<void>) | null) => void;
 }
 
 interface CapturedSide {
@@ -98,6 +99,7 @@ export function NidStudio({
   onExitScanner,
   onSaved,
   onOfflineSaved,
+  onRegisterSaveNow,
 }: NidStudioProps) {
   const [draftHydrated, setDraftHydrated] = useState(Boolean(editingJob));
   const [title, setTitle] = useState('National ID Card');
@@ -131,6 +133,29 @@ export function NidStudio({
   }, [savedId]);
 
   const ownerUid = user?.uid ?? LOCAL_PROJECTS_UID;
+  const liveStateRef = useRef({
+    user,
+    ownerUid,
+    front,
+    back,
+    title,
+    colorMode,
+    copies,
+    pickupCode,
+  });
+
+  useEffect(() => {
+    liveStateRef.current = {
+      user,
+      ownerUid,
+      front,
+      back,
+      title,
+      colorMode,
+      copies,
+      pickupCode,
+    };
+  }, [user, ownerUid, front, back, title, colorMode, copies, pickupCode]);
 
   // Restore draft across page refreshes (isolated per Google account / guest)
   useEffect(() => {
@@ -604,6 +629,7 @@ export function NidStudio({
 
           lastAutoSyncedSigRef.current = sig;
           if (!savedIdRef.current) {
+            savedIdRef.current = id;
             setSavedId(id);
           }
 
@@ -622,6 +648,63 @@ export function NidStudio({
 
     return () => window.clearTimeout(timer);
   }, [draftHydrated, user, front, back, title, colorMode, copies, pickupCode, savedId, editingJob?.id]);
+
+  // Register imperative instant-save handler for Back button & Home logo clicks
+  useEffect(() => {
+    if (!onRegisterSaveNow) return;
+    onRegisterSaveNow(async () => {
+      const snap = liveStateRef.current;
+      if (!snap.front && !snap.back) return;
+      const [syncFront, syncBack] = await Promise.all([
+        snap.front ? compressForCloudSync(snap.front.enhanced || snap.front.raw) : Promise.resolve(''),
+        snap.back ? compressForCloudSync(snap.back.enhanced || snap.back.raw) : Promise.resolve(''),
+      ]);
+      if (!syncFront && !syncBack) return;
+
+      const targetUid = snap.user?.uid ?? LOCAL_PROJECTS_UID;
+      const id =
+        savedIdRef.current || `nid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      savedIdRef.current = id;
+      setSavedId(id);
+
+      const jobPayload: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
+        id,
+        ownerId: targetUid,
+        title: snap.title.trim() || 'National ID Card',
+        scanType: 'nid',
+        colorMode: snap.colorMode,
+        pickupCode: snap.pickupCode,
+        copies: snap.copies,
+        paperSize: 'A4',
+        language: 'ID Card',
+        extractedText: '',
+        exportMode: 'image',
+        fontSize: 12,
+        lineHeight: 1.4,
+        textAlign: 'left',
+        frontImageData: syncFront || syncBack,
+        backImageData: syncFront ? syncBack : '',
+        pageCount: 1,
+        printStatus: 'ready',
+        expiresAtMs: Date.now() + TWO_HOURS_MS - 10_000,
+      };
+
+      await upsertCachedScanLocally(targetUid, jobPayload as ScanJob);
+      if (snap.user) {
+        try {
+          await upsertProjectJob(jobPayload);
+          await removePendingSyncEntry(snap.user.uid, id);
+        } catch {
+          await enqueuePendingSync(snap.user.uid, jobPayload);
+        }
+      } else {
+        await enqueuePendingSync(targetUid, jobPayload);
+      }
+      await clearStudioDraft('nid', snap.ownerUid);
+      onOfflineSaved?.(jobPayload as ScanJob);
+    });
+    return () => onRegisterSaveNow(null);
+  }, [onOfflineSaved, onRegisterSaveNow]);
 
   const handleSaveToCloud = async () => {
     if (!front || !back) return;

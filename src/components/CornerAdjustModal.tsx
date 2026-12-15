@@ -7,6 +7,7 @@ interface CornerAdjustModalProps {
   initialQuad: QuadPoints;
   onApply: (quad: QuadPoints) => void;
   onClose: () => void;
+  applyLabel?: string;
 }
 
 const DEFAULT_QUAD: QuadPoints = [
@@ -21,6 +22,7 @@ export function CornerAdjustModal({
   initialQuad,
   onApply,
   onClose,
+  applyLabel = 'Apply Perspective',
 }: CornerAdjustModalProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [quad, setQuad] = useState<QuadPoints>(initialQuad || DEFAULT_QUAD);
@@ -52,13 +54,29 @@ export function CornerAdjustModal({
     .map((p: Point2D) => `${(p.x * 100).toFixed(2)},${(p.y * 100).toFixed(2)}`)
     .join(' ');
 
+  const lerpPt = (a: Point2D, b: Point2D, t: number): Point2D => ({
+    x: a.x + (b.x - a.x) * t,
+    y: a.y + (b.y - a.y) * t,
+  });
+
+  // Subtle internal grid lines to help align text baselines & page borders accurately
+  const gridLines: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+  for (const t of [0.333, 0.667]) {
+    const topP = lerpPt(quad[0], quad[1], t);
+    const botP = lerpPt(quad[3], quad[2], t);
+    gridLines.push({ x1: topP.x * 100, y1: topP.y * 100, x2: botP.x * 100, y2: botP.y * 100 });
+    const lftP = lerpPt(quad[0], quad[3], t);
+    const rgtP = lerpPt(quad[1], quad[2], t);
+    gridLines.push({ x1: lftP.x * 100, y1: lftP.y * 100, x2: rgtP.x * 100, y2: rgtP.y * 100 });
+  }
+
   return (
-    <div className="fixed inset-0 z-50 bg-black/90 flex flex-col select-none">
+    <div className="fixed inset-0 z-50 bg-black/92 flex flex-col select-none">
       <div className="flex items-center justify-between px-4 py-3 border-b border-white/10 text-white">
         <div>
-          <p className="text-sm font-semibold">Adjust Perspective Corners</p>
+          <p className="text-sm font-semibold">Set Perspective Corners</p>
           <p className="text-[11px] text-slate-300">
-            Drag the 4 corners onto the paper edges to straighten and remove background.
+            Drag the 4 corner handles tightly onto the document edges.
           </p>
         </div>
         <button
@@ -91,11 +109,24 @@ export function CornerAdjustModal({
           >
             <polygon
               points={polyPoints}
-              fill="rgba(59, 130, 246, 0.16)"
-              stroke="#3b82f6"
-              strokeWidth="0.6"
+              fill="rgba(16, 185, 129, 0.14)"
+              stroke="#10b981"
+              strokeWidth="0.7"
               vectorEffect="non-scaling-stroke"
             />
+            {gridLines.map((gl, idx) => (
+              <line
+                key={idx}
+                x1={gl.x1}
+                y1={gl.y1}
+                x2={gl.x2}
+                y2={gl.y2}
+                stroke="rgba(16, 185, 129, 0.45)"
+                strokeWidth="0.4"
+                strokeDasharray="1.5 1.5"
+                vectorEffect="non-scaling-stroke"
+              />
+            ))}
           </svg>
           {quad.map((pt, idx) => (
             <button
@@ -110,9 +141,11 @@ export function CornerAdjustModal({
                 left: `${pt.x * 100}%`,
                 top: `${pt.y * 100}%`,
               }}
-              className="absolute -translate-x-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-blue-600/90 border-2 border-white shadow-md cursor-grab active:cursor-grabbing flex items-center justify-center"
+              className={`absolute -translate-x-1/2 -translate-y-1/2 w-9 h-9 rounded-full border-2 border-white shadow-md cursor-grab active:cursor-grabbing flex items-center justify-center transition-transform ${
+                draggingIndex === idx ? 'scale-125 bg-emerald-500' : 'bg-blue-600/90'
+              }`}
             >
-              <span className="w-2 h-2 rounded-full bg-white" />
+              <span className="w-2.5 h-2.5 rounded-full bg-white" />
             </button>
           ))}
         </div>
@@ -124,7 +157,7 @@ export function CornerAdjustModal({
           onClick={() => setQuad(DEFAULT_QUAD)}
           className="min-h-[44px] px-4 py-2 text-xs font-medium rounded-xl border border-white/20 text-white hover:bg-white/10 cursor-pointer"
         >
-          Reset Box
+          Reset Corners
         </button>
         <button
           type="button"
@@ -132,7 +165,7 @@ export function CornerAdjustModal({
           className="min-h-[44px] px-6 py-2 text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 inline-flex items-center gap-2 cursor-pointer"
         >
           <Check className="w-4 h-4" />
-          <span>Straighten & Clean</span>
+          <span>{applyLabel}</span>
         </button>
       </div>
     </div>

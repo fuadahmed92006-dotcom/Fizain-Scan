@@ -615,11 +615,12 @@ function scoreQuadCandidate(
         if (delta >= 12) contrastJumps++;
       }
     }
-    if (edgeHits >= 5) sideSupports++;
+    if (edgeHits >= 4) sideSupports++;
   }
 
-  // Require at least 3 sides with real image edge support
-  if (sideSupports < 3) return -1;
+  // Strictly require all 4 edges & corners to have real physical boundary support
+  if (sideSupports < 4) return -1;
+  if (rectFill < 0.7) return -1;
 
   const edgeSupportScore = (supportedSamples / Math.max(1, totalEdgeSamples)) * 52;
   const contrastScore = (contrastJumps / Math.max(1, totalEdgeSamples)) * 18;
@@ -669,7 +670,7 @@ export function evaluatePerspectiveQuad(
   const sizeOk = area >= minArea && area <= 0.95;
 
   const placementOk = quad.every(
-    (p) => p.x >= 0.01 && p.x <= 0.99 && p.y >= 0.01 && p.y <= 0.99
+    (p) => p.x >= 0.02 && p.x <= 0.98 && p.y >= 0.02 && p.y <= 0.98
   );
 
   // Measure side lengths and corner cosines for camera-angle flatness
@@ -700,8 +701,8 @@ export function evaluatePerspectiveQuad(
     if (c > maxCos) maxCos = c;
   }
 
-  // Cosine <= 0.46 corresponds to mild natural hand tilt that homography flattens cleanly
-  const angleOk = maxCos <= 0.46 && widthSym >= 0.64 && heightSym >= 0.64;
+  // Cosine <= 0.40 corresponds to clean flat overhead angle with all 4 corners well-formed
+  const angleOk = maxCos <= 0.4 && widthSym >= 0.68 && heightSym >= 0.68;
 
   if (!placementOk) {
     return {
@@ -709,7 +710,7 @@ export function evaluatePerspectiveQuad(
       angleOk,
       placementOk: false,
       sizeOk,
-      subtitle: 'Move back — fit all 4 edges inside frame',
+      subtitle: 'Move back — fit all 4 corners inside frame',
     };
   }
   if (!sizeOk) {

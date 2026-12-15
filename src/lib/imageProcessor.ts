@@ -432,57 +432,74 @@ export async function processAndEnhanceScan(
   const data = imageData.data;
   const illum = buildIlluminationMap(data, outW, outH);
 
-  const contrast = options.contrast ?? (options.scanType === 'document' ? 1.45 : 1.2);
-  const brightness = options.brightness ?? (options.scanType === 'document' ? 14 : 6);
+  const contrast = options.contrast ?? (options.scanType === 'document' ? 1.18 : 1.2);
+  const brightness = options.brightness ?? (options.scanType === 'document' ? 2 : 6);
 
   for (let p = 0; p < outW * outH; p++) {
     const i = p * 4;
-    const localWhite = illum[p];
-    const gain = 255 / localWhite;
+    const localWhite = Math.max(115, illum[p]);
 
-    let r = Math.min(255, data[i] * gain);
-    let g = Math.min(255, data[i + 1] * gain);
-    let b = Math.min(255, data[i + 2] * gain);
+    if (options.scanType === 'document') {
+      // Gentle shadow-leveling keeps natural paper tone and preserves 100% of faint/gray/colored text
+      const rawGain = 244 / localWhite;
+      const gain = 1 + (rawGain - 1) * 0.62;
+      let r = Math.min(255, data[i] * gain);
+      let g = Math.min(255, data[i + 1] * gain);
+      let b = Math.min(255, data[i + 2] * gain);
 
-    if (options.colorMode === 'bw') {
-      let lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      lum = (lum - 128) * contrast + 128 + brightness;
-      if (options.scanType === 'document') {
-        // Pure clean white background with anti-aliased crisp dark ink
-        if (lum >= 186) lum = 255;
-        else if (lum < 85) lum = Math.max(0, lum * 0.55);
+      if (options.colorMode === 'bw') {
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        lum = (lum - 134) * contrast + 134 + brightness;
+        const c = lum < 0 ? 0 : lum > 255 ? 255 : Math.round(lum);
+        data[i] = c;
+        data[i + 1] = c;
+        data[i + 2] = c;
       } else {
-        if (lum >= 198) lum = 255;
-      }
-      const c = lum < 0 ? 0 : lum > 255 ? 255 : Math.round(lum);
-      data[i] = c;
-      data[i + 1] = c;
-      data[i + 2] = c;
-    } else {
-      // Color mode: turn neutral white/gray paper surface pure #ffffff while preserving colored ink/seals/photos
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const sat = Math.max(r, g, b) - Math.min(r, g, b);
-
-      if (
-        (options.scanType === 'document' && lum > 186 && sat < 36) ||
-        (options.scanType === 'nid' && lum > 192 && sat < 34)
-      ) {
-        data[i] = 255;
-        data[i + 1] = 255;
-        data[i + 2] = 255;
-      } else {
-        r = (r - 128) * contrast + 128 + brightness;
-        g = (g - 128) * contrast + 128 + brightness;
-        b = (b - 128) * contrast + 128 + brightness;
+        r = (r - 134) * contrast + 134 + brightness;
+        g = (g - 134) * contrast + 134 + brightness;
+        b = (b - 134) * contrast + 134 + brightness;
         data[i] = r < 0 ? 0 : r > 255 ? 255 : Math.round(r);
         data[i + 1] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
         data[i + 2] = b < 0 ? 0 : b > 255 ? 255 : Math.round(b);
       }
+    } else {
+      const gain = 255 / localWhite;
+      let r = Math.min(255, data[i] * gain);
+      let g = Math.min(255, data[i + 1] * gain);
+      let b = Math.min(255, data[i + 2] * gain);
+
+      if (options.colorMode === 'bw') {
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        lum = (lum - 128) * contrast + 128 + brightness;
+        if (lum >= 198) lum = 255;
+        const c = lum < 0 ? 0 : lum > 255 ? 255 : Math.round(lum);
+        data[i] = c;
+        data[i + 1] = c;
+        data[i + 2] = c;
+      } else {
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        const sat = Math.max(r, g, b) - Math.min(r, g, b);
+
+        if (lum > 192 && sat < 34) {
+          data[i] = 255;
+          data[i + 1] = 255;
+          data[i + 2] = 255;
+        } else {
+          r = (r - 128) * contrast + 128 + brightness;
+          g = (g - 128) * contrast + 128 + brightness;
+          b = (b - 128) * contrast + 128 + brightness;
+          data[i] = r < 0 ? 0 : r > 255 ? 255 : Math.round(r);
+          data[i + 1] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
+          data[i + 2] = b < 0 ? 0 : b > 255 ? 255 : Math.round(b);
+        }
+      }
     }
   }
 
-  applySharpen(data, outW, outH, options.scanType === 'nid' ? 0.42 : 0.34);
-  stripOuterPlasticRim(data, outW, outH, options.scanType);
+  applySharpen(data, outW, outH, options.scanType === 'nid' ? 0.42 : 0.36);
+  if (options.scanType === 'nid') {
+    stripOuterPlasticRim(data, outW, outH, 'nid');
+  }
   ctx.putImageData(imageData, 0, 0);
 
   // Keep full high-detail JPEG for crystal-clear A4 PDF export
@@ -704,8 +721,8 @@ export function renderStructuredDocumentImage(
 export async function regenerateDetailedPlainDocument(
   cleanedDataUrl: string,
   colorMode: ColorMode,
-  contrast = 1.45,
-  brightness = 14
+  contrast = 1.2,
+  brightness = 4
 ): Promise<string> {
   const img = await loadImageElement(cleanedDataUrl);
   const srcW = img.naturalWidth || img.width || 1400;
@@ -723,7 +740,7 @@ export async function regenerateDetailedPlainDocument(
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return cleanedDataUrl;
 
-  ctx.fillStyle = '#ffffff';
+  ctx.fillStyle = '#f9fafb';
   ctx.fillRect(0, 0, outW, outH);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
@@ -732,15 +749,15 @@ export async function regenerateDetailedPlainDocument(
   const imageData = ctx.getImageData(0, 0, outW, outH);
   const data = imageData.data;
 
-  // Step 1: Fine-grid local illumination leveling removes any remaining paper grain, shadows, or creases
+  // Step 1: Smooth local illumination leveling that keeps paper natural & preserves all light/medium ink
   const illum = buildIlluminationMap(data, outW, outH);
-  const inkBoost = Math.max(1.15, Math.min(1.9, contrast));
+  const inkBoost = Math.max(1.05, Math.min(1.55, contrast));
   const lumShift = brightness;
 
   for (let p = 0; p < outW * outH; p++) {
     const i = p * 4;
-    const localWhite = Math.max(110, illum[p]);
-    const gain = 255 / localWhite;
+    const localWhite = Math.max(118, illum[p]);
+    const gain = 1 + (246 / localWhite - 1) * 0.65;
 
     let r = Math.min(255, data[i] * gain);
     let g = Math.min(255, data[i + 1] * gain);
@@ -751,40 +768,28 @@ export async function regenerateDetailedPlainDocument(
     const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
     const sat = maxC - minC;
 
-    // Neutral light paper areas become pure plain #ffffff with zero background speckles
-    if (lum >= 182 && sat <= 38) {
-      data[i] = 255;
-      data[i + 1] = 255;
-      data[i + 2] = 255;
-      continue;
-    }
-
     if (colorMode === 'bw') {
-      let cLum = (lum - 134) * (inkBoost * 1.15) + 124 + lumShift;
-      if (cLum >= 182) cLum = 255;
-      else if (cLum < 96) cLum = Math.max(0, cLum * 0.48);
+      let cLum = (lum - 136) * inkBoost + 136 + lumShift;
+      if (cLum < 96) cLum = Math.max(0, cLum * 0.72);
       const val = cLum < 0 ? 0 : cLum > 255 ? 255 : Math.round(cLum);
       data[i] = val;
       data[i + 1] = val;
       data[i + 2] = val;
-    } else if (sat <= 26) {
-      // Neutral dark ink / borders / text: crisp rich dark ink preserving anti-aliased letter edges
-      let cLum = (lum - 136) * (inkBoost * 1.14) + 122 + lumShift;
-      if (cLum >= 184) cLum = 255;
-      else if (cLum < 92) cLum = Math.max(6, cLum * 0.52);
+    } else if (sat <= 24) {
+      let cLum = (lum - 136) * inkBoost + 136 + lumShift;
+      if (cLum < 96) cLum = Math.max(6, cLum * 0.76);
       const val = cLum < 0 ? 0 : cLum > 255 ? 255 : Math.round(cLum);
       data[i] = val;
       data[i + 1] = val;
       data[i + 2] = val;
     } else {
-      // Colored stamps, seals, logos, letterheads, highlights: keep exact design colors vibrant & clear
-      r = (r - 128) * Math.min(1.38, inkBoost) + 128 + lumShift * 0.6;
-      g = (g - 128) * Math.min(1.38, inkBoost) + 128 + lumShift * 0.6;
-      b = (b - 128) * Math.min(1.38, inkBoost) + 128 + lumShift * 0.6;
+      r = (r - 134) * Math.min(1.3, inkBoost) + 134 + lumShift * 0.6;
+      g = (g - 134) * Math.min(1.3, inkBoost) + 134 + lumShift * 0.6;
+      b = (b - 134) * Math.min(1.3, inkBoost) + 134 + lumShift * 0.6;
       const mean = (r + g + b) / 3;
-      r = mean + (r - mean) * 1.12;
-      g = mean + (g - mean) * 1.12;
-      b = mean + (b - mean) * 1.12;
+      r = mean + (r - mean) * 1.1;
+      g = mean + (g - mean) * 1.1;
+      b = mean + (b - mean) * 1.1;
       data[i] = r < 0 ? 0 : r > 255 ? 255 : Math.round(r);
       data[i + 1] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
       data[i + 2] = b < 0 ? 0 : b > 255 ? 255 : Math.round(b);
