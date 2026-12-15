@@ -137,7 +137,7 @@ function applySharpen(
   data: Uint8ClampedArray,
   w: number,
   h: number,
-  amount = 0.48,
+  amount = 0.24,
   photoMask?: Float32Array
 ): void {
   const copy = new Uint8ClampedArray(data);
@@ -147,9 +147,8 @@ function applySharpen(
       const i = pIdx * 4;
       // Leave pure white #ffffff paper completely crisp & spotless
       if (copy[i] >= 253 && copy[i + 1] >= 253 && copy[i + 2] >= 253) continue;
-      // Keep embedded photos/faces sharp & detailed without unnatural edge halos
       const localAmount =
-        photoMask && photoMask[pIdx] > 0.28 ? Math.min(0.28, amount * 0.6) : amount;
+        photoMask && photoMask[pIdx] > 0.35 ? Math.min(0.18, amount * 0.75) : amount;
 
       const top = ((y - 1) * w + x) * 4;
       const bot = ((y + 1) * w + x) * 4;
@@ -167,16 +166,16 @@ function applySharpen(
 }
 
 /**
- * Detects embedded photographs, portraits, faces, colored illustrations, and dense halftone
- * graphics on a document page so pure-white paper whitening NEVER alters faces or photos.
- * Distinguishes real photos/skin tones from smooth fold shadows or crisp printed text.
+ * Strictly detects ONLY real large embedded photos/portraits/faces (>= 4 connected 24x24 tiles
+ * with <= 35% bare white paper). Never flags handwritten or printed text lines, eliminating gray word boxes.
  */
 function buildPhotoRegionMask(
   data: Uint8ClampedArray,
   w: number,
-  h: number
+  h: number,
+  illum: Float32Array
 ): Float32Array {
-  const tile = 20;
+  const tile = 24;
   const gw = Math.max(4, Math.ceil(w / tile));
   const gh = Math.max(4, Math.ceil(h / tile));
   const rawPhoto = new Uint8Array(gw * gh);
@@ -189,71 +188,94 @@ function buildPhotoRegionMask(
       const x1 = Math.min(w - 2, x0 + tile);
 
       let total = 0;
+      let paperCount = 0;
       let colorCount = 0;
       let midToneCount = 0;
-      let detailCount = 0;
 
       for (let y = y0; y < y1; y += 2) {
         for (let x = x0; x < x1; x += 2) {
-          const p = (y * w + x) * 4;
+          const pIdx = y * w + x;
+          const p = pIdx * 4;
           const r = data[p];
           const g = data[p + 1];
           const b = data[p + 2];
           const lum = 0.299 * r + 0.587 * g + 0.114 * b;
           const sat = Math.max(r, g, b) - Math.min(r, g, b);
-          const isWarmSkin = r > g && g >= b && r - b >= 14 && lum >= 95 && lum <= 238;
+          const lw = Math.max(95, illum[pIdx]);
+          const rel = lum / lw;
+          const isWarmSkin = r > g && g >= b && r - b >= 14 && lum >= 90 && lum <= 238;
 
-          if (sat >= 20 || isWarmSkin) colorCount++;
-          if (lum >= 40 && lum <= 220 && sat < 24) midToneCount++;
-
-          const pr = (y * w + Math.min(w - 1, x + 2)) * 4;
-          const pb = (Math.min(h - 1, y + 2) * w + x) * 4;
-          const lr = 0.299 * data[pr] + 0.587 * data[pr + 1] + 0.114 * data[pr + 2];
-          const lb = 0.299 * data[pb] + 0.587 * data[pb + 1] + 0.114 * data[pb + 2];
-          if (Math.abs(lum - lr) + Math.abs(lum - lb) >= 15) detailCount++;
-
+          if (rel >= 0.85 && sat < 22) paperCount++;
+          if (sat >= 24 || isWarmSkin) colorCount++;
+          if (rel < 0.84 && lum >= 36 && sat < 24) midToneCount++;
           total++;
         }
       }
 
       if (total > 0) {
+        const paperRatio = paperCount / total;
         const colorRatio = colorCount / total;
         const midToneRatio = midToneCount / total;
-        const detailRatio = detailCount / total;
-        const isPhotoTile =
-          colorRatio >= 0.12 ||
-          (colorRatio >= 0.045 && detailRatio >= 0.11) ||
-          (midToneRatio >= 0.28 && detailRatio >= 0.14);
-        if (isPhotoTile) {
+        // Text tiles on white paper have 55%-92% paper; real photos have <= 36% bare paper
+        if (paperRatio <= 0.36 && (colorRatio >= 0.18 || midToneRatio >= 0.56)) {
           rawPhoto[gy * gw + gx] = 1;
         }
       }
     }
   }
 
-  // 2-pass morphological closing fills interior bright highlights (forehead, cheeks, collar, eyes)
-  let filled: Uint8Array<ArrayBufferLike> = new Uint8Array(rawPhoto);
-  for (let pass = 0; pass < 2; pass++) {
-    const next = new Uint8Array(filled);
-    for (let gy = 1; gy < gh - 1; gy++) {
-      for (let gx = 1; gx < gw - 1; gx++) {
-        if (filled[gy * gw + gx]) continue;
-        let neighbors = 0;
-        for (let dy = -1; dy <= 1; dy++) {
-          for (let dx = -1; dx <= 1; dx++) {
-            if (dx === 0 && dy === 0) continue;
-            if (filled[(gy + dy) * gw + (gx + dx)]) neighbors++;
+  // Require connected regions of >= 4 tiles (>= ~2300 px^2) so isolated ink blobs never trigger gray boxes
+  const visited = new Uint8Array(gw * gh);
+  const filtered = new Uint8Array(gw * gh);
+  const queue = new Int32Array(gw * gh);
+
+  for (let start = 0; start < gw * gh; start++) {
+    if (!rawPhoto[start] || visited[start]) continue;
+    let head = 0;
+    let tail = 0;
+    const comp: number[] = [];
+    visited[start] = 1;
+    queue[tail++] = start;
+    while (head < tail) {
+      const curr = queue[head++];
+      comp.push(curr);
+      const cx = curr % gw;
+      const cy = (curr - cx) / gw;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = cy + dy;
+        if (ny < 0 || ny >= gh) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = cx + dx;
+          if (nx < 0 || nx >= gw) continue;
+          const nIdx = ny * gw + nx;
+          if (rawPhoto[nIdx] && !visited[nIdx]) {
+            visited[nIdx] = 1;
+            queue[tail++] = nIdx;
           }
-        }
-        if (neighbors >= 3) {
-          next[gy * gw + gx] = 1;
         }
       }
     }
-    filled = next;
+    if (comp.length >= 4) {
+      for (const idx of comp) filtered[idx] = 1;
+    }
   }
 
-  // 1-tile dilation + soft grid smoothing
+  // Smoothly fill interior highlights inside confirmed large photo regions
+  const filled = new Uint8Array(filtered);
+  for (let gy = 1; gy < gh - 1; gy++) {
+    for (let gx = 1; gx < gw - 1; gx++) {
+      if (filtered[gy * gw + gx]) continue;
+      let neighbors = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          if (filtered[(gy + dy) * gw + (gx + dx)]) neighbors++;
+        }
+      }
+      if (neighbors >= 4) filled[gy * gw + gx] = 1;
+    }
+  }
+
   const dilated = new Float32Array(gw * gh);
   for (let gy = 0; gy < gh; gy++) {
     for (let gx = 0; gx < gw; gx++) {
@@ -734,17 +756,16 @@ function removePaperDustSpeckles(data: Uint8ClampedArray, w: number, h: number):
       }
 
       const ringAvgLum = sumLum * 0.125;
-      // Surrounded cleanly by uniform paper on all 8 points at radius 2px
-      if (ringMin >= 162 && ringMax - ringMin <= 36 && ringSatMax <= 34 && ringAvgLum - cLum >= 12) {
-        // Protect real dark periods/dots (cLum < 82) sitting within 7px of real text ink
+      // Remove only isolated faint paper specks while keeping 100% of cursive/thin strokes intact
+      if (ringMin >= 165 && ringMax - ringMin <= 34 && ringSatMax <= 32 && ringAvgLum - cLum >= 22) {
         let keepInkDot = false;
-        if (cLum < 82) {
+        if (cLum < 178) {
           for (let oy = -7; oy <= 7 && !keepInkDot; oy += 2) {
             for (let ox = -7; ox <= 7; ox += 2) {
               if (Math.abs(ox) <= 2 && Math.abs(oy) <= 2) continue;
               const np = ((y + oy) * w + (x + ox)) * 4;
               const nl = 0.299 * copy[np] + 0.587 * copy[np + 1] + 0.114 * copy[np + 2];
-              if (nl < 110) {
+              if (nl < 165) {
                 keepInkDot = true;
                 break;
               }
@@ -897,48 +918,44 @@ export async function processAndEnhanceScan(
   const data = imageData.data;
 
   if (options.scanType === 'document') {
-    // 1) Strictly peel folded/curved outer edge background and turn it cleanly into paper page
-    removeFoldedEdgeBackgroundAndTurnIntoPage(data, outW, outH);
-    // 2) Clean isolated paper dust & lint spots while leaving text & punctuation untouched
     removePaperDustSpeckles(data, outW, outH);
   }
 
-  // Detect embedded photos/portraits/graphics before illumination flattening so photos remain 100% natural
-  const photoMask =
-    options.scanType === 'document' ? buildPhotoRegionMask(data, outW, outH) : undefined;
-
-  // Fine-scale paper surface map (ds=4, rad=4, sRad=2 => 16px resolution) tracks sharp fold creases accurately
+  // Smooth paper surface illumination map (tracks lighting smoothly without blotches or glitches)
   const illum =
     options.scanType === 'document'
-      ? buildIlluminationMap(data, outW, outH, 4, 4, 2)
+      ? buildIlluminationMap(data, outW, outH, 12, 5, 4)
       : buildIlluminationMap(data, outW, outH, 10, 6, 4);
+
+  const photoMask =
+    options.scanType === 'document' ? buildPhotoRegionMask(data, outW, outH, illum) : undefined;
 
   const contrast = options.contrast ?? (options.scanType === 'document' ? 1.18 : 1.2);
   const brightness = options.brightness ?? (options.scanType === 'document' ? 2 : 6);
-
-  const edgeBand = Math.max(24, Math.round(Math.min(outW, outH) * 0.045));
+  const whiteThresh = Math.max(198, Math.min(242, 232 - brightness * 0.45));
+  const inkCut = whiteThresh - 24;
 
   for (let p = 0; p < outW * outH; p++) {
     const i = p * 4;
-    const localWhite = Math.max(105, illum[p]);
+    const localWhite = Math.max(95, illum[p]);
 
     if (options.scanType === 'document') {
       const origR = data[i];
       const origG = data[i + 1];
       const origB = data[i + 2];
-      const origLum = 0.299 * origR + 0.587 * origG + 0.114 * origB;
-      const sat = Math.max(origR, origG, origB) - Math.min(origR, origG, origB);
-      const inkDepth = localWhite - origLum;
-      const rel = origLum / localWhite;
-      const isPhotoPixel = photoMask ? photoMask[p] >= 0.28 : false;
+      const normR = Math.min(255, (origR / localWhite) * 255);
+      const normG = Math.min(255, (origG / localWhite) * 255);
+      const normB = Math.min(255, (origB / localWhite) * 255);
+      const normLum = 0.299 * normR + 0.587 * normG + 0.114 * normB;
+      const origSat = Math.max(origR, origG, origB) - Math.min(origR, origG, origB);
+      const normSat = Math.max(normR, normG, normB) - Math.min(normR, normG, normB);
+      const isPhotoPixel = photoMask ? photoMask[p] >= 0.35 : false;
 
       if (isPhotoPixel) {
-        // Embedded faces, portraits, photos & graphics: preserve exact facial proportions & natural tone
-        const gentleRatio = Math.max(0.96, Math.min(1.16, 246 / localWhite));
-        const gain = 1 + (gentleRatio - 1) * 0.22;
-        const r = Math.min(255, origR * gain);
-        const g = Math.min(255, origG * gain);
-        const b = Math.min(255, origB * gain);
+        // Large embedded photos/faces: keep original natural look without white clipping
+        const r = origR * 0.85 + normR * 0.15;
+        const g = origG * 0.85 + normG * 0.15;
+        const b = origB * 0.85 + normB * 0.15;
         if (options.colorMode === 'bw') {
           const bw = Math.max(0, Math.min(255, Math.round(0.299 * r + 0.587 * g + 0.114 * b)));
           data[i] = bw;
@@ -949,94 +966,55 @@ export async function processAndEnhanceScan(
           data[i + 1] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
           data[i + 2] = b < 0 ? 0 : b > 255 ? 255 : Math.round(b);
         }
-      } else if (sat >= 24 && (rel < 0.915 || sat >= 46)) {
-        // Colored stamps, signatures, pen ink & seals: keep vibrant color completely intact
-        const shadowRatio = Math.max(0.94, Math.min(1.36, 250 / localWhite));
-        const gain = 1 + (shadowRatio - 1) * 0.54;
-        const cAmt = Math.min(1.18, contrast);
-        let r = Math.min(255, origR * gain);
-        let g = Math.min(255, origG * gain);
-        let b = Math.min(255, origB * gain);
-        r = (r - 130) * cAmt + 130 + brightness * 0.5;
-        g = (g - 130) * cAmt + 130 + brightness * 0.5;
-        b = (b - 130) * cAmt + 130 + brightness * 0.5;
+      } else if ((origSat >= 22 || normSat >= 26) && normLum < whiteThresh + 4) {
+        // Blue/red pen, stamps & seals: clean vibrant ink on pure white paper
+        const cAmt = Math.min(1.22, Math.max(1.04, contrast));
+        const r = Math.max(0, Math.min(255, (normR - 145) * cAmt + 138));
+        const g = Math.max(0, Math.min(255, (normG - 145) * cAmt + 138));
+        const b = Math.max(0, Math.min(255, (normB - 145) * cAmt + 138));
         if (options.colorMode === 'bw') {
           const bw = Math.max(0, Math.min(255, Math.round(0.299 * r + 0.587 * g + 0.114 * b)));
           data[i] = bw;
           data[i + 1] = bw;
           data[i + 2] = bw;
         } else {
-          data[i] = r < 0 ? 0 : r > 255 ? 255 : Math.round(r);
-          data[i + 1] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
-          data[i + 2] = b < 0 ? 0 : b > 255 ? 255 : Math.round(b);
+          data[i] = Math.round(r);
+          data[i + 1] = Math.round(g);
+          data[i + 2] = Math.round(b);
         }
-      } else if (origLum <= 82 || rel <= 0.86 || inkDepth >= 21) {
-        // Black, dark & faint gray text: NEVER whiten or alter character shapes; crisp legible detail
-        const shadowLift = localWhite < 185 ? Math.min(1.12, 192 / localWhite) : 1;
-        let r = origR * shadowLift;
-        let g = origG * shadowLift;
-        let b = origB * shadowLift;
-        const cAmt = Math.min(1.38, Math.max(1.06, contrast));
-        const anchor = 138;
-        r = (r - anchor) * cAmt + anchor + Math.min(0, brightness);
-        g = (g - anchor) * cAmt + anchor + Math.min(0, brightness);
-        b = (b - anchor) * cAmt + anchor + Math.min(0, brightness);
-        if (origLum <= 140) {
-          const maxInkLum = Math.min(origLum + 2, 134);
-          const curLum = 0.299 * r + 0.587 * g + 0.114 * b;
-          if (curLum > maxInkLum && curLum > 1) {
-            const pull = maxInkLum / curLum;
-            r *= pull;
-            g *= pull;
-            b *= pull;
-          }
-        }
+      } else if (normLum >= whiteThresh) {
+        // Pure paper everywhere -> exact #ffffff white matching A4 background
+        data[i] = 255;
+        data[i + 1] = 255;
+        data[i + 2] = 255;
+      } else if (normLum <= inkCut) {
+        // Dark & faint handwriting/print text: solid unbroken crisp ink without glitches
+        const cAmt = Math.max(1.04, Math.min(1.42, contrast * 1.06));
+        const cLum = Math.max(0, Math.min(normLum, (normLum - 150) * cAmt + 136));
         if (options.colorMode === 'bw') {
-          const bw = Math.max(0, Math.min(255, Math.round(0.299 * r + 0.587 * g + 0.114 * b)));
+          const bw = Math.round(cLum);
           data[i] = bw;
           data[i + 1] = bw;
           data[i + 2] = bw;
         } else {
-          data[i] = r < 0 ? 0 : r > 255 ? 255 : Math.round(r);
-          data[i + 1] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
-          data[i + 2] = b < 0 ? 0 : b > 255 ? 255 : Math.round(b);
+          const scale = normLum > 1 ? cLum / normLum : 1;
+          data[i] = Math.max(0, Math.min(255, Math.round(normR * scale)));
+          data[i + 1] = Math.max(0, Math.min(255, Math.round(normG * scale)));
+          data[i + 2] = Math.max(0, Math.min(255, Math.round(normB * scale)));
         }
       } else {
-        // Bare paper background & fold/edge vignette: blend ASAP into pure white #ffffff without touching text
-        const gain = 255 / localWhite;
-        let r = Math.min(255, origR * gain);
-        let g = Math.min(255, origG * gain);
-        let b = Math.min(255, origB * gain);
-
-        const t = Math.max(0, Math.min(1, (rel - 0.86) / 0.055));
-        let whiteBlend = t * t * (3 - 2 * t);
-
-        const px = p % outW;
-        const py = (p - px) / outW;
-        const edgeDist = Math.min(px, outW - 1 - px, py, outH - 1 - py);
-        if (edgeDist < edgeBand) {
-          if (edgeDist <= 8 && origLum > 92 && rel > 0.81 && inkDepth < 24) {
-            whiteBlend = 1;
-          } else {
-            const edgeT = 1 - edgeDist / edgeBand;
-            whiteBlend = Math.min(1, whiteBlend + edgeT * 0.82);
-          }
-        }
-
+        // Smooth anti-aliased transition between ink edge and pure #ffffff white
+        const t = (normLum - inkCut) / Math.max(1, whiteThresh - inkCut);
+        const whiteBlend = t * t * (3 - 2 * t);
         if (options.colorMode === 'bw') {
-          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-          const adj = Math.max(0, Math.min(255, (lum - 148) * contrast + 148 + brightness));
-          const c = Math.round(adj + (255 - adj) * whiteBlend);
+          const c = Math.round(normLum + (255 - normLum) * whiteBlend);
           data[i] = c;
           data[i + 1] = c;
           data[i + 2] = c;
         } else {
-          r = Math.max(0, Math.min(255, (r - 148) * contrast + 148 + brightness));
-          g = Math.max(0, Math.min(255, (g - 148) * contrast + 148 + brightness));
-          b = Math.max(0, Math.min(255, (b - 148) * contrast + 148 + brightness));
-          data[i] = Math.round(r + (255 - r) * whiteBlend);
-          data[i + 1] = Math.round(g + (255 - g) * whiteBlend);
-          data[i + 2] = Math.round(b + (255 - b) * whiteBlend);
+          data[i] = Math.round(normR + (255 - normR) * whiteBlend);
+          data[i + 1] = Math.round(normG + (255 - normG) * whiteBlend);
+          data[i + 2] = Math.round(normB + (255 - normB) * whiteBlend);
         }
       }
     } else {
@@ -1073,7 +1051,7 @@ export async function processAndEnhanceScan(
     }
   }
 
-  applySharpen(data, outW, outH, options.scanType === 'nid' ? 0.44 : 0.48, photoMask);
+  applySharpen(data, outW, outH, options.scanType === 'nid' ? 0.42 : 0.24, photoMask);
   if (options.scanType === 'nid') {
     stripOuterPlasticRim(data, outW, outH, 'nid');
   }
@@ -1335,37 +1313,33 @@ export async function regenerateDetailedPlainDocument(
   const imageData = ctx.getImageData(0, 0, outW, outH);
   const data = imageData.data;
 
-  // Step 1: Remove any residual folded edge background + dust speckles before crisp sharpening
-  removeFoldedEdgeBackgroundAndTurnIntoPage(data, outW, outH);
   removePaperDustSpeckles(data, outW, outH);
 
-  // Step 2: Detect embedded faces/portraits/photos so pure-white paper whitening keeps faces & images natural
-  const photoMask = buildPhotoRegionMask(data, outW, outH);
+  // Smooth paper surface illumination map
+  const illum = buildIlluminationMap(data, outW, outH, 12, 5, 4);
+  const photoMask = buildPhotoRegionMask(data, outW, outH, illum);
 
-  // Step 3: Fine-scale illumination leveling that blends edges to pure #ffffff while protecting photos & text
-  const illum = buildIlluminationMap(data, outW, outH, 4, 4, 2);
-  const inkBoost = Math.max(1.05, Math.min(1.42, contrast));
-  const lumShift = brightness;
-  const edgeBand = Math.max(24, Math.round(Math.min(outW, outH) * 0.045));
+  const inkBoost = Math.max(1.04, Math.min(1.42, contrast));
+  const whiteThresh = Math.max(198, Math.min(242, 232 - brightness * 0.45));
+  const inkCut = whiteThresh - 24;
 
   for (let p = 0; p < outW * outH; p++) {
     const i = p * 4;
-    const localWhite = Math.max(112, illum[p]);
+    const localWhite = Math.max(95, illum[p]);
     const origR = data[i];
     const origG = data[i + 1];
     const origB = data[i + 2];
-    const origLum = 0.299 * origR + 0.587 * origG + 0.114 * origB;
+    const normR = Math.min(255, (origR / localWhite) * 255);
+    const normG = Math.min(255, (origG / localWhite) * 255);
+    const normB = Math.min(255, (origB / localWhite) * 255);
+    const normLum = 0.299 * normR + 0.587 * normG + 0.114 * normB;
     const origSat = Math.max(origR, origG, origB) - Math.min(origR, origG, origB);
-    const inkDepth = localWhite - origLum;
-    const rel = origLum / localWhite;
+    const normSat = Math.max(normR, normG, normB) - Math.min(normR, normG, normB);
 
-    if (photoMask[p] >= 0.28) {
-      // Embedded faces, portraits & graphics: keep 100% authentic without altering face features
-      const gentleRatio = Math.max(0.96, Math.min(1.16, 246 / localWhite));
-      const gain = 1 + (gentleRatio - 1) * 0.22;
-      const r = Math.min(255, origR * gain);
-      const g = Math.min(255, origG * gain);
-      const b = Math.min(255, origB * gain);
+    if (photoMask[p] >= 0.35) {
+      const r = origR * 0.85 + normR * 0.15;
+      const g = origG * 0.85 + normG * 0.15;
+      const b = origB * 0.85 + normB * 0.15;
       if (optionsColorIsBw(colorMode)) {
         const bw = Math.max(0, Math.min(255, Math.round(0.299 * r + 0.587 * g + 0.114 * b)));
         data[i] = bw;
@@ -1379,86 +1353,58 @@ export async function regenerateDetailedPlainDocument(
       continue;
     }
 
-    if (origSat >= 24 && (rel < 0.915 || origSat >= 46)) {
-      // Colored stamps, signatures, pen ink & emblems
-      const gain = 1 + (Math.max(0.95, Math.min(1.34, 250 / localWhite)) - 1) * 0.54;
-      let r = Math.min(255, origR * gain);
-      let g = Math.min(255, origG * gain);
-      let b = Math.min(255, origB * gain);
-      r = (r - 132) * Math.min(1.22, inkBoost) + 132 + lumShift * 0.4;
-      g = (g - 132) * Math.min(1.22, inkBoost) + 132 + lumShift * 0.4;
-      b = (b - 132) * Math.min(1.22, inkBoost) + 132 + lumShift * 0.4;
+    if ((origSat >= 22 || normSat >= 26) && normLum < whiteThresh + 4) {
+      const r = Math.max(0, Math.min(255, (normR - 145) * Math.min(1.22, inkBoost) + 138));
+      const g = Math.max(0, Math.min(255, (normG - 145) * Math.min(1.22, inkBoost) + 138));
+      const b = Math.max(0, Math.min(255, (normB - 145) * Math.min(1.22, inkBoost) + 138));
       if (optionsColorIsBw(colorMode)) {
         const bw = Math.max(0, Math.min(255, Math.round(0.299 * r + 0.587 * g + 0.114 * b)));
         data[i] = bw;
         data[i + 1] = bw;
         data[i + 2] = bw;
       } else {
-        data[i] = r < 0 ? 0 : r > 255 ? 255 : Math.round(r);
-        data[i + 1] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
-        data[i + 2] = b < 0 ? 0 : b > 255 ? 255 : Math.round(b);
+        data[i] = Math.round(r);
+        data[i + 1] = Math.round(g);
+        data[i + 2] = Math.round(b);
       }
       continue;
     }
 
-    if (origLum <= 82 || rel <= 0.86 || inkDepth >= 21) {
-      // Lock black, dark & faint gray text rich & sharp — never alter character shapes or spelling
-      let cLum = (origLum - 136) * inkBoost + 136 + Math.min(0, lumShift);
-      cLum = origLum <= 140 ? Math.min(origLum + 2, Math.max(0, cLum * 0.92)) : Math.max(0, cLum);
+    if (normLum >= whiteThresh) {
+      data[i] = 255;
+      data[i + 1] = 255;
+      data[i + 2] = 255;
+    } else if (normLum <= inkCut) {
+      const cLum = Math.max(0, Math.min(normLum, (normLum - 150) * inkBoost + 136));
       if (optionsColorIsBw(colorMode)) {
-        const val = Math.max(0, Math.min(255, Math.round(cLum)));
+        const val = Math.round(cLum);
         data[i] = val;
         data[i + 1] = val;
         data[i + 2] = val;
       } else {
-        const scale = origLum > 1 ? cLum / origLum : 1;
-        data[i] = Math.max(0, Math.min(255, Math.round(origR * scale)));
-        data[i + 1] = Math.max(0, Math.min(255, Math.round(origG * scale)));
-        data[i + 2] = Math.max(0, Math.min(255, Math.round(origB * scale)));
+        const scale = normLum > 1 ? cLum / normLum : 1;
+        data[i] = Math.max(0, Math.min(255, Math.round(normR * scale)));
+        data[i + 1] = Math.max(0, Math.min(255, Math.round(normG * scale)));
+        data[i + 2] = Math.max(0, Math.min(255, Math.round(normB * scale)));
       }
-      continue;
-    }
-
-    // Bare paper surface & outer edge shadows -> blend smoothly into pure crisp #ffffff
-    const gain = 255 / localWhite;
-    let r = Math.min(255, origR * gain);
-    let g = Math.min(255, origG * gain);
-    let b = Math.min(255, origB * gain);
-
-    const t = Math.max(0, Math.min(1, (rel - 0.86) / 0.055));
-    let whiteBlend = t * t * (3 - 2 * t);
-
-    const px = p % outW;
-    const py = (p - px) / outW;
-    const edgeDist = Math.min(px, outW - 1 - px, py, outH - 1 - py);
-    if (edgeDist < edgeBand) {
-      if (edgeDist <= 8 && origLum > 92 && rel > 0.81 && inkDepth < 24) {
-        whiteBlend = 1;
-      } else {
-        const edgeT = 1 - edgeDist / edgeBand;
-        whiteBlend = Math.min(1, whiteBlend + edgeT * 0.82);
-      }
-    }
-
-    if (optionsColorIsBw(colorMode)) {
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const adj = Math.max(0, Math.min(255, (lum - 148) * inkBoost + 148 + lumShift));
-      const val = Math.round(adj + (255 - adj) * whiteBlend);
-      data[i] = val;
-      data[i + 1] = val;
-      data[i + 2] = val;
     } else {
-      r = Math.max(0, Math.min(255, (r - 148) * inkBoost + 148 + lumShift));
-      g = Math.max(0, Math.min(255, (g - 148) * inkBoost + 148 + lumShift));
-      b = Math.max(0, Math.min(255, (b - 148) * inkBoost + 148 + lumShift));
-      data[i] = Math.round(r + (255 - r) * whiteBlend);
-      data[i + 1] = Math.round(g + (255 - g) * whiteBlend);
-      data[i + 2] = Math.round(b + (255 - b) * whiteBlend);
+      const t = (normLum - inkCut) / Math.max(1, whiteThresh - inkCut);
+      const whiteBlend = t * t * (3 - 2 * t);
+      if (optionsColorIsBw(colorMode)) {
+        const val = Math.round(normLum + (255 - normLum) * whiteBlend);
+        data[i] = val;
+        data[i + 1] = val;
+        data[i + 2] = val;
+      } else {
+        data[i] = Math.round(normR + (255 - normR) * whiteBlend);
+        data[i + 1] = Math.round(normG + (255 - normG) * whiteBlend);
+        data[i + 2] = Math.round(normB + (255 - normB) * whiteBlend);
+      }
     }
   }
 
-  // Step 4: Crisp detail restoration on text & embedded images (pure #ffffff stays spotless)
-  applySharpen(data, outW, outH, 0.48, photoMask);
+  // Crisp gentle detail restoration (keeps #ffffff white spotless & text unbroken)
+  applySharpen(data, outW, outH, 0.24, photoMask);
 
   ctx.putImageData(imageData, 0, 0);
   return canvas.toDataURL('image/jpeg', 0.95);

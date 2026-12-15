@@ -459,12 +459,7 @@ export function DocumentStudio({
     const retakeTargetId = cameraTarget?.kind === 'retake' ? cameraTarget.pageId : null;
     const pageId = retakeTargetId ?? makePageId();
     const fullBox: BoundingBox = { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 };
-    const initialOrient: 0 | 90 | 180 | 270 =
-      liveMeta?.orientationDegrees === 90 ||
-      liveMeta?.orientationDegrees === 180 ||
-      liveMeta?.orientationDegrees === 270
-        ? liveMeta.orientationDegrees
-        : 0;
+    const initialOrient: 0 | 90 | 180 | 270 = 0;
 
     const immediateText = liveMeta?.liveText?.trim() || '';
     const immediateName =

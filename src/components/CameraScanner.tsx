@@ -273,18 +273,14 @@ export function CameraScanner({
 
       try {
         const preferHorizontal = mode === 'nid' && window.innerWidth >= window.innerHeight;
-        const portraitScreenRatio =
-          window.innerHeight > window.innerWidth
-            ? Math.max(0.45, Math.min(0.75, window.innerWidth / Math.max(1, window.innerHeight)))
-            : 9 / 16;
-        // Live scanning camera opens in portrait full-screen mode (NID landscape only if viewport itself is landscape)
+        // Request standard 9:16 vertical camera stream so mobile sensors fill portrait full screen cleanly
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: requestedFacing },
             width: { ideal: mode === 'document' ? 1080 : preferHorizontal ? 1920 : 1080 },
             height: { ideal: mode === 'document' ? 1920 : preferHorizontal ? 1080 : 1920 },
             aspectRatio: {
-              ideal: preferHorizontal ? 16 / 9 : portraitScreenRatio,
+              ideal: preferHorizontal ? 16 / 9 : 9 / 16,
             },
           },
           audio: false,
@@ -357,17 +353,15 @@ export function CameraScanner({
     const cw = Math.max(100, viewportSize.w);
     const ch = Math.max(100, viewportSize.h);
     if (!videoDims || !videoDims.w || !videoDims.h) {
-      return { w: cw, h: ch, isCover: false };
-    }
-    const sameOrientation = (videoDims.h >= videoDims.w) === (ch >= cw);
-    const containScale = Math.min(cw / videoDims.w, ch / videoDims.h);
-    const coverScale = Math.max(cw / videoDims.w, ch / videoDims.h);
-    const zoomRatio = coverScale / Math.max(0.0001, containScale);
-
-    // Fill portrait full-screen edge-to-edge without appearing zoomed in (<= 1.35x ratio match)
-    if (sameOrientation && zoomRatio <= 1.35) {
       return { w: cw, h: ch, isCover: true };
     }
+    const isPortraitViewport = ch >= cw;
+    const sameOrientation = (videoDims.h >= videoDims.w) === isPortraitViewport;
+    if (sameOrientation || isPortraitViewport) {
+      // Fill portrait screen completely edge-to-edge with 0 black bars
+      return { w: cw, h: ch, isCover: true };
+    }
+    const containScale = Math.min(cw / videoDims.w, ch / videoDims.h);
     return {
       w: Math.max(100, Math.round(videoDims.w * containScale)),
       h: Math.max(100, Math.round(videoDims.h * containScale)),
