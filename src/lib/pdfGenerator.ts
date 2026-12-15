@@ -60,9 +60,9 @@ export async function generateNidA4Pdf(opts: NidPdfOptions): Promise<GeneratedPd
   doc.setFillColor(255, 255, 255);
   doc.rect(0, 0, pageW, pageH, 'F');
 
-  // Exact standard ISO ID-1 NID size (86mm x 54.22mm, 1.586:1), centered in the middle of A4
-  const cardW = 86;
-  const cardH = 54.22;
+  // Standard ISO ID-1 NID size scaled +3px larger on A4 (87.1mm x 54.92mm, 1.586:1), centered cleanly
+  const cardW = 87.1;
+  const cardH = 54.92;
 
   if (orientation === 'landscape') {
     const gapMm = 14;

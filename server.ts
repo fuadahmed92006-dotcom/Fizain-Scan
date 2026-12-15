@@ -357,21 +357,22 @@ async function startServer() {
             },
             {
               text:
-                `You are a strict live scanner vision brain inspecting this camera frame (mode: ${mode === 'nid' ? 'NID / National ID Card' : 'Paper Document'}). ` +
-                `Even on plain white surfaces or tables, inspect subtle shadow edges, card outlines, textures, and printed text to recognize all visible physical objects.\n` +
-                `1) visibleObjects: Array of 1 to 5 simple, plain object names you see (each 1-2 plain words, e.g. ["ID Card", "White Table"] or ["Document", "Pen", "Hand"] or ["Keyboard", "Desk"]).\n` +
-                `2) objectType: Simple 1-3 word primary object label (e.g. "ID Card", "Document", "Receipt", "Notebook", "White Surface", "Hand").\n` +
-                `3) STRICT isDocument rule: ${
+                `You are a fast strict scanner brain inspecting this camera frame (mode: ${mode === 'nid' ? 'NID / ID Card' : 'Paper Document'}). ` +
+                `Even on white tables/surfaces, inspect subtle shadows, card borders, and text to detect objects.\n` +
+                `1) visibleObjects: 1-4 simple object names (e.g. ["ID Card", "White Table"] or ["Document", "Desk"]).\n` +
+                `2) objectType: Primary object name (1-3 words).\n` +
+                `3) STRICT isDocument: ${
                   mode === 'nid'
-                    ? 'Set isDocument=true ONLY IF a physical ID card / National ID / driver license / smart ID card is clearly visible. Reject blank white paper, receipts, notebooks, empty tables, hands, screens, and non-ID objects (set isDocument=false).'
-                    : 'Set isDocument=true ONLY IF a physical paper document, printed/handwritten page, form, letter, receipt, or book page is clearly visible. Reject empty white tables, walls, hands, phones, keyboards, or non-document items (set isDocument=false).'
+                    ? 'true ONLY IF a physical ID/NID/driver/smart card is clearly visible; false for plain paper, tables, hands, screens.'
+                    : 'true ONLY IF a physical paper document/page/receipt/form is clearly visible; false for empty tables, walls, hands, keyboards.'
                 }\n` +
-                `4) angleOk: true ONLY IF camera angle is reasonably flat/top-down above the subject (no severe tilt).\n` +
-                `5) placementOk: true ONLY IF all 4 corners/edges fit cleanly inside the frame without being cut off or too tiny.\n` +
-                `6) poseReady: true ONLY IF isDocument && angleOk && placementOk and text/details look clear.\n` +
-                `7) guidance: Short 2-5 word camera angle & placement subtitle (e.g. "Angle accurate · Placed properly", "Hold camera flat above", "Fit all 4 corners inside", "${mode === 'nid' ? 'Show NID card in view' : 'Place a document in view'}"). Always plain text.\n` +
-                `8) corners: Array of 4 corners [Top-Left, Top-Right, Bottom-Right, Bottom-Left] normalized 0..1000 tightly tracing the ${mode === 'nid' ? 'ID card' : 'document'} edges (even on a white surface — include printed black borders, exclude shadows/desk). Return [] if isDocument is false.\n` +
-                `9) liveText: Short verbatim readable text snippet in original language(s) (or "" if none), and detectedName if a Name field is visible.`,
+                `4) orientationDegrees: Exact clockwise rotation (0, 90, 180, or 270) needed so the document/card text & portrait face read upright right-side-up (0 = already upright, 90 = turn CW 90°, 180 = upside-down, 270 = turn CCW 90°).\n` +
+                `5) angleOk: true ONLY IF camera angle is fairly flat above subject.\n` +
+                `6) placementOk: true ONLY IF all 4 corners fit inside frame.\n` +
+                `7) poseReady: true ONLY IF isDocument && angleOk && placementOk.\n` +
+                `8) guidance: Short 2-5 word camera angle & placement subtitle.\n` +
+                `9) corners: 4 tight corners [TL, TR, BR, BL] normalized 0..1000 tracing ${mode === 'nid' ? 'ID card' : 'document'} edges (exclude shadows/desk). Return [] if isDocument=false.\n` +
+                `10) liveText: Short verbatim text snippet in original language, and detectedName if Name field visible.`,
             },
           ],
         },
@@ -384,10 +385,11 @@ async function startServer() {
               objectType: { type: Type.STRING, description: 'Simple primary object name' },
               visibleObjects: {
                 type: Type.ARRAY,
-                description: 'Simple 1-2 word names of all objects visible in view',
+                description: 'Simple 1-2 word names of visible objects',
                 items: { type: Type.STRING },
               },
               isDocument: { type: Type.BOOLEAN, description: 'Strict match for NID card or document in current mode' },
+              orientationDegrees: { type: Type.INTEGER, description: 'Clockwise rotation (0, 90, 180, or 270) needed so subject reads upright' },
               angleOk: { type: Type.BOOLEAN, description: 'True when camera angle is flat above the subject' },
               placementOk: { type: Type.BOOLEAN, description: 'True when all 4 corners fit cleanly in frame' },
               poseReady: { type: Type.BOOLEAN, description: 'True when strict match, angle, placement, and clarity are ready' },
@@ -407,7 +409,7 @@ async function startServer() {
                 },
               },
             },
-            required: ['objectType', 'visibleObjects', 'isDocument', 'angleOk', 'placementOk', 'poseReady', 'guidance', 'liveText', 'detectedName', 'corners'],
+            required: ['objectType', 'visibleObjects', 'isDocument', 'orientationDegrees', 'angleOk', 'placementOk', 'poseReady', 'guidance', 'liveText', 'detectedName', 'corners'],
           },
         },
       });
@@ -416,6 +418,7 @@ async function startServer() {
         objectType?: string;
         visibleObjects?: unknown[];
         isDocument?: boolean;
+        orientationDegrees?: number;
         angleOk?: boolean;
         placementOk?: boolean;
         poseReady?: boolean;
@@ -440,10 +443,14 @@ async function startServer() {
             .slice(0, 5)
         : [];
 
+      const rawOrient = Number(parsed.orientationDegrees ?? 0);
+      const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+
       res.json({
         objectType: typeof parsed.objectType === 'string' && parsed.objectType ? parsed.objectType.slice(0, 60) : 'Scanning...',
         visibleObjects,
         isDocument: Boolean(parsed.isDocument),
+        orientationDegrees,
         angleOk: parsed.angleOk !== undefined ? Boolean(parsed.angleOk) : Boolean(parsed.poseReady),
         placementOk: parsed.placementOk !== undefined ? Boolean(parsed.placementOk) : Boolean(parsed.poseReady),
         poseReady: Boolean(parsed.poseReady),

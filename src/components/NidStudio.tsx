@@ -26,6 +26,7 @@ import { updateScanJobFields, upsertProjectJob } from '../lib/firebase';
 import {
   clearStudioDraft,
   enqueuePendingSync,
+  LOCAL_PROJECTS_UID,
   loadStudioDraft,
   removePendingSyncEntry,
   saveStudioDraft,
@@ -129,14 +130,16 @@ export function NidStudio({
     savedIdRef.current = savedId;
   }, [savedId]);
 
-  // Restore draft across page refreshes (kept for 2 hours)
+  const ownerUid = user?.uid ?? LOCAL_PROJECTS_UID;
+
+  // Restore draft across page refreshes (isolated per Google account / guest)
   useEffect(() => {
     if (editingJob) {
       setDraftHydrated(true);
       return;
     }
     let cancelled = false;
-    void loadStudioDraft<NidDraftPayload>('nid')
+    void loadStudioDraft<NidDraftPayload>('nid', ownerUid)
       .then((res) => {
         if (cancelled || !res) return;
         const d = res.data;
@@ -162,7 +165,7 @@ export function NidStudio({
     return () => {
       cancelled = true;
     };
-  }, [editingJob]);
+  }, [editingJob, ownerUid]);
 
   // Auto-persist NID draft to IndexedDB (2h TTL)
   useEffect(() => {
@@ -183,13 +186,14 @@ export function NidStudio({
         pickupCode,
         savedId,
       };
-      void saveStudioDraft('nid', payload, draftExpiresAtRef.current).then((exp) => {
+      void saveStudioDraft('nid', payload, draftExpiresAtRef.current, ownerUid).then((exp) => {
         draftExpiresAtRef.current = exp;
       });
     }, 50);
     return () => window.clearTimeout(timer);
   }, [
     draftHydrated,
+    ownerUid,
     title,
     titleEditedManually,
     colorMode,
@@ -319,10 +323,19 @@ export function NidStudio({
 
     try {
       const quad = detectedQuad ?? (await detectQuadFromImageUrl(rawDataUrl, 'nid'));
+      const hasLiveOrient =
+        liveMeta?.orientationDegrees === 0 ||
+        liveMeta?.orientationDegrees === 90 ||
+        liveMeta?.orientationDegrees === 180 ||
+        liveMeta?.orientationDegrees === 270;
+      const initialOrient: 0 | 90 | 180 | 270 = hasLiveOrient ? liveMeta!.orientationDegrees! : 0;
+
       const enhanced = await processAndEnhanceScan(rawDataUrl, {
         quad,
         boundingBox: fullBox,
         rotationDegrees: 0,
+        uprightRotation: initialOrient,
+        disableAutoTurn: hasLiveOrient,
         colorMode,
         scanType: 'nid',
         contrast,
@@ -335,7 +348,8 @@ export function NidStudio({
         quad,
         box: fullBox,
         rotation: 0,
-        uprightRotation: 0,
+        uprightRotation: initialOrient,
+        aiOriented: hasLiveOrient,
         loadedSynced: false,
       };
       const nextFront = side === 'front' ? sideData : front;
@@ -368,7 +382,8 @@ export function NidStudio({
           pickupCode,
           savedId,
         } satisfies NidDraftPayload,
-        draftExpiresAtRef.current
+        draftExpiresAtRef.current,
+        ownerUid
       ).then((exp) => {
         draftExpiresAtRef.current = exp;
       });
@@ -386,6 +401,8 @@ export function NidStudio({
                   quad,
                   boundingBox: fullBox,
                   rotationDegrees: 0,
+                  uprightRotation: initialOrient,
+                  disableAutoTurn: hasLiveOrient,
                   colorMode: 'color',
                   scanType: 'nid',
                   contrast: 1.08,
@@ -433,22 +450,32 @@ export function NidStudio({
               }
 
               const rawOrient = data.orientationDegrees ?? 0;
-              const orient: 0 | 90 | 180 | 270 = quad
-                ? rawOrient === 180
-                  ? 180
-                  : 0
-                : rawOrient === 90 || rawOrient === 180 || rawOrient === 270
-                  ? rawOrient
-                  : 0;
+              let finalOrient: 0 | 90 | 180 | 270;
+              if (quad) {
+                if (hasLiveOrient) {
+                  const delta = rawOrient === 180 ? 180 : 0;
+                  finalOrient = (((initialOrient + delta) % 360) as 0 | 90 | 180 | 270);
+                } else {
+                  const flipped = rawOrient === 180 ? 180 : 0;
+                  finalOrient = flipped;
+                }
+              } else {
+                finalOrient = (rawOrient === 90 || rawOrient === 180 || rawOrient === 270 ? rawOrient : 0) as
+                  | 0
+                  | 90
+                  | 180
+                  | 270;
+              }
 
               const nextBox = quad ? fullBox : data.boundingBox;
               const nextRot = quad ? 0 : data.rotationDegrees;
+              const useDisableAutoTurn = Boolean(hasLiveOrient || !quad || finalOrient !== 0);
               const refined = await processAndEnhanceScan(rawDataUrl, {
                 quad,
                 boundingBox: nextBox,
                 rotationDegrees: nextRot,
-                uprightRotation: orient,
-                disableAutoTurn: true,
+                uprightRotation: finalOrient,
+                disableAutoTurn: useDisableAutoTurn,
                 colorMode,
                 scanType: 'nid',
                 contrast,
@@ -457,15 +484,14 @@ export function NidStudio({
 
               const applyUpdate = (prev: CapturedSide | null): CapturedSide | null => {
                 if (!prev || prev.raw !== rawDataUrl) return prev;
-                // Preserve any manual rotation the user performed while AI was running
-                if (prev.aiOriented && prev.uprightRotation !== 0) return prev;
+                if (prev.aiOriented && prev.uprightRotation !== 0 && !hasLiveOrient) return prev;
                 return {
                   ...prev,
                   enhanced: refined,
                   box: nextBox,
                   rotation: nextRot,
-                  uprightRotation: orient,
-                  aiOriented: true,
+                  uprightRotation: finalOrient,
+                  aiOriented: useDisableAutoTurn,
                   loadedSynced: false,
                 };
               };
@@ -532,6 +558,71 @@ export function NidStudio({
     setBack((prev) => (prev?.loadedSynced ? { ...prev, loadedSynced: false } : prev));
   };
 
+  // Real-time automatic Google account sync whenever NID sides or settings update
+  const lastAutoSyncedSigRef = useRef<string>('');
+  useEffect(() => {
+    if (!draftHydrated || !user || (!front && !back)) return;
+    if (front?.loadedSynced && (!back || back.loadedSynced)) {
+      const loadedSig = `${user.uid}|${editingJob?.id || savedId || ''}|${front.enhanced.length}|${back?.enhanced.length || 0}|${title}|${colorMode}|${copies}`;
+      lastAutoSyncedSigRef.current = loadedSig;
+      return;
+    }
+
+    const sig = `${user.uid}|${savedId || ''}|${front?.enhanced.slice(0, 32) || ''}:${front?.enhanced.length || 0}|${back?.enhanced.slice(0, 32) || ''}:${back?.enhanced.length || 0}|${title}|${colorMode}|${copies}`;
+    if (sig === lastAutoSyncedSigRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const [syncFront, syncBack] = await Promise.all([
+            front ? compressForCloudSync(front.enhanced) : Promise.resolve(''),
+            back ? compressForCloudSync(back.enhanced) : Promise.resolve(''),
+          ]);
+          const id = savedIdRef.current || `nid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          const expiresAtMs = Date.now() + TWO_HOURS_MS - 10_000;
+          const jobPayload: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
+            id,
+            ownerId: user.uid,
+            title: title.trim() || 'National ID Card',
+            scanType: 'nid',
+            colorMode,
+            pickupCode,
+            copies,
+            paperSize: 'A4',
+            language: 'ID Card',
+            extractedText: '',
+            exportMode: 'image',
+            fontSize: 12,
+            lineHeight: 1.4,
+            textAlign: 'left',
+            frontImageData: syncFront || syncBack,
+            backImageData: syncFront ? syncBack : '',
+            pageCount: 1,
+            printStatus: 'ready',
+            expiresAtMs,
+          };
+
+          lastAutoSyncedSigRef.current = sig;
+          if (!savedIdRef.current) {
+            setSavedId(id);
+          }
+
+          try {
+            await upsertProjectJob(jobPayload);
+            await removePendingSyncEntry(user.uid, id);
+          } catch {
+            await upsertCachedScanLocally(user.uid, jobPayload as ScanJob);
+            await enqueuePendingSync(user.uid, jobPayload);
+          }
+        } catch {
+          // Will retry on next change
+        }
+      })();
+    }, 950);
+
+    return () => window.clearTimeout(timer);
+  }, [draftHydrated, user, front, back, title, colorMode, copies, pickupCode, savedId, editingJob?.id]);
+
   const handleSaveToCloud = async () => {
     if (!front || !back) return;
     if (!user) {
@@ -546,7 +637,7 @@ export function NidStudio({
         compressForCloudSync(back.enhanced),
       ]);
       const id = savedId || `nid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      const expiresAtMs = Date.now() + TWO_HOURS_MS;
+      const expiresAtMs = Date.now() + TWO_HOURS_MS - 10_000;
       const jobPayload: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
         id,
         ownerId: user.uid,
@@ -573,7 +664,7 @@ export function NidStudio({
         await upsertProjectJob(jobPayload);
         await upsertCachedScanLocally(user.uid, jobPayload as ScanJob);
         await removePendingSyncEntry(user.uid, id);
-        await clearStudioDraft('nid');
+        await clearStudioDraft('nid', ownerUid);
         setSavedId(id);
         setStatusMessage(
           savedId
@@ -584,7 +675,7 @@ export function NidStudio({
       } catch (err) {
         await upsertCachedScanLocally(user.uid, jobPayload as ScanJob);
         await enqueuePendingSync(user.uid, jobPayload);
-        await clearStudioDraft('nid');
+        await clearStudioDraft('nid', ownerUid);
         setSavedId(id);
         onOfflineSaved?.(jobPayload as ScanJob);
         setStatusMessage('Network unavailable — kept saved locally for 2 hours and will sync when online.');
@@ -682,7 +773,7 @@ export function NidStudio({
     setStatusMessage(null);
     setErrorMessage(null);
     draftExpiresAtRef.current = undefined;
-    void clearStudioDraft('nid');
+    void clearStudioDraft('nid', ownerUid);
     onClearEditing();
   };
 
@@ -814,8 +905,8 @@ export function NidStudio({
                     referrerPolicy="no-referrer"
                     className={
                       pageOrientation === 'landscape'
-                        ? 'w-[29%] aspect-[1.586/1] object-fill bg-white'
-                        : 'w-[41%] aspect-[1.586/1] object-fill bg-white'
+                        ? 'w-[calc(29%+3px)] aspect-[1.586/1] object-fill bg-white'
+                        : 'w-[calc(41%+3px)] aspect-[1.586/1] object-fill bg-white'
                     }
                   />
                 ) : (
@@ -824,8 +915,8 @@ export function NidStudio({
                     onClick={() => setActiveCapture('front')}
                     className={
                       pageOrientation === 'landscape'
-                        ? 'w-[29%] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
-                        : 'w-[41%] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
+                        ? 'w-[calc(29%+3px)] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
+                        : 'w-[calc(41%+3px)] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
                     }
                   >
                     Tap to Scan Front
@@ -839,8 +930,8 @@ export function NidStudio({
                     referrerPolicy="no-referrer"
                     className={
                       pageOrientation === 'landscape'
-                        ? 'w-[29%] aspect-[1.586/1] object-fill bg-white'
-                        : 'w-[41%] aspect-[1.586/1] object-fill bg-white'
+                        ? 'w-[calc(29%+3px)] aspect-[1.586/1] object-fill bg-white'
+                        : 'w-[calc(41%+3px)] aspect-[1.586/1] object-fill bg-white'
                     }
                   />
                 ) : (
@@ -849,8 +940,8 @@ export function NidStudio({
                     onClick={() => setActiveCapture('back')}
                     className={
                       pageOrientation === 'landscape'
-                        ? 'w-[29%] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
-                        : 'w-[41%] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
+                        ? 'w-[calc(29%+3px)] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
+                        : 'w-[calc(41%+3px)] aspect-[1.586/1] border border-dashed border-slate-300 hover:border-blue-500 flex items-center justify-center text-[10px] text-slate-400 hover:text-blue-600 text-center px-1 cursor-pointer transition-colors'
                     }
                   >
                     Tap to Scan Back

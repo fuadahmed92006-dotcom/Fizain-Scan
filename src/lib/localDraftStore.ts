@@ -166,13 +166,15 @@ export function clearWorkspaceState(): void {
 export async function saveStudioDraft<T>(
   studioKey: 'nid' | 'document',
   data: T,
-  existingExpiresAtMs?: number
+  existingExpiresAtMs?: number,
+  ownerUid: string = LOCAL_PROJECTS_UID
 ): Promise<number> {
   const now = Date.now();
   const expiresAtMs =
     existingExpiresAtMs && existingExpiresAtMs > now ? existingExpiresAtMs : now + TWO_HOURS_MS;
+  const uidKey = ownerUid || LOCAL_PROJECTS_UID;
   const record: DraftRecord<T> = {
-    key: `draft_${studioKey}`,
+    key: `draft_${uidKey}::${studioKey}`,
     data,
     expiresAtMs,
     updatedAtMs: now,
@@ -186,13 +188,16 @@ export async function saveStudioDraft<T>(
 }
 
 export async function loadStudioDraft<T>(
-  studioKey: 'nid' | 'document'
+  studioKey: 'nid' | 'document',
+  ownerUid: string = LOCAL_PROJECTS_UID
 ): Promise<{ data: T; expiresAtMs: number } | null> {
+  const uidKey = ownerUid || LOCAL_PROJECTS_UID;
+  const draftKey = `draft_${uidKey}::${studioKey}`;
   try {
-    const record = await txGet<DraftRecord<T>>(STORE_DRAFTS, `draft_${studioKey}`);
+    const record = await txGet<DraftRecord<T>>(STORE_DRAFTS, draftKey);
     if (!record) return null;
     if (record.expiresAtMs <= Date.now()) {
-      await txDelete(STORE_DRAFTS, `draft_${studioKey}`).catch(() => {});
+      await txDelete(STORE_DRAFTS, draftKey).catch(() => {});
       return null;
     }
     return { data: record.data, expiresAtMs: record.expiresAtMs };
@@ -201,9 +206,13 @@ export async function loadStudioDraft<T>(
   }
 }
 
-export async function clearStudioDraft(studioKey: 'nid' | 'document'): Promise<void> {
+export async function clearStudioDraft(
+  studioKey: 'nid' | 'document',
+  ownerUid: string = LOCAL_PROJECTS_UID
+): Promise<void> {
+  const uidKey = ownerUid || LOCAL_PROJECTS_UID;
   try {
-    await txDelete(STORE_DRAFTS, `draft_${studioKey}`);
+    await txDelete(STORE_DRAFTS, `draft_${uidKey}::${studioKey}`);
   } catch {
     // Ignore
   }

@@ -69,6 +69,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                   `visibleObjects (array of 1-5 simple 1-2 word object names visible, e.g. ["ID Card", "White Table"] or ["Paper Sheet", "Hand"]), ` +
                   `objectType (simple 1-3 word primary object label), ` +
                   `isDocument (${mode === 'nid' ? 'true ONLY IF an actual physical ID/NID card is clearly visible; false for plain paper, tables, hands, screens' : 'true ONLY IF an actual physical paper document/page/receipt is clearly visible; false for empty white/dark tables, walls, hands, keyboards'}), ` +
+                  `orientationDegrees (exact clockwise rotation 0, 90, 180, or 270 needed so text & face read upright right-side-up), ` +
                   `angleOk (true ONLY IF camera is held flat above the subject), ` +
                   `placementOk (true ONLY IF all 4 corners fit inside the frame cleanly), ` +
                   `poseReady (true ONLY IF isDocument && angleOk && placementOk and details look sharp), ` +
@@ -115,10 +116,14 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         .slice(0, 5)
     : [];
 
+  const rawOrient = Number(parsed.orientationDegrees ?? 0);
+  const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+
   return jsonResponse({
     objectType: typeof parsed.objectType === 'string' && parsed.objectType ? parsed.objectType.slice(0, 60) : 'Scanning...',
     visibleObjects,
     isDocument: Boolean(parsed.isDocument),
+    orientationDegrees,
     angleOk: parsed.angleOk !== undefined ? Boolean(parsed.angleOk) : Boolean(parsed.poseReady),
     placementOk: parsed.placementOk !== undefined ? Boolean(parsed.placementOk) : Boolean(parsed.poseReady),
     poseReady: Boolean(parsed.poseReady),

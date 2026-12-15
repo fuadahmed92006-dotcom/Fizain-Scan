@@ -315,7 +315,7 @@ export async function processAndEnhanceScan(
     let warpQuad = options.quad;
     // If an NID card was captured rotated vertically (taller than wide),
     // rotate quad corners 90° so its long axis aligns horizontally into 1400x883.
-    if (options.scanType === 'nid') {
+    if (options.scanType === 'nid' && !options.disableAutoTurn) {
       const sz = quadPixelSize(warpQuad, srcW, srcH);
       if (sz.height > sz.width) {
         const [tl, tr, br, bl] = warpQuad;
@@ -676,3 +676,123 @@ export function renderStructuredDocumentImage(
 
   return canvas.toDataURL('image/jpeg', 0.94);
 }
+
+/**
+ * Regenerates a completely background-removed, flat, plain-white high-detail document
+ * preserving 100% of the exact original design, tables, seals, boxes, and texts with sharper detail.
+ */
+export async function regenerateDetailedPlainDocument(
+  cleanedDataUrl: string,
+  colorMode: ColorMode,
+  contrast = 1.45,
+  brightness = 14
+): Promise<string> {
+  const img = await loadImageElement(cleanedDataUrl);
+  const srcW = img.naturalWidth || img.width || 1400;
+  const srcH = img.naturalHeight || img.height || 1980;
+  const ratio = srcW / Math.max(1, srcH);
+
+  // Upscale to crisp 200+ DPI detail (2339px long edge) for razor-sharp letters, lines, and seals
+  const targetLongEdge = 2339;
+  const outW = ratio >= 1 ? targetLongEdge : Math.max(1100, Math.round(targetLongEdge * ratio));
+  const outH = ratio >= 1 ? Math.max(1100, Math.round(targetLongEdge / ratio)) : targetLongEdge;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return cleanedDataUrl;
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, outW, outH);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, outW, outH);
+
+  const imageData = ctx.getImageData(0, 0, outW, outH);
+  const data = imageData.data;
+
+  // Step 1: Fine-grid local illumination leveling removes any remaining paper grain, shadows, or creases
+  const illum = buildIlluminationMap(data, outW, outH);
+  const inkBoost = Math.max(1.15, Math.min(1.9, contrast));
+  const lumShift = brightness;
+
+  for (let p = 0; p < outW * outH; p++) {
+    const i = p * 4;
+    const localWhite = Math.max(110, illum[p]);
+    const gain = 255 / localWhite;
+
+    let r = Math.min(255, data[i] * gain);
+    let g = Math.min(255, data[i + 1] * gain);
+    let b = Math.min(255, data[i + 2] * gain);
+
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+    const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+    const sat = maxC - minC;
+
+    // Neutral light paper areas become pure plain #ffffff with zero background speckles
+    if (lum >= 182 && sat <= 38) {
+      data[i] = 255;
+      data[i + 1] = 255;
+      data[i + 2] = 255;
+      continue;
+    }
+
+    if (colorMode === 'bw') {
+      let cLum = (lum - 134) * (inkBoost * 1.15) + 124 + lumShift;
+      if (cLum >= 182) cLum = 255;
+      else if (cLum < 96) cLum = Math.max(0, cLum * 0.48);
+      const val = cLum < 0 ? 0 : cLum > 255 ? 255 : Math.round(cLum);
+      data[i] = val;
+      data[i + 1] = val;
+      data[i + 2] = val;
+    } else if (sat <= 26) {
+      // Neutral dark ink / borders / text: crisp rich dark ink preserving anti-aliased letter edges
+      let cLum = (lum - 136) * (inkBoost * 1.14) + 122 + lumShift;
+      if (cLum >= 184) cLum = 255;
+      else if (cLum < 92) cLum = Math.max(6, cLum * 0.52);
+      const val = cLum < 0 ? 0 : cLum > 255 ? 255 : Math.round(cLum);
+      data[i] = val;
+      data[i + 1] = val;
+      data[i + 2] = val;
+    } else {
+      // Colored stamps, seals, logos, letterheads, highlights: keep exact design colors vibrant & clear
+      r = (r - 128) * Math.min(1.38, inkBoost) + 128 + lumShift * 0.6;
+      g = (g - 128) * Math.min(1.38, inkBoost) + 128 + lumShift * 0.6;
+      b = (b - 128) * Math.min(1.38, inkBoost) + 128 + lumShift * 0.6;
+      const mean = (r + g + b) / 3;
+      r = mean + (r - mean) * 1.12;
+      g = mean + (g - mean) * 1.12;
+      b = mean + (b - mean) * 1.12;
+      data[i] = r < 0 ? 0 : r > 255 ? 255 : Math.round(r);
+      data[i + 1] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
+      data[i + 2] = b < 0 ? 0 : b > 255 ? 255 : Math.round(b);
+    }
+  }
+
+  // Step 2: Edge-aware unsharp detail restoration (keeps pure #ffffff blank areas untouched)
+  const copy = new Uint8ClampedArray(data);
+  const amount = 0.48;
+  for (let y = 1; y < outH - 1; y++) {
+    for (let x = 1; x < outW - 1; x++) {
+      const i = (y * outW + x) * 4;
+      if (copy[i] >= 250 && copy[i + 1] >= 250 && copy[i + 2] >= 250) continue;
+      const top = ((y - 1) * outW + x) * 4;
+      const bot = ((y + 1) * outW + x) * 4;
+      const lft = (y * outW + (x - 1)) * 4;
+      const rgt = (y * outW + (x + 1)) * 4;
+      for (let c = 0; c < 3; c++) {
+        const center = copy[i + c];
+        const avg = (copy[top + c] + copy[bot + c] + copy[lft + c] + copy[rgt + c]) * 0.25;
+        const val = center + (center - avg) * amount;
+        data[i + c] = val < 0 ? 0 : val > 255 ? 255 : Math.round(val);
+      }
+    }
+  }
+
+  stripOuterPlasticRim(data, outW, outH);
+  ctx.putImageData(imageData, 0, 0);
+  return canvas.toDataURL('image/jpeg', 0.94);
+}
+

@@ -105,22 +105,31 @@ function FizainScanWorkspace() {
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
 
   const promotionPromiseRef = useRef<Promise<number> | null>(null);
+  const prevUidRef = useRef<string | null>(null);
+  const hasResolvedAuthRef = useRef(false);
 
   const mergeWithLocalFallback = useCallback(async (uid: string, cloudItems: ScanJob[]) => {
+    const expectedUid = auth.currentUser?.uid ?? LOCAL_PROJECTS_UID;
+    if (uid !== expectedUid) return;
+
     const now = Date.now();
     const pending = await getPendingSyncEntries(uid);
     const byId = new Map<string, ScanJob>();
     for (const item of cloudItems) {
-      if (item.expiresAtMs > now) byId.set(item.id, item);
+      if (item.ownerId === uid && item.expiresAtMs > now) {
+        byId.set(item.id, item);
+      }
     }
     // Pending local updates take precedence over stale cloud snapshots until flushed
     for (const entry of pending) {
-      if (entry.expiresAtMs > now) {
+      if (entry.job.ownerId === uid && entry.expiresAtMs > now) {
         byId.set(entry.job.id, entry.job as ScanJob);
       }
     }
     const merged = Array.from(byId.values()).sort((a, b) => b.expiresAtMs - a.expiresAtMs);
-    setScans(merged);
+    if ((auth.currentUser?.uid ?? LOCAL_PROJECTS_UID) === uid) {
+      setScans(merged);
+    }
   }, []);
 
   const refreshLocalProjects = useCallback(
@@ -144,7 +153,7 @@ function FizainScanWorkspace() {
       const now = Date.now();
       let promotedCount = 0;
 
-      const nidDraft = await loadStudioDraft<StoredNidDraft>('nid');
+      const nidDraft = await loadStudioDraft<StoredNidDraft>('nid', targetUid);
       if (nidDraft && nidDraft.expiresAtMs > now && (nidDraft.data.front || nidDraft.data.back)) {
         const d = nidDraft.data;
         const frontSrc = d.front?.enhanced || d.front?.raw || '';
@@ -174,16 +183,16 @@ function FizainScanWorkspace() {
             backImageData: syncFront ? syncBack : '',
             pageCount: 1,
             printStatus: 'ready',
-            expiresAtMs: Math.min(nidDraft.expiresAtMs, now + TWO_HOURS_MS),
+            expiresAtMs: Math.min(nidDraft.expiresAtMs, now + TWO_HOURS_MS - 10_000),
           };
           await upsertCachedScanLocally(targetUid, job as ScanJob);
           await enqueuePendingSync(targetUid, job);
-          await clearStudioDraft('nid');
+          await clearStudioDraft('nid', targetUid);
           promotedCount += 1;
         }
       }
 
-      const docDraft = await loadStudioDraft<StoredDocumentDraft>('document');
+      const docDraft = await loadStudioDraft<StoredDocumentDraft>('document', targetUid);
       if (
         docDraft &&
         docDraft.expiresAtMs > now &&
@@ -234,11 +243,11 @@ function FizainScanWorkspace() {
             backImageData: '',
             pageCount: validPages.length,
             printStatus: 'ready',
-            expiresAtMs: Math.min(docDraft.expiresAtMs, now + TWO_HOURS_MS),
+            expiresAtMs: Math.min(docDraft.expiresAtMs, now + TWO_HOURS_MS - 10_000),
           };
           await upsertCachedScanLocally(targetUid, job as ScanJob, validPages);
           await enqueuePendingSync(targetUid, job, validPages);
-          await clearStudioDraft('document');
+          await clearStudioDraft('document', targetUid);
           promotedCount += 1;
         }
       }
@@ -310,29 +319,42 @@ function FizainScanWorkspace() {
     }
   }, [darkMode]);
 
-  // Promote any scanned draft from before refresh immediately on mount
-  useEffect(() => {
-    void ensureDraftsPromoted(auth.currentUser?.uid ?? LOCAL_PROJECTS_UID).then((count) => {
-      if (count > 0) {
-        setNotice(
-          `Saved ${count} scanned ${count === 1 ? 'document' : 'documents'} to Projects (kept for 2 hours).`
-        );
-      }
-    });
-  }, [ensureDraftsPromoted]);
-
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (currentUser) => {
+      const nextUid = currentUser?.uid ?? null;
+      const prevUid = prevUidRef.current;
+      const uidChanged = hasResolvedAuthRef.current && nextUid !== prevUid;
+
+      if (!hasResolvedAuthRef.current || nextUid !== prevUid) {
+        // Strictly clear previous account's project list & edit selection before new account renders
+        setScans([]);
+        setScansLoading(true);
+        setEditingJob(null);
+        setAccountMenuOpen(false);
+        if (uidChanged && prevUid !== null) {
+          // Account switch or logout: close any open scanner belonging to previous account
+          setCameraOpen(false);
+          setScanType(null);
+          setColorSelected(false);
+          setNotice(null);
+        }
+      }
+
+      prevUidRef.current = nextUid;
+      hasResolvedAuthRef.current = true;
       setUser(currentUser);
       setAuthReady(true);
+
       if (currentUser) {
         try {
           const profile = await ensureUserProfile(currentUser, {
             defaultColorMode: colorMode,
             darkMode,
           });
-          setColorMode(profile.defaultColorMode);
-          setDarkMode(profile.darkMode);
+          if (auth.currentUser?.uid === currentUser.uid) {
+            setColorMode(profile.defaultColorMode);
+            setDarkMode(profile.darkMode);
+          }
         } catch {
           // Offline / network error during profile sync — keep local preferences & projects intact
         }
@@ -341,12 +363,13 @@ function FizainScanWorkspace() {
     return () => unsub();
   }, []);
 
-  // Load & subscribe projects (authenticated user -> Firestore + local cache; signed out -> local 2h Projects)
+  // Load & subscribe projects (authenticated user -> immediate Firestore real-time stream + isolated local cache; signed out -> local 2h Projects)
   useEffect(() => {
     if (!authReady) return;
     let active = true;
 
     if (!user) {
+      setScans([]);
       setScansLoading(true);
       void ensureDraftsPromoted(LOCAL_PROJECTS_UID)
         .then(() => refreshLocalProjects(LOCAL_PROJECTS_UID))
@@ -358,46 +381,51 @@ function FizainScanWorkspace() {
       };
     }
 
+    const uid = user.uid;
+    setScans([]);
     setScansLoading(true);
-    let unsubFirestore: (() => void) | null = null;
+
+    // 1. Immediately attach Firestore real-time subscription so user's projects show right away after login
+    const unsubFirestore = subscribeUserScans(
+      uid,
+      (items) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
+        void mergeWithLocalFallback(uid, items);
+        setScansLoading(false);
+      },
+      (err) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
+        setScansLoading(false);
+        void refreshLocalProjects(uid);
+        setNotice('Network error — keeping your projects saved locally for 2 hours.');
+        if (err.message.includes('PERMISSION_DENIED')) {
+          setAuthError(err.message);
+        }
+      }
+    );
+
+    // 2. Immediately hydrate local cache for instant first paint & promote any per-user drafts / guest scans in background
+    void (async () => {
+      await refreshLocalProjects(uid);
+      if (!active || auth.currentUser?.uid !== uid) return;
+      await ensureDraftsPromoted(uid);
+      await claimLocalProjectsForUser(uid);
+      if (!active || auth.currentUser?.uid !== uid) return;
+      await refreshLocalProjects(uid);
+      void flushPendingSync(uid);
+    })();
+
     const onOnline = () => {
-      void flushPendingSync(user.uid);
+      if (auth.currentUser?.uid === uid) {
+        void flushPendingSync(uid);
+      }
     };
     window.addEventListener('online', onOnline);
-
-    void (async () => {
-      await ensureDraftsPromoted(user.uid);
-      await claimLocalProjectsForUser(user.uid);
-      if (!active) return;
-
-      await refreshLocalProjects(user.uid);
-      if (!active) return;
-
-      void flushPendingSync(user.uid);
-
-      unsubFirestore = subscribeUserScans(
-        user.uid,
-        (items) => {
-          if (!active) return;
-          void mergeWithLocalFallback(user.uid, items);
-          setScansLoading(false);
-        },
-        (err) => {
-          if (!active) return;
-          setScansLoading(false);
-          void refreshLocalProjects(user.uid);
-          setNotice('Network error — keeping your projects saved locally for 2 hours.');
-          if (err.message.includes('PERMISSION_DENIED')) {
-            setAuthError(err.message);
-          }
-        }
-      );
-    })();
 
     return () => {
       active = false;
       window.removeEventListener('online', onOnline);
-      if (unsubFirestore) unsubFirestore();
+      unsubFirestore();
     };
   }, [authReady, user, ensureDraftsPromoted, flushPendingSync, mergeWithLocalFallback, refreshLocalProjects]);
 
@@ -458,9 +486,12 @@ function FizainScanWorkspace() {
   };
 
   const openFreshCameraOptions = async () => {
-    const targetUid = user?.uid ?? LOCAL_PROJECTS_UID;
+    const targetUid = auth.currentUser?.uid ?? user?.uid ?? LOCAL_PROJECTS_UID;
     await ensureDraftsPromoted(targetUid);
-    await Promise.all([clearStudioDraft('nid'), clearStudioDraft('document')]);
+    await Promise.all([
+      clearStudioDraft('nid', targetUid),
+      clearStudioDraft('document', targetUid),
+    ]);
     setEditingJob(null);
     setScanType(null);
     setColorSelected(false);
@@ -496,7 +527,8 @@ function FizainScanWorkspace() {
   };
 
   const handleEditJob = (job: ScanJob) => {
-    void clearStudioDraft(job.scanType);
+    const targetUid = user?.uid ?? LOCAL_PROJECTS_UID;
+    void clearStudioDraft(job.scanType, targetUid);
     setEditingJob(job);
     setColorMode(job.colorMode);
     setColorSelected(true);
@@ -695,7 +727,7 @@ function FizainScanWorkspace() {
                   <button
                     type="button"
                     onClick={() => {
-                      void clearStudioDraft('nid').then(() => setScanType('nid'));
+                      void clearStudioDraft('nid', activeUid).then(() => setScanType('nid'));
                     }}
                     className="p-5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-2 cursor-pointer"
                   >
@@ -711,7 +743,7 @@ function FizainScanWorkspace() {
                   <button
                     type="button"
                     onClick={() => {
-                      void clearStudioDraft('document').then(() => setScanType('document'));
+                      void clearStudioDraft('document', activeUid).then(() => setScanType('document'));
                     }}
                     className="p-5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-2 cursor-pointer"
                   >
@@ -733,7 +765,7 @@ function FizainScanWorkspace() {
                     <button
                       type="button"
                       onClick={() => {
-                        void clearStudioDraft('nid').then(() => {
+                        void clearStudioDraft('nid', activeUid).then(() => {
                           setEditingJob(null);
                           setScanType('nid');
                         });
@@ -750,7 +782,7 @@ function FizainScanWorkspace() {
                     <button
                       type="button"
                       onClick={() => {
-                        void clearStudioDraft('document').then(() => {
+                        void clearStudioDraft('document', activeUid).then(() => {
                           setEditingJob(null);
                           setScanType('document');
                         });

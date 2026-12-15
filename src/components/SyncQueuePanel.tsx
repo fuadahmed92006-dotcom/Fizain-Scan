@@ -37,12 +37,16 @@ export function SyncQueuePanel({
   const [feedback, setFeedback] = useState<string | null>(null);
 
   useEffect(() => {
+    setFeedback(null);
+  }, [uid]);
+
+  useEffect(() => {
     const timer = window.setInterval(() => {
       const current = Date.now();
       setNowMs(current);
       // Clean up any project whose 2-hour TTL just elapsed
       for (const item of scans) {
-        if (item.expiresAtMs <= current) {
+        if (item.expiresAtMs <= current && item.ownerId === uid) {
           void deleteScanJob(uid, item.id)
             .then(() => onProjectsChanged?.())
             .catch(() => {});

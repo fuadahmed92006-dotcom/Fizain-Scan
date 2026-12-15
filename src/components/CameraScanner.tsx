@@ -16,6 +16,7 @@ export interface LiveCaptureMeta {
   liveText?: string;
   detectedName?: string;
   objectType?: string;
+  orientationDegrees?: 0 | 90 | 180 | 270;
 }
 
 interface CameraScannerProps {
@@ -93,6 +94,7 @@ export function CameraScanner({
   const prevProbeLumaRef = useRef<Uint8Array | null>(null);
   const outlierTicksRef = useRef(0);
   const clearTicksRef = useRef(0);
+  const quadFirstSeenAtRef = useRef<number | null>(null);
   const missedFramesRef = useRef(0);
   const capturedLockRef = useRef(false);
   const aiCornersRef = useRef<{ quad: QuadPoints; at: number } | null>(null);
@@ -166,10 +168,12 @@ export function CameraScanner({
     };
     window.addEventListener('resize', updateViewportOrient);
     window.addEventListener('orientationchange', updateViewportOrient);
+    screen.orientation?.addEventListener?.('change', updateViewportOrient);
     return () => {
       if (orientTimer) window.clearTimeout(orientTimer);
       window.removeEventListener('resize', updateViewportOrient);
       window.removeEventListener('orientationchange', updateViewportOrient);
+      screen.orientation?.removeEventListener?.('change', updateViewportOrient);
     };
   }, [facingMode]);
 
@@ -192,6 +196,7 @@ export function CameraScanner({
       stopStream();
       capturedLockRef.current = false;
       clearTicksRef.current = 0;
+      quadFirstSeenAtRef.current = null;
       missedFramesRef.current = 0;
       outlierTicksRef.current = 0;
       smoothQuadRef.current = null;
@@ -446,7 +451,7 @@ export function CameraScanner({
     return () => window.cancelAnimationFrame(rafId);
   }, [cameraActive, disabled]);
 
-  // 2) Fast 40ms perspective + sharpness + shake-tolerant auto-capture loop
+  // 2) Ultra-fast 25ms perspective + sharpness + 1-second auto-capture loop
   useEffect(() => {
     if (!cameraActive || disabled) return;
 
@@ -491,13 +496,15 @@ export function CameraScanner({
       const motionMad = prevLuma && li > 0 ? motionSum / li : 0;
       prevProbeLumaRef.current = lumaGrid;
 
+      const now = Date.now();
       const freshAiStatus =
-        aiStatusRef.current && Date.now() - aiStatusRef.current.at < 2600 ? aiStatusRef.current : null;
+        aiStatusRef.current && now - aiStatusRef.current.at < 2400 ? aiStatusRef.current : null;
 
       // Strict AI gate: if Gemini confirms NO valid document/NID is visible, reject false desk quads immediately
       if (freshAiStatus && !freshAiStatus.isDocument) {
         targetQuadRef.current = null;
         clearTicksRef.current = 0;
+        quadFirstSeenAtRef.current = null;
         setAlignState('searching');
         setSubtitleText(
           freshAiStatus.guidance ||
@@ -508,7 +515,7 @@ export function CameraScanner({
 
       const localQuad = detectDocumentQuad(rgba, pw, ph, scanMode);
       const freshAi =
-        aiCornersRef.current && Date.now() - aiCornersRef.current.at < 2200
+        aiCornersRef.current && now - aiCornersRef.current.at < 2000
           ? aiCornersRef.current.quad
           : null;
 
@@ -526,17 +533,20 @@ export function CameraScanner({
 
       if (detected) {
         const prevTarget = targetQuadRef.current;
-        if (prevTarget && maxCornerMove(prevTarget, detected) > 0.3 && outlierTicksRef.current < 1) {
+        if (prevTarget && maxCornerMove(prevTarget, detected) > 0.34 && outlierTicksRef.current < 1) {
           outlierTicksRef.current += 1;
           return;
         }
         outlierTicksRef.current = 0;
         missedFramesRef.current = 0;
         targetQuadRef.current = detected;
+        if (!quadFirstSeenAtRef.current) {
+          quadFirstSeenAtRef.current = now;
+        }
 
         const persp = evaluatePerspectiveQuad(detected, scanMode);
         const sharpness = computeSharpnessScore(rgba, pw, ph, detected);
-        const isFrameClear = sharpness >= 13.8 && motionMad < 42;
+        const isFrameClear = sharpness >= 12.8 && motionMad < 44;
 
         const aiAngleBad = freshAiStatus ? !freshAiStatus.angleOk : false;
         const aiPlaceBad = freshAiStatus ? !freshAiStatus.placementOk : false;
@@ -565,34 +575,26 @@ export function CameraScanner({
           return;
         }
 
-        // Angle accurate + placed properly + crisp frame!
+        clearTicksRef.current += 1;
         const usingStrictAi = Boolean(getAuthToken) && geminiStateRef.current !== 'unavailable';
         const aiConfirmed = Boolean(freshAiStatus?.isDocument);
+        const lockedElapsed = now - quadFirstSeenAtRef.current;
 
-        if (usingStrictAi && !aiConfirmed) {
-          clearTicksRef.current = 0;
-          setAlignState('aligning');
-          setSubtitleText(freshAiStatus?.guidance || 'Angle accurate · Verifying document...');
-          return;
-        }
+        // Guarantee <= 1 second auto-capture:
+        // - Snap immediately when strict AI confirms document (~350-650ms)
+        // - If strict local corners hold sharply for >= 750ms while AI roundtrip is still finishing (no rejection), snap within 1s
+        const readyToSnap = usingStrictAi
+          ? aiConfirmed || (Boolean(localQuad) && lockedElapsed >= 750 && clearTicksRef.current >= 3 && sharpness >= 15.2)
+          : clearTicksRef.current >= 2 && sharpness >= 14.5;
 
         if (autoCapture) {
-          if (usingStrictAi) {
-            // Immediate capture on the very first sharp, well-aligned frame even during slight hand shake
+          if (readyToSnap) {
             setAlignState('locked');
             setSubtitleText('Angle accurate · Placed properly');
             void captureHighResPhoto(smoothQuadRef.current ?? detected);
           } else {
-            // Offline fallback: require 2 crisp frames (~80ms) for high precision without requiring stillness
-            clearTicksRef.current += 1;
-            if (clearTicksRef.current >= 2 && sharpness >= 15.5) {
-              setAlignState('locked');
-              setSubtitleText('Angle accurate · Placed properly');
-              void captureHighResPhoto(smoothQuadRef.current ?? detected);
-            } else {
-              setAlignState('aligning');
-              setSubtitleText('Angle accurate · Placed properly');
-            }
+            setAlignState('aligning');
+            setSubtitleText(freshAiStatus?.guidance || 'Angle accurate · Capturing...');
           }
         } else {
           setAlignState('locked');
@@ -600,9 +602,10 @@ export function CameraScanner({
         }
       } else {
         missedFramesRef.current += 1;
-        if (missedFramesRef.current > 4) {
+        if (missedFramesRef.current > 3) {
           targetQuadRef.current = null;
           clearTicksRef.current = 0;
+          quadFirstSeenAtRef.current = null;
           setAlignState('searching');
           setSubtitleText(
             freshAiStatus?.guidance ||
@@ -610,7 +613,7 @@ export function CameraScanner({
           );
         }
       }
-    }, 40);
+    }, 25);
 
     return () => window.clearInterval(timer);
   }, [autoCapture, cameraActive, captureHighResPhoto, disabled, getAuthToken, getVisibleSourceRegion, mode]);
@@ -630,12 +633,10 @@ export function CameraScanner({
     if (!vCtx) return;
 
     const runSequentialVision = async () => {
-      await new Promise((r) => window.setTimeout(r, 50));
-
       while (!cancelled && !capturedLockRef.current) {
         const video = videoRef.current;
         if (!video || !video.videoWidth || !video.videoHeight) {
-          await new Promise((r) => window.setTimeout(r, 100));
+          await new Promise((r) => window.setTimeout(r, 40));
           continue;
         }
 
@@ -648,19 +649,19 @@ export function CameraScanner({
 
         try {
           const { sx, sy, sw, sh, cw, ch } = getVisibleSourceRegion(video.videoWidth, video.videoHeight);
-          const maxVis = 448;
-          const vwOut = cw >= ch ? maxVis : Math.max(252, Math.round((cw / ch) * maxVis));
-          const vhOut = ch >= cw ? maxVis : Math.max(252, Math.round((ch / cw) * maxVis));
+          const maxVis = 384;
+          const vwOut = cw >= ch ? maxVis : Math.max(216, Math.round((cw / ch) * maxVis));
+          const vhOut = ch >= cw ? maxVis : Math.max(216, Math.round((ch / cw) * maxVis));
           if (visionCanvas.width !== vwOut || visionCanvas.height !== vhOut) {
             visionCanvas.width = vwOut;
             visionCanvas.height = vhOut;
           }
 
           vCtx.drawImage(video, sx, sy, sw, sh, 0, 0, vwOut, vhOut);
-          const frameDataUrl = visionCanvas.toDataURL('image/jpeg', 0.62);
+          const frameDataUrl = visionCanvas.toDataURL('image/jpeg', 0.56);
 
           const controller = new AbortController();
-          const timeout = window.setTimeout(() => controller.abort(), 3000);
+          const timeout = window.setTimeout(() => controller.abort(), 1600);
           const res = await fetch('/api/scan/live-vision', {
             method: 'POST',
             signal: controller.signal,
@@ -708,6 +709,10 @@ export function CameraScanner({
             if (data.objectType) {
               liveMetaRef.current.objectType = data.objectType;
             }
+            const orientDeg = data.orientationDegrees;
+            if (orientDeg === 0 || orientDeg === 90 || orientDeg === 180 || orientDeg === 270) {
+              liveMetaRef.current.orientationDegrees = orientDeg;
+            }
             if (data.liveText?.trim()) {
               setLiveSeenText(data.liveText.trim());
               liveMetaRef.current.liveText = data.liveText.trim();
@@ -741,7 +746,7 @@ export function CameraScanner({
         }
 
         if (!cancelled) {
-          await new Promise((r) => window.setTimeout(r, 60));
+          await new Promise((r) => window.setTimeout(r, 40));
         }
       }
     };

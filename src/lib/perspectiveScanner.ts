@@ -470,11 +470,11 @@ export function evaluatePerspectiveQuad(
   mode: 'nid' | 'document' = 'document'
 ): PerspectiveAssessment {
   const area = quadArea(quad);
-  const minArea = mode === 'nid' ? 0.055 : 0.14;
-  const sizeOk = area >= minArea && area <= 0.94;
+  const minArea = mode === 'nid' ? 0.05 : 0.12;
+  const sizeOk = area >= minArea && area <= 0.95;
 
   const placementOk = quad.every(
-    (p) => p.x >= 0.015 && p.x <= 0.985 && p.y >= 0.015 && p.y <= 0.985
+    (p) => p.x >= 0.01 && p.x <= 0.99 && p.y >= 0.01 && p.y <= 0.99
   );
 
   // Measure side lengths and corner cosines for camera-angle flatness
@@ -505,8 +505,8 @@ export function evaluatePerspectiveQuad(
     if (c > maxCos) maxCos = c;
   }
 
-  // Cosine <= 0.42 corresponds to corners within ~65°-115°; symmetry >= 0.68 means camera isn't steeply tilted
-  const angleOk = maxCos <= 0.42 && widthSym >= 0.68 && heightSym >= 0.68;
+  // Cosine <= 0.46 corresponds to mild natural hand tilt that homography flattens cleanly
+  const angleOk = maxCos <= 0.46 && widthSym >= 0.64 && heightSym >= 0.64;
 
   if (!placementOk) {
     return {

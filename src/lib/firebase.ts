@@ -35,6 +35,7 @@ import {
   removeCachedScanLocally,
   removePendingSyncEntry,
   TWO_HOURS_MS,
+  upsertCachedScanLocally,
 } from './localDraftStore';
 
 const app = initializeApp(firebaseConfig);
@@ -126,34 +127,45 @@ export async function signOutUser(): Promise<void> {
   await signOut(auth);
 }
 
-export async function ensureUserProfile(
+const profileReadyPromises = new Map<string, Promise<UserProfile>>();
+
+export function ensureUserProfile(
   user: User,
   defaults: { defaultColorMode: ColorMode; darkMode: boolean }
 ): Promise<UserProfile> {
-  const userRef = doc(db, 'users', user.uid);
-  try {
-    const snap = await getDoc(userRef);
-    if (snap.exists()) {
-      return snap.data() as UserProfile;
+  const existing = profileReadyPromises.get(user.uid);
+  if (existing) return existing;
+
+  const task = (async (): Promise<UserProfile> => {
+    const userRef = doc(db, 'users', user.uid);
+    try {
+      const snap = await getDoc(userRef);
+      if (snap.exists()) {
+        return snap.data() as UserProfile;
+      }
+      const profilePayload = {
+        uid: user.uid,
+        displayName: (user.displayName || 'User').slice(0, 120),
+        email: (user.email || '').slice(0, 200),
+        defaultColorMode: defaults.defaultColorMode,
+        darkMode: defaults.darkMode,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      await setDoc(userRef, profilePayload);
+      return {
+        ...profilePayload,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+    } catch (error) {
+      profileReadyPromises.delete(user.uid);
+      handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}`);
     }
-    const profilePayload = {
-      uid: user.uid,
-      displayName: (user.displayName || 'User').slice(0, 120),
-      email: (user.email || '').slice(0, 200),
-      defaultColorMode: defaults.defaultColorMode,
-      darkMode: defaults.darkMode,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    await setDoc(userRef, profilePayload);
-    return {
-      ...profilePayload,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}`);
-  }
+  })();
+
+  profileReadyPromises.set(user.uid, task);
+  return task;
 }
 
 export async function updateUserPreferences(
@@ -190,6 +202,7 @@ export function subscribeUserScans(
       const active: ScanJob[] = [];
       for (const docSnap of snapshot.docs) {
         const data = docSnap.data() as ScanJob;
+        if (data.ownerId !== uid) continue;
         if (data.expiresAtMs <= now) {
           // Auto-delete expired 2-hour items quietly
           void deleteDoc(doc(db, path, docSnap.id)).catch(() => {});
@@ -293,10 +306,21 @@ export async function upsertProjectJob(
   pages?: Array<{ imageData: string; extractedText: string; language: string }>
 ): Promise<void> {
   if (!job.ownerId || job.ownerId === LOCAL_PROJECTS_UID) return;
+  const currentUser = auth.currentUser;
+  if (!currentUser || currentUser.uid !== job.ownerId) {
+    return;
+  }
+
+  // Ensure the owner profile document exists before writing scans/pages (required by Firestore rules)
+  await ensureUserProfile(currentUser, {
+    defaultColorMode: job.colorMode,
+    darkMode: false,
+  });
+
   const now = Date.now();
   const boundedJob: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
     ...job,
-    expiresAtMs: Math.max(now + 5000, Math.min(job.expiresAtMs, now + TWO_HOURS_MS)),
+    expiresAtMs: Math.max(now + 5000, Math.min(job.expiresAtMs, now + TWO_HOURS_MS - 10_000)),
   };
   const docRef = doc(db, `users/${boundedJob.ownerId}/scans`, boundedJob.id);
   const existingSnap = await getDoc(docRef);
@@ -306,13 +330,18 @@ export async function upsertProjectJob(
     if (pages && pages.length > 1) {
       await saveScanDocumentPages(boundedJob.ownerId, boundedJob.id, pages);
     }
+    await upsertCachedScanLocally(boundedJob.ownerId, boundedJob as ScanJob, pages);
     return;
   }
 
   const existingData = existingSnap.data() as Partial<ScanJob>;
-  if (boundedJob.scanType === 'nid' && !existingData.backImageData && boundedJob.backImageData) {
+  if (
+    boundedJob.scanType === 'nid' &&
+    (boundedJob.backImageData || '') !== (existingData.backImageData || '')
+  ) {
     await deleteDoc(docRef);
     await createScanJob(boundedJob);
+    await upsertCachedScanLocally(boundedJob.ownerId, boundedJob as ScanJob);
     return;
   }
 
@@ -333,6 +362,7 @@ export async function upsertProjectJob(
   if (pages) {
     await saveScanDocumentPages(boundedJob.ownerId, boundedJob.id, pages);
   }
+  await upsertCachedScanLocally(boundedJob.ownerId, boundedJob as ScanJob, pages);
 }
 
 export async function getScanDocumentPages(uid: string, scanId: string): Promise<ScanDocumentPage[]> {
