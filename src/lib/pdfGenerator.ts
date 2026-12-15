@@ -35,76 +35,34 @@ function sanitizeFilename(name: string): string {
       .trim()
       .replace(/[^a-zA-Z0-9_\-\s]/g, '')
       .replace(/\s+/g, '_')
-      .slice(0, 60) || 'PressDesk_A4'
+      .slice(0, 60) || 'Fizain_Scan_A4'
   );
 }
 
 /**
- * Generates an A4 PDF with Front & Back NID placed vertically side-by-side
- * with balanced print margins and clean alignment.
+ * Generates an A4 PDF with Front & Back NID placed vertically at the EXACT same size
+ * on pure white A4 paper with zero extra labels or text.
  */
 export async function generateNidA4Pdf(opts: NidPdfOptions): Promise<GeneratedPdfResult> {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageW = 210;
   const pageH = 297;
 
-  // Crisp white A4 sheet
   doc.setFillColor(255, 255, 255);
   doc.rect(0, 0, pageW, pageH, 'F');
 
-  const frontImg = await loadImageElement(opts.frontImageData);
-  const backImg = await loadImageElement(opts.backImageData);
-
-  // Target crisp ID presentation width (~108mm so both vertical cards fit comfortably with breathing room)
-  const targetMaxW = 112;
-  const targetMaxH = 84;
-
-  const fitBox = (img: HTMLImageElement) => {
-    const ratio = (img.naturalWidth || 856) / (img.naturalHeight || 540);
-    let w = targetMaxW;
-    let h = w / ratio;
-    if (h > targetMaxH) {
-      h = targetMaxH;
-      w = h * ratio;
-    }
-    return { w, h };
-  };
-
-  const frontBox = fitBox(frontImg);
-  const backBox = fitBox(backImg);
+  // Identical exact size for both Front and Back (ISO ID-1 proportional: 92mm x 58mm)
+  const cardW = 92;
+  const cardH = 58;
   const gapMm = 18;
-  const totalBlockH = frontBox.h + gapMm + backBox.h;
-  const startY = Math.max(26, (pageH - totalBlockH) / 2);
+  const totalH = cardH * 2 + gapMm;
 
-  // Front Card (Top)
-  const frontX = (pageW - frontBox.w) / 2;
-  const frontY = startY;
-  doc.setDrawColor(215, 220, 228);
-  doc.setLineWidth(0.3);
-  doc.rect(frontX - 0.5, frontY - 0.5, frontBox.w + 1, frontBox.h + 1);
-  doc.addImage(opts.frontImageData, 'JPEG', frontX, frontY, frontBox.w, frontBox.h);
+  const cardX = (pageW - cardW) / 2;
+  const frontY = (pageH - totalH) / 2 - 12;
+  const backY = frontY + cardH + gapMm;
 
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8);
-  doc.setTextColor(120, 128, 140);
-  doc.text('FRONT SIDE', pageW / 2, frontY - 3, { align: 'center' });
-
-  // Back Card (Vertically below Front)
-  const backX = (pageW - backBox.w) / 2;
-  const backY = frontY + frontBox.h + gapMm;
-  doc.rect(backX - 0.5, backY - 0.5, backBox.w + 1, backBox.h + 1);
-  doc.addImage(opts.backImageData, 'JPEG', backX, backY, backBox.w, backBox.h);
-  doc.text('BACK SIDE', pageW / 2, backY - 3, { align: 'center' });
-
-  // Subtle print reference footer
-  doc.setFontSize(7.5);
-  doc.setTextColor(150, 158, 170);
-  doc.text(
-    `A4 Photostat Sheet  |  ${opts.colorMode === 'bw' ? 'Black & White' : 'Color'}  |  Ref ${opts.pickupCode}`,
-    pageW / 2,
-    pageH - 10,
-    { align: 'center' }
-  );
+  doc.addImage(opts.frontImageData, 'JPEG', cardX, frontY, cardW, cardH);
+  doc.addImage(opts.backImageData, 'JPEG', cardX, backY, cardW, cardH);
 
   const blob = doc.output('blob');
   const dataUri = doc.output('datauristring');
@@ -118,7 +76,7 @@ export async function generateNidA4Pdf(opts: NidPdfOptions): Promise<GeneratedPd
 
 /**
  * Renders multilingual text onto high-DPI (200 DPI) A4 canvas pages so any script
- * (Bangla, Arabic, Hindi, English, CJK, etc.) exports faithfully to A4 PDF.
+ * exports faithfully to A4 PDF with zero extra watermarks.
  */
 function renderMultilingualTextToA4Canvases(
   text: string,
@@ -126,15 +84,13 @@ function renderMultilingualTextToA4Canvases(
   lineHeightMult: number,
   align: TextAlignMode
 ): string[] {
-  // 200 DPI A4: 210mm x 297mm -> 1654 x 2339 px
   const W = 1654;
   const H = 2339;
-  const marginX = 140; // ~17.8mm
+  const marginX = 140;
   const marginY = 140;
   const contentW = W - marginX * 2;
   const maxY = H - marginY;
 
-  // Convert pt to 200 DPI px (1pt = 1/72 in -> * 200/72 = 2.778)
   const fontPx = Math.round(fontSizePt * 2.78);
   const linePx = Math.round(fontPx * lineHeightMult);
 
@@ -165,7 +121,7 @@ function renderMultilingualTextToA4Canvases(
     if (!para.trim()) {
       cursorY += Math.round(linePx * 0.65);
       if (cursorY + linePx > maxY) {
-        pages.push(canvas.toDataURL('image/jpeg', 0.9));
+        pages.push(canvas.toDataURL('image/jpeg', 0.92));
         initPage();
         cursorY = marginY;
       }
@@ -185,7 +141,6 @@ function renderMultilingualTextToA4Canvases(
           wrappedLines.push(currentLine);
           currentLine = word;
         } else {
-          // Break ultra-long token
           let chunk = '';
           for (const ch of word) {
             if (ctx.measureText(chunk + ch).width > contentW) {
@@ -203,7 +158,7 @@ function renderMultilingualTextToA4Canvases(
 
     for (let idx = 0; idx < wrappedLines.length; idx++) {
       if (cursorY + linePx > maxY) {
-        pages.push(canvas.toDataURL('image/jpeg', 0.9));
+        pages.push(canvas.toDataURL('image/jpeg', 0.92));
         initPage();
         cursorY = marginY;
       }
@@ -229,10 +184,13 @@ function renderMultilingualTextToA4Canvases(
     }
   }
 
-  pages.push(canvas.toDataURL('image/jpeg', 0.9));
+  pages.push(canvas.toDataURL('image/jpeg', 0.92));
   return pages;
 }
 
+/**
+ * Generates clean A4 PDF for documents with zero extra labels or footers.
+ */
 export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<GeneratedPdfResult> {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageW = 210;
@@ -247,8 +205,8 @@ export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<G
 
     const img = await loadImageElement(opts.imageData);
     const ratio = (img.naturalWidth || 1000) / (img.naturalHeight || 1414);
-    const maxW = pageW - 16; // 8mm print margin
-    const maxH = pageH - 22;
+    const maxW = pageW - 14;
+    const maxH = pageH - 14;
     let drawW = maxW;
     let drawH = drawW / ratio;
     if (drawH > maxH) {
@@ -258,16 +216,6 @@ export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<G
     const x = (pageW - drawW) / 2;
     const y = (pageH - drawH) / 2;
     doc.addImage(opts.imageData, 'JPEG', x, y, drawW, drawH);
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.5);
-    doc.setTextColor(150, 158, 170);
-    doc.text(
-      `${opts.colorMode === 'bw' ? 'Black & White' : 'Color'} Scan  |  Ref ${opts.pickupCode}`,
-      pageW / 2,
-      pageH - 6,
-      { align: 'center' }
-    );
   };
 
   const addTextPages = () => {

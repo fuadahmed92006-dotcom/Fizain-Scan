@@ -29,53 +29,156 @@ export interface EnhanceOptions {
   rotationDegrees?: number;
   colorMode: ColorMode;
   scanType: ScanType;
-  contrast?: number; // 0.8 to 1.8
-  brightness?: number; // -40 to +50
+  contrast?: number;
+  brightness?: number;
   maxDimension?: number;
   maxDataUrlBytes?: number;
 }
 
 /**
- * Crops, levels, removes uneven background shading, boosts text legibility,
- * and applies Color or Black & White photostat enhancement.
+ * Fast O(N) local max/percentile background surface estimator on a downsampled grid.
+ * Eliminates uneven desk shadows and paper tint so paper background turns pure white.
+ */
+function buildIlluminationMap(
+  data: Uint8ClampedArray,
+  w: number,
+  h: number
+): Float32Array {
+  const ds = 8; // 8x downsample for < 8ms execution
+  const gw = Math.max(8, Math.ceil(w / ds));
+  const gh = Math.max(8, Math.ceil(h / ds));
+  const grid = new Float32Array(gw * gh);
+
+  for (let gy = 0; gy < gh; gy++) {
+    const sy = Math.min(h - 1, gy * ds);
+    for (let gx = 0; gx < gw; gx++) {
+      const sx = Math.min(w - 1, gx * ds);
+      const idx = (sy * w + sx) * 4;
+      const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+      grid[gy * gw + gx] = lum;
+    }
+  }
+
+  // Local max dilation pass (radius 5 grid cells = ~40px) picks paper brightness over dark ink
+  const rad = 5;
+  const dilated = new Float32Array(gw * gh);
+  for (let gy = 0; gy < gh; gy++) {
+    for (let gx = 0; gx < gw; gx++) {
+      let maxVal = 0;
+      const y0 = Math.max(0, gy - rad);
+      const y1 = Math.min(gh - 1, gy + rad);
+      const x0 = Math.max(0, gx - rad);
+      const x1 = Math.min(gw - 1, gx + rad);
+      for (let yy = y0; yy <= y1; yy++) {
+        const row = yy * gw;
+        for (let xx = x0; xx <= x1; xx++) {
+          const v = grid[row + xx];
+          if (v > maxVal) maxVal = v;
+        }
+      }
+      dilated[gy * gw + gx] = Math.max(95, maxVal);
+    }
+  }
+
+  // Smooth box average pass on dilated map so transitions have zero halos
+  const smoothed = new Float32Array(gw * gh);
+  const sRad = 3;
+  for (let gy = 0; gy < gh; gy++) {
+    for (let gx = 0; gx < gw; gx++) {
+      let sum = 0;
+      let count = 0;
+      const y0 = Math.max(0, gy - sRad);
+      const y1 = Math.min(gh - 1, gy + sRad);
+      const x0 = Math.max(0, gx - sRad);
+      const x1 = Math.min(gw - 1, gx + sRad);
+      for (let yy = y0; yy <= y1; yy++) {
+        const row = yy * gw;
+        for (let xx = x0; xx <= x1; xx++) {
+          sum += dilated[row + xx];
+          count++;
+        }
+      }
+      smoothed[gy * gw + gx] = sum / count;
+    }
+  }
+
+  // Bilinearly upsample back to full width x height
+  const full = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const fy = (y / h) * (gh - 1);
+    const y0 = Math.floor(fy);
+    const y1 = Math.min(gh - 1, y0 + 1);
+    const wy = fy - y0;
+    for (let x = 0; x < w; x++) {
+      const fx = (x / w) * (gw - 1);
+      const x0 = Math.floor(fx);
+      const x1 = Math.min(gw - 1, x0 + 1);
+      const wx = fx - x0;
+
+      const v00 = smoothed[y0 * gw + x0];
+      const v10 = smoothed[y0 * gw + x1];
+      const v01 = smoothed[y1 * gw + x0];
+      const v11 = smoothed[y1 * gw + x1];
+
+      const top = v00 + (v10 - v00) * wx;
+      const bot = v01 + (v11 - v01) * wx;
+      full[y * w + x] = top + (bot - top) * wy;
+    }
+  }
+  return full;
+}
+
+/**
+ * Unsharp-mask sharpening pass for crisp small text, portraits, and barcodes.
+ */
+function applySharpen(data: Uint8ClampedArray, w: number, h: number, amount = 0.42): void {
+  const copy = new Uint8ClampedArray(data);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const i = (y * w + x) * 4;
+      const top = ((y - 1) * w + x) * 4;
+      const bot = ((y + 1) * w + x) * 4;
+      const lft = (y * w + (x - 1)) * 4;
+      const rgt = (y * w + (x + 1)) * 4;
+
+      for (let c = 0; c < 3; c++) {
+        const center = copy[i + c];
+        const avg = (copy[top + c] + copy[bot + c] + copy[lft + c] + copy[rgt + c]) * 0.25;
+        const val = center + (center - avg) * amount;
+        data[i + c] = val < 0 ? 0 : val > 255 ? 255 : val;
+      }
+    }
+  }
+}
+
+/**
+ * Crops, levels, removes uneven background/shadows to pure white, sharpens text/barcodes,
+ * and enforces exact uniform ID-1 dimensions for NID cards.
  */
 export async function processAndEnhanceScan(sourceDataUrl: string, options: EnhanceOptions): Promise<string> {
   const img = await loadImageElement(sourceDataUrl);
   const srcW = img.naturalWidth || img.width;
   const srcH = img.naturalHeight || img.height;
 
-  // Step 1: Level rotation if detected
-  const rotRad = ((options.rotationDegrees ?? 0) * Math.PI) / 180;
-  const leveledCanvas = document.createElement('canvas');
-  leveledCanvas.width = srcW;
-  leveledCanvas.height = srcH;
-  const leveledCtx = leveledCanvas.getContext('2d');
-  if (!leveledCtx) throw new Error('Canvas 2D context unavailable.');
+  const box = options.boundingBox ?? { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 };
+  const cropX = Math.max(0, Math.round((box.xmin / 1000) * srcW));
+  const cropY = Math.max(0, Math.round((box.ymin / 1000) * srcH));
+  const cropW = Math.max(64, Math.min(srcW - cropX, Math.round(((box.xmax - box.xmin) / 1000) * srcW)));
+  const cropH = Math.max(64, Math.min(srcH - cropY, Math.round(((box.ymax - box.ymin) / 1000) * srcH)));
 
-  leveledCtx.fillStyle = '#ffffff';
-  leveledCtx.fillRect(0, 0, srcW, srcH);
-  leveledCtx.translate(srcW / 2, srcH / 2);
-  leveledCtx.rotate(rotRad);
-  leveledCtx.drawImage(img, -srcW / 2, -srcH / 2, srcW, srcH);
+  let outW: number;
+  let outH: number;
 
-  // Step 2: Crop to bounding box with slight safety margin
-  const box = options.boundingBox ?? { ymin: 20, xmin: 20, ymax: 980, xmax: 980 };
-  const padY = Math.round((box.ymax - box.ymin) * 0.02);
-  const padX = Math.round((box.xmax - box.xmin) * 0.02);
-  const ymin = Math.max(0, box.ymin - padY);
-  const xmin = Math.max(0, box.xmin - padX);
-  const ymax = Math.min(1000, box.ymax + padY);
-  const xmax = Math.min(1000, box.xmax + padX);
-
-  const cropX = Math.round((xmin / 1000) * srcW);
-  const cropY = Math.round((ymin / 1000) * srcH);
-  const cropW = Math.max(64, Math.round(((xmax - xmin) / 1000) * srcW));
-  const cropH = Math.max(64, Math.round(((ymax - ymin) / 1000) * srcH));
-
-  const maxDim = options.maxDimension ?? (options.scanType === 'nid' ? 1050 : 1280);
-  const scale = Math.min(1, maxDim / Math.max(cropW, cropH));
-  const outW = Math.max(64, Math.round(cropW * scale));
-  const outH = Math.max(64, Math.round(cropH * scale));
+  if (options.scanType === 'nid') {
+    // Enforce exact identical ISO ID-1 dimensions (1.586:1) for both Front and Back
+    outW = 1260;
+    outH = 795;
+  } else {
+    const maxDim = options.maxDimension ?? 1500;
+    const scale = Math.min(1, maxDim / Math.max(cropW, cropH));
+    outW = Math.max(64, Math.round(cropW * scale));
+    outH = Math.max(64, Math.round(cropH * scale));
+  }
 
   const outCanvas = document.createElement('canvas');
   outCanvas.width = outW;
@@ -83,85 +186,106 @@ export async function processAndEnhanceScan(sourceDataUrl: string, options: Enha
   const ctx = outCanvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Canvas 2D context unavailable.');
 
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, outW, outH);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(leveledCanvas, cropX, cropY, cropW, cropH, 0, 0, outW, outH);
 
-  // Step 3: Photostat enhancement (background white-lift + contrast + B&W or Color)
+  const rotRad = ((options.rotationDegrees ?? 0) * Math.PI) / 180;
+  if (Math.abs(rotRad) > 0.002) {
+    ctx.save();
+    ctx.translate(outW / 2, outH / 2);
+    ctx.rotate(rotRad);
+    ctx.drawImage(img, cropX, cropY, cropW, cropH, -outW / 2, -outH / 2, outW, outH);
+    ctx.restore();
+  } else {
+    ctx.drawImage(img, cropX, cropY, cropW, cropH, 0, 0, outW, outH);
+  }
+
+  // Illumination normalization + pure white background removal
   const imageData = ctx.getImageData(0, 0, outW, outH);
   const data = imageData.data;
+  const illum = buildIlluminationMap(data, outW, outH);
 
-  // Estimate paper white percentile using a fast stride sample
-  const lumSamples: number[] = [];
-  const stride = Math.max(4, Math.floor((data.length / 4) / 2500)) * 4;
-  for (let i = 0; i < data.length; i += stride) {
-    const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-    lumSamples.push(lum);
-  }
-  lumSamples.sort((a, b) => a - b);
-  const blackFloor = lumSamples[Math.floor(lumSamples.length * 0.04)] ?? 15;
-  const whitePoint = Math.max(150, lumSamples[Math.floor(lumSamples.length * 0.92)] ?? 235);
+  const contrast = options.contrast ?? (options.scanType === 'document' ? 1.38 : 1.18);
+  const brightness = options.brightness ?? (options.scanType === 'document' ? 12 : 6);
 
-  const contrast = options.contrast ?? (options.scanType === 'document' ? 1.32 : 1.18);
-  const brightness = options.brightness ?? (options.scanType === 'document' ? 14 : 8);
-  const range = Math.max(60, whitePoint - blackFloor);
+  for (let p = 0; p < outW * outH; p++) {
+    const i = p * 4;
+    const localWhite = illum[p];
+    const gain = 255 / localWhite;
 
-  for (let i = 0; i < data.length; i += 4) {
-    const r = data[i];
-    const g = data[i + 1];
-    const b = data[i + 2];
+    // Normalize paper illumination so shadows vanish cleanly
+    let r = Math.min(255, data[i] * gain);
+    let g = Math.min(255, data[i + 1] * gain);
+    let b = Math.min(255, data[i + 2] * gain);
 
     if (options.colorMode === 'bw') {
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      // Normalize against detected paper background
-      let norm = ((lum - blackFloor) / range) * 255;
-      // S-curve + contrast boost for crisp ink & clean white paper
-      norm = (norm - 128) * contrast + 128 + brightness;
+      let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      lum = (lum - 128) * contrast + 128 + brightness;
       if (options.scanType === 'document') {
-        if (norm > 205) norm = 255;
-        else if (norm < 58) norm = Math.max(0, norm * 0.72);
+        // Pure white paper background, crisp dark ink
+        if (lum > 192) lum = 255;
+        else if (lum < 75) lum = Math.max(0, lum * 0.65);
+      } else {
+        if (lum > 224) lum = 255;
       }
-      const clamped = Math.max(0, Math.min(255, Math.round(norm)));
-      data[i] = clamped;
-      data[i + 1] = clamped;
-      data[i + 2] = clamped;
+      const c = lum < 0 ? 0 : lum > 255 ? 255 : Math.round(lum);
+      data[i] = c;
+      data[i + 1] = c;
+      data[i + 2] = c;
     } else {
-      // Color mode: lift paper background toward clean white while preserving ink & photo saturation
-      const nr = ((r - blackFloor * 0.7) / (whitePoint - blackFloor * 0.7)) * 255;
-      const ng = ((g - blackFloor * 0.7) / (whitePoint - blackFloor * 0.7)) * 255;
-      const nb = ((b - blackFloor * 0.7) / (whitePoint - blackFloor * 0.7)) * 255;
+      // Color mode: remove gray paper cast while keeping vivid text, seals & photos
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
 
-      const er = (nr - 128) * contrast + 128 + brightness;
-      const eg = (ng - 128) * contrast + 128 + brightness;
-      const eb = (nb - 128) * contrast + 128 + brightness;
-
-      data[i] = Math.max(0, Math.min(255, Math.round(er)));
-      data[i + 1] = Math.max(0, Math.min(255, Math.round(eg)));
-      data[i + 2] = Math.max(0, Math.min(255, Math.round(eb)));
+      if (options.scanType === 'document' && lum > 196 && sat < 28) {
+        data[i] = 255;
+        data[i + 1] = 255;
+        data[i + 2] = 255;
+      } else {
+        r = (r - 128) * contrast + 128 + brightness;
+        g = (g - 128) * contrast + 128 + brightness;
+        b = (b - 128) * contrast + 128 + brightness;
+        if (options.scanType === 'nid' && lum > 228 && sat < 22) {
+          r = 255;
+          g = 255;
+          b = 255;
+        }
+        data[i] = r < 0 ? 0 : r > 255 ? 255 : Math.round(r);
+        data[i + 1] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
+        data[i + 2] = b < 0 ? 0 : b > 255 ? 255 : Math.round(b);
+      }
     }
   }
 
+  applySharpen(data, outW, outH, options.scanType === 'nid' ? 0.45 : 0.35);
   ctx.putImageData(imageData, 0, 0);
 
-  // Step 4: Compress within Firestore field budget (default 310KB)
-  const maxBytes = options.maxDataUrlBytes ?? 310_000;
-  let quality = 0.86;
+  // Add a clean 1px framing hairline on NID cards like physical photostat output
+  if (options.scanType === 'nid') {
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(1, 1, outW - 2, outH - 2);
+  }
+
+  const maxBytes = options.maxDataUrlBytes ?? 335_000;
+  let quality = 0.9;
   let result = outCanvas.toDataURL('image/jpeg', quality);
-  while (result.length > maxBytes && quality > 0.45) {
-    quality -= 0.08;
+  while (result.length > maxBytes && quality > 0.52) {
+    quality -= 0.06;
     result = outCanvas.toDataURL('image/jpeg', quality);
   }
 
-  // If still slightly above budget, downscale gently
   if (result.length > maxBytes) {
     const downCanvas = document.createElement('canvas');
-    const ratio = Math.sqrt(maxBytes / result.length) * 0.92;
-    downCanvas.width = Math.max(320, Math.round(outW * ratio));
-    downCanvas.height = Math.max(240, Math.round(outH * ratio));
+    const ratio = Math.sqrt(maxBytes / result.length) * 0.93;
+    downCanvas.width = Math.max(480, Math.round(outW * ratio));
+    downCanvas.height = Math.max(320, Math.round(outH * ratio));
     const downCtx = downCanvas.getContext('2d');
     if (downCtx) {
       downCtx.drawImage(outCanvas, 0, 0, downCanvas.width, downCanvas.height);
-      result = downCanvas.toDataURL('image/jpeg', 0.72);
+      result = downCanvas.toDataURL('image/jpeg', 0.78);
     }
   }
 

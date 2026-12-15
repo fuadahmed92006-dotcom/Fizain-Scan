@@ -56,22 +56,22 @@ export function DocumentStudio({
 }: DocumentStudioProps) {
   const [rawImage, setRawImage] = useState<string | null>(null);
   const [enhancedImage, setEnhancedImage] = useState<string | null>(null);
-  const [boundingBox, setBoundingBox] = useState<BoundingBox>({ ymin: 20, xmin: 20, ymax: 980, xmax: 980 });
+  const [boundingBox, setBoundingBox] = useState<BoundingBox>({ ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 });
 
   const [title, setTitle] = useState('Scanned Document');
   const [language, setLanguage] = useState('Auto-detected');
   const [extractedText, setExtractedText] = useState('');
-  const [exportMode, setExportMode] = useState<ExportMode>('both');
+  const [exportMode, setExportMode] = useState<ExportMode>('image');
   const [fontSize, setFontSize] = useState(12);
   const [lineHeight, setLineHeight] = useState(1.5);
   const [textAlign, setTextAlign] = useState<TextAlignMode>('left');
   const [copies, setCopies] = useState(1);
 
-  const [contrast, setContrast] = useState(1.32);
-  const [brightness, setBrightness] = useState(14);
+  const [contrast, setContrast] = useState(1.38);
+  const [brightness, setBrightness] = useState(12);
   const [previewTab, setPreviewTab] = useState<'scan' | 'text'>('scan');
 
-  const [analyzing, setAnalyzing] = useState(false);
+  const [extractingText, setExtractingText] = useState(false);
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -94,7 +94,7 @@ export function DocumentStudio({
       setCopies(editingJob.copies);
       setPickupCode(editingJob.pickupCode);
       setSavedId(editingJob.id);
-      setStatusMessage('Loaded synced document for editing.');
+      setStatusMessage('Loaded synced document.');
     }
   }, [editingJob]);
 
@@ -119,68 +119,68 @@ export function DocumentStudio({
     };
   }, [rawImage, boundingBox, colorMode, contrast, brightness]);
 
-  const handleCaptureDocument = async (dataUrl: string) => {
+  const handleCaptureDocument = async (dataUrl: string, fromGuideCrop: boolean) => {
     setRawImage(dataUrl);
-    setAnalyzing(true);
     setErrorMessage(null);
-    setStatusMessage('Cleaning paper background and reading exact text...');
+    const fullBox: BoundingBox = { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 };
+    setBoundingBox(fullBox);
 
     try {
-      let nextBox: BoundingBox = { ymin: 20, xmin: 20, ymax: 980, xmax: 980 };
-
-      if (user) {
-        try {
-          const token = await user.getIdToken();
-          const mimeMatch = dataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
-          const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
-
-          const res = await fetch('/api/scan/extract-document', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({ imageBase64: dataUrl, mimeType }),
-          });
-
-          const contentType = res.headers.get('content-type') || '';
-          if (res.ok && contentType.includes('application/json')) {
-            const data = (await res.json()) as DocumentExtractResponse;
-            nextBox = data.boundingBox;
-            setBoundingBox(nextBox);
-            setLanguage(data.detectedLanguage || 'Auto-detected');
-            setTitle(data.suggestedTitle || 'Scanned Document');
-            setExtractedText(data.extractedText || '');
-            setStatusMessage(
-              `Detected ${data.detectedLanguage}. Review or edit the verbatim text and formatting before exporting.`
-            );
-          } else {
-            const errData = contentType.includes('application/json')
-              ? ((await res.json().catch(() => ({}))) as { error?: string })
-              : {};
-            setStatusMessage(
-              errData.error || 'Enhanced scan ready. Type or edit text below if you want a typeset page too.'
-            );
-          }
-        } catch {
-          setStatusMessage('Enhanced scan ready. Type or edit text below before exporting.');
-        }
-      } else {
-        setStatusMessage('Enhanced scan ready. Sign in with Google to extract text automatically and sync across devices.');
-      }
-
+      // Instant local background removal & sharpening (< 250ms)
       const enhanced = await processAndEnhanceScan(dataUrl, {
-        boundingBox: nextBox,
+        boundingBox: fullBox,
         colorMode,
         scanType: 'document',
         contrast,
         brightness,
       });
       setEnhancedImage(enhanced);
+      setStatusMessage('Background removed & document enhanced.');
+
+      // Non-blocking background text extraction so user never waits for preview/export
+      if (user) {
+        setExtractingText(true);
+        void (async () => {
+          try {
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), 7000);
+            const token = await user.getIdToken();
+            const mimeMatch = dataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
+            const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+
+            const res = await fetch('/api/scan/extract-document', {
+              method: 'POST',
+              signal: controller.signal,
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ imageBase64: dataUrl, mimeType }),
+            });
+            window.clearTimeout(timer);
+
+            const contentType = res.headers.get('content-type') || '';
+            if (res.ok && contentType.includes('application/json')) {
+              const data = (await res.json()) as DocumentExtractResponse;
+              if (!fromGuideCrop && data.boundingBox) {
+                setBoundingBox(data.boundingBox);
+              }
+              setLanguage(data.detectedLanguage || 'Auto-detected');
+              if (data.suggestedTitle) setTitle(data.suggestedTitle);
+              if (data.extractedText) {
+                setExtractedText(data.extractedText);
+                setStatusMessage(`Ready · Text extracted verbatim (${data.detectedLanguage}).`);
+              }
+            }
+          } catch {
+            // Instant local enhanced image remains ready
+          } finally {
+            setExtractingText(false);
+          }
+        })();
+      }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to process document.');
-    } finally {
-      setAnalyzing(false);
     }
   };
 
@@ -341,7 +341,7 @@ export function DocumentStudio({
         <CameraScanner
           mode="document"
           label="Scan Plain Paper or Printed Document"
-          onCapture={(url) => void handleCaptureDocument(url)}
+          onCapture={(url, fromGuide) => void handleCaptureDocument(url, fromGuide)}
         />
       </div>
     );
@@ -356,7 +356,7 @@ export function DocumentStudio({
               A4 Page Preview
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {language} · {colorMode === 'bw' ? 'Black & White' : 'Full Color'} · Ref {pickupCode}
+              {colorMode === 'bw' ? 'Black & White' : 'Full Color'} · Pure White Background
             </p>
           </div>
 
@@ -386,46 +386,34 @@ export function DocumentStudio({
           </div>
         </div>
 
-        {analyzing ? (
-          <div className="aspect-[210/297] max-h-[540px] mx-auto bg-slate-100 dark:bg-slate-950 rounded-xl flex flex-col items-center justify-center p-8 text-center gap-3">
-            <Loader2 className="w-7 h-7 animate-spin text-blue-600" />
-            <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Cleaning background & extracting text...
-            </p>
-            <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs">
-              Preserving original words in any language without changing the text.
-            </p>
-          </div>
-        ) : (
-          <div className="bg-slate-100 dark:bg-slate-950 rounded-xl p-4 sm:p-5 flex justify-center">
-            {previewTab === 'scan' ? (
-              <div className="w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 p-4 flex items-center justify-center overflow-hidden">
-                {enhancedImage ? (
-                  <img
-                    src={enhancedImage}
-                    alt="Enhanced scanned document"
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-contain"
-                  />
-                ) : (
-                  <FileText className="w-10 h-10 text-slate-300" />
-                )}
-              </div>
-            ) : (
-              <div
-                dir="auto"
-                className="w-full max-w-[380px] aspect-[210/297] bg-white text-slate-900 rounded-md shadow-sm border border-slate-200 p-6 overflow-y-auto whitespace-pre-wrap"
-                style={{
-                  fontSize: `${Math.max(9, Math.round(fontSize * 0.85))}px`,
-                  lineHeight,
-                  textAlign,
-                }}
-              >
-                {extractedText || 'No text detected yet. Type or paste text in the editor.'}
-              </div>
-            )}
-          </div>
-        )}
+        <div className="bg-slate-100 dark:bg-slate-950 rounded-xl p-4 sm:p-5 flex justify-center">
+          {previewTab === 'scan' ? (
+            <div className="w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 p-4 flex items-center justify-center overflow-hidden">
+              {enhancedImage ? (
+                <img
+                  src={enhancedImage}
+                  alt="Enhanced scanned document"
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-contain"
+                />
+              ) : (
+                <FileText className="w-10 h-10 text-slate-300" />
+              )}
+            </div>
+          ) : (
+            <div
+              dir="auto"
+              className="w-full max-w-[380px] aspect-[210/297] bg-white text-slate-900 rounded-md shadow-sm border border-slate-200 p-6 overflow-y-auto whitespace-pre-wrap"
+              style={{
+                fontSize: `${Math.max(9, Math.round(fontSize * 0.85))}px`,
+                lineHeight,
+                textAlign,
+              }}
+            >
+              {extractedText || (extractingText ? 'Reading text...' : 'Type or paste text in the editor.')}
+            </div>
+          )}
+        </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-200 dark:border-slate-800">
           <div className="space-y-1">
@@ -439,7 +427,7 @@ export function DocumentStudio({
             <input
               type="range"
               min={0.95}
-              max={1.8}
+              max={1.85}
               step={0.05}
               value={contrast}
               onChange={(e) => setContrast(Number(e.target.value))}
@@ -469,10 +457,10 @@ export function DocumentStudio({
         <div className="flex items-center justify-between">
           <div>
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Review Text & Formatting Before Export
+              Text & Formatting Before Export
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Extracted verbatim in {language}. Edit any text or layout below.
+              {extractingText ? 'Reading text in background...' : `${language} · Ready to export`}
             </p>
           </div>
 
@@ -557,11 +545,11 @@ export function DocumentStudio({
           <textarea
             id="doc-text-editor"
             dir="auto"
-            rows={9}
+            rows={8}
             maxLength={25000}
             value={extractedText}
             onChange={(e) => setExtractedText(e.target.value)}
-            placeholder="Captured text will appear here verbatim so you can verify or adjust anything before generating the final A4 PDF..."
+            placeholder="Text appears here verbatim so you can edit text or formatting if exporting a typeset page..."
             className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600 leading-relaxed resize-y"
           />
         </div>
@@ -576,9 +564,9 @@ export function DocumentStudio({
               onChange={(e) => setExportMode(e.target.value as ExportMode)}
               className="w-full px-2.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600 cursor-pointer"
             >
+              <option value="image">Enhanced Scan (A4)</option>
+              <option value="text">Editable Text (A4)</option>
               <option value="both">Scan + Editable Text</option>
-              <option value="image">Enhanced Scan Only</option>
-              <option value="text">Editable Text Only</option>
             </select>
           </div>
 
@@ -674,7 +662,7 @@ export function DocumentStudio({
         <div className="space-y-2.5 pt-2">
           <button
             type="button"
-            disabled={!enhancedImage || analyzing || saving}
+            disabled={!enhancedImage || saving}
             onClick={() => void handleSaveToCloud()}
             className="w-full min-h-[44px] px-4 py-2.5 text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
@@ -697,7 +685,7 @@ export function DocumentStudio({
           <div className="grid grid-cols-2 gap-2.5">
             <button
               type="button"
-              disabled={!enhancedImage || analyzing || exporting}
+              disabled={!enhancedImage || exporting}
               onClick={() => void handleDownloadPdf()}
               className="min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 transition-opacity inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -707,7 +695,7 @@ export function DocumentStudio({
 
             <button
               type="button"
-              disabled={!enhancedImage || analyzing || exporting}
+              disabled={!enhancedImage || exporting}
               onClick={() => void handleSharePdf()}
               className="min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >

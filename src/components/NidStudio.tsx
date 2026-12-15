@@ -22,7 +22,6 @@ interface CapturedSide {
   enhanced: string;
   box: BoundingBox;
   rotation: number;
-  note: string;
 }
 
 function makePickupCode(): string {
@@ -45,13 +44,12 @@ export function NidStudio({
 }: NidStudioProps) {
   const [title, setTitle] = useState('National ID Card');
   const [copies, setCopies] = useState(1);
-  const [contrast, setContrast] = useState(1.22);
-  const [brightness, setBrightness] = useState(10);
+  const [contrast, setContrast] = useState(1.2);
+  const [brightness, setBrightness] = useState(6);
 
   const [front, setFront] = useState<CapturedSide | null>(null);
   const [back, setBack] = useState<CapturedSide | null>(null);
   const [activeCapture, setActiveCapture] = useState<'front' | 'back' | null>('front');
-  const [analyzingSide, setAnalyzingSide] = useState<'front' | 'back' | null>(null);
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -70,14 +68,12 @@ export function NidStudio({
         enhanced: editingJob.frontImageData,
         box: { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
         rotation: 0,
-        note: 'Loaded from synced queue.',
       });
       setBack({
         raw: editingJob.backImageData,
         enhanced: editingJob.backImageData,
         box: { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
         rotation: 0,
-        note: 'Loaded from synced queue.',
       });
       setActiveCapture(null);
       setStatusMessage('Loaded synced NID sheet.');
@@ -122,66 +118,80 @@ export function NidStudio({
     };
   }, [colorMode, contrast, brightness, front?.raw, back?.raw]);
 
-  const handleCaptureSide = async (side: 'front' | 'back', rawDataUrl: string) => {
-    setAnalyzingSide(side);
+  const handleCaptureSide = async (side: 'front' | 'back', rawDataUrl: string, fromGuideCrop: boolean) => {
     setErrorMessage(null);
-    setStatusMessage(`Auto-cropping and aligning ${side} side...`);
+    const fullBox: BoundingBox = { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 };
 
     try {
-      let box: BoundingBox = { ymin: 80, xmin: 60, ymax: 920, xmax: 940 };
-      let rotation = 0;
-      let note = 'Standard framing applied.';
-
-      if (user) {
-        try {
-          const token = await user.getIdToken();
-          const mimeMatch = rawDataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
-          const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
-
-          const res = await fetch('/api/scan/analyze-nid', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({ imageBase64: rawDataUrl, mimeType, side }),
-          });
-
-          const contentType = res.headers.get('content-type') || '';
-          if (res.ok && contentType.includes('application/json')) {
-            const data = (await res.json()) as NidAnalyzeResponse;
-            box = data.boundingBox;
-            rotation = data.rotationDegrees;
-            note = data.qualityNote;
-          }
-        } catch {
-          // Graceful fallback to standard crop when API is unavailable
-        }
-      }
-
+      // Instant local photostat enhancement (< 250ms)
       const enhanced = await processAndEnhanceScan(rawDataUrl, {
-        boundingBox: box,
-        rotationDegrees: rotation,
+        boundingBox: fullBox,
+        rotationDegrees: 0,
         colorMode,
         scanType: 'nid',
         contrast,
         brightness,
       });
 
-      const sideData: CapturedSide = { raw: rawDataUrl, enhanced, box, rotation, note };
+      const sideData: CapturedSide = { raw: rawDataUrl, enhanced, box: fullBox, rotation: 0 };
       if (side === 'front') {
         setFront(sideData);
         setActiveCapture(back ? null : 'back');
-        setStatusMessage(`Front side enhanced. ${back ? 'Ready for A4 export.' : 'Now scan the back side.'}`);
+        setStatusMessage(back ? 'A4 NID ready.' : 'Front scanned. Align back side.');
       } else {
         setBack(sideData);
         setActiveCapture(null);
-        setStatusMessage('Both sides aligned and placed on A4 sheet.');
+        setStatusMessage('Both sides ready on A4.');
+      }
+
+      // If uploaded from gallery/file (might have outer margins), optionally refine crop in background
+      if (!fromGuideCrop && user) {
+        void (async () => {
+          try {
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), 4500);
+            const token = await user.getIdToken();
+            const mimeMatch = rawDataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
+            const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+
+            const res = await fetch('/api/scan/analyze-nid', {
+              method: 'POST',
+              signal: controller.signal,
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ imageBase64: rawDataUrl, mimeType, side }),
+            });
+            window.clearTimeout(timer);
+
+            const contentType = res.headers.get('content-type') || '';
+            if (res.ok && contentType.includes('application/json')) {
+              const data = (await res.json()) as NidAnalyzeResponse;
+              const refined = await processAndEnhanceScan(rawDataUrl, {
+                boundingBox: data.boundingBox,
+                rotationDegrees: data.rotationDegrees,
+                colorMode,
+                scanType: 'nid',
+                contrast,
+                brightness,
+              });
+              const updated: CapturedSide = {
+                raw: rawDataUrl,
+                enhanced: refined,
+                box: data.boundingBox,
+                rotation: data.rotationDegrees,
+              };
+              if (side === 'front') setFront(updated);
+              else setBack(updated);
+            }
+          } catch {
+            // Keep instant local crop
+          }
+        })();
       }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to process ID scan.');
-    } finally {
-      setAnalyzingSide(null);
     }
   };
 
@@ -318,7 +328,6 @@ export function NidStudio({
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-      {/* Left 7 cols: Capture or A4 Vertical Sheet Preview */}
       <div className="lg:col-span-7 space-y-4">
         {activeCapture ? (
           <div className="space-y-3">
@@ -341,34 +350,23 @@ export function NidStudio({
               )}
             </div>
 
-            {analyzingSide ? (
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-12 flex flex-col items-center justify-center gap-3 text-center">
-                <Loader2 className="w-7 h-7 animate-spin text-blue-600" />
-                <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Cropping, aligning, and enhancing {analyzingSide} side...
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Adjusting paper white level and text contrast.
-                </p>
-              </div>
-            ) : (
-              <CameraScanner
-                mode="nid"
-                label={activeCapture === 'front' ? 'Scan Front Side of NID' : 'Scan Back Side of NID'}
-                onCapture={(url) => void handleCaptureSide(activeCapture, url)}
-                onCancel={front && back ? () => setActiveCapture(null) : undefined}
-              />
-            )}
+            <CameraScanner
+              key={activeCapture}
+              mode="nid"
+              label={activeCapture === 'front' ? 'Scan Front Side of NID' : 'Scan Back Side of NID'}
+              onCapture={(url, fromGuide) => void handleCaptureSide(activeCapture, url, fromGuide)}
+              onCancel={front && back ? () => setActiveCapture(null) : undefined}
+            />
           </div>
         ) : (
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  A4 Vertical Side-by-Side Preview
+                  A4 Vertical Preview
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  210 × 297 mm · {colorMode === 'bw' ? 'Black & White' : 'Full Color'} · Ref {pickupCode}
+                  Equal card sizes · {colorMode === 'bw' ? 'Black & White' : 'Full Color'}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -389,46 +387,41 @@ export function NidStudio({
               </div>
             </div>
 
+            {/* Clean A4 Sheet matching reference image: equal sizes, pure white, zero extra text */}
             <div className="bg-slate-100 dark:bg-slate-950 rounded-xl p-4 sm:p-6 flex justify-center">
-              <div className="w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 flex flex-col items-center justify-center gap-5 px-8 py-10">
-                <div className="w-full space-y-1.5 text-center">
-                  <p className="text-[10px] font-mono tracking-wider text-slate-400">FRONT SIDE</p>
-                  {front ? (
-                    <img
-                      src={front.enhanced}
-                      alt="Enhanced NID Front"
-                      referrerPolicy="no-referrer"
-                      className="w-full aspect-[1.586/1] object-contain border border-slate-200 rounded bg-white"
-                    />
-                  ) : (
-                    <div className="w-full aspect-[1.586/1] border border-dashed border-slate-300 rounded flex items-center justify-center text-xs text-slate-400">
-                      Front pending
-                    </div>
-                  )}
-                </div>
+              <div className="w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 flex flex-col items-center justify-center gap-6 px-10 py-10">
+                {front ? (
+                  <img
+                    src={front.enhanced}
+                    alt="NID Front"
+                    referrerPolicy="no-referrer"
+                    className="w-[210px] sm:w-[230px] aspect-[1.586/1] object-fill bg-white"
+                  />
+                ) : (
+                  <div className="w-[210px] sm:w-[230px] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-xs text-slate-400">
+                    Front pending
+                  </div>
+                )}
 
-                <div className="w-full space-y-1.5 text-center">
-                  <p className="text-[10px] font-mono tracking-wider text-slate-400">BACK SIDE</p>
-                  {back ? (
-                    <img
-                      src={back.enhanced}
-                      alt="Enhanced NID Back"
-                      referrerPolicy="no-referrer"
-                      className="w-full aspect-[1.586/1] object-contain border border-slate-200 rounded bg-white"
-                    />
-                  ) : (
-                    <div className="w-full aspect-[1.586/1] border border-dashed border-slate-300 rounded flex items-center justify-center text-xs text-slate-400">
-                      Back pending
-                    </div>
-                  )}
-                </div>
+                {back ? (
+                  <img
+                    src={back.enhanced}
+                    alt="NID Back"
+                    referrerPolicy="no-referrer"
+                    className="w-[210px] sm:w-[230px] aspect-[1.586/1] object-fill bg-white"
+                  />
+                ) : (
+                  <div className="w-[210px] sm:w-[230px] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-xs text-slate-400">
+                    Back pending
+                  </div>
+                )}
               </div>
             </div>
           </div>
         )}
       </div>
 
-      {/* Right 5 cols: Enhancement & Print Controls */}
+      {/* Right 5 cols: Enhancement & Export Controls */}
       <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-5">
         <div className="flex items-center justify-between">
           <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
