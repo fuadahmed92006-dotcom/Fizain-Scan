@@ -1398,7 +1398,7 @@ export function DocumentStudio({
 
         <div className="bg-slate-100 dark:bg-slate-950 rounded-xl p-3 sm:p-4 flex justify-center">
           {previewTab === 'scan' ? (
-            <div className="w-full max-w-[430px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 p-1 flex items-center justify-center overflow-hidden">
+            <div className="w-full max-w-[430px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 p-0 flex items-center justify-center overflow-hidden">
               {activeSheetImage ? (
                 <div
                   className="flex items-center justify-center transition-all duration-150"

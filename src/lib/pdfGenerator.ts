@@ -258,13 +258,18 @@ export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<G
 
     const img = await loadImageElement(imgData);
     const ratio = (img.naturalWidth || 1000) / (img.naturalHeight || 1414);
-    // Big final A4 document layout at 100% (clean 2mm edge clearance); user can adjust smaller (50%..100%)
+    // 0mm space on all 4 sides at Full (100%); user can scale smaller (50%..100%) if desired
     const scaleFactor = Math.max(45, Math.min(100, Number(scalePercent) || 100)) / 100;
-    const maxW = (pageW - 4) * scaleFactor;
-    const maxH = (pageH - 4) * scaleFactor;
+    const maxW = pageW * scaleFactor;
+    const maxH = pageH * scaleFactor;
+    const a4Ratio = pageW / pageH;
+
     let drawW = maxW;
     let drawH = drawW / ratio;
-    if (drawH > maxH) {
+    if (scaleFactor >= 0.999 && Math.abs(ratio - a4Ratio) <= 0.04) {
+      drawW = pageW;
+      drawH = pageH;
+    } else if (drawH > maxH) {
       drawH = maxH;
       drawW = drawH * ratio;
     }
