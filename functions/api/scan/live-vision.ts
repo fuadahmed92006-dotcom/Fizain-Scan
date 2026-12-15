@@ -63,9 +63,18 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  `Act as an intelligent human scanner inspecting this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in ANY rotation — 0°, 90°, 180°, or 270° as user rotates their phone' : 'looking for a document or white sheet in any orientation'}). ` +
-                  `Return JSON with: objectType (recognized object label or "No Document" regardless of orientation), isDocument (true ONLY if an actual physical card or paper sheet is clearly visible), poseReady (true when crisp/in-focus and all 4 corners clear), guidance (short 2-5 word cue), liveText (verbatim visible text in original language regardless of orientation), ` +
-                  `detectedName (name from any Name field or empty string), corners (array of 4 objects {x, y} in 0..1000 tracing tight paper/card edges [Top-Left, Top-Right, Bottom-Right, Bottom-Left] in image coordinates INCLUDING any printed black card/document border while EXCLUDING clear plastic pouches or desk shadows, or [] if none).`,
+                  `You are a strict live scanner vision brain inspecting this camera frame (mode: ${mode === 'nid' ? 'NID / National ID Card' : 'Paper Document'}). ` +
+                  `Even on plain white surfaces or tables, inspect subtle shadow edges, card outlines, textures, and printed details to identify all visible objects. ` +
+                  `Return JSON with: ` +
+                  `visibleObjects (array of 1-5 simple 1-2 word object names visible, e.g. ["ID Card", "White Table"] or ["Paper Sheet", "Hand"]), ` +
+                  `objectType (simple 1-3 word primary object label), ` +
+                  `isDocument (${mode === 'nid' ? 'true ONLY IF an actual physical ID/NID card is clearly visible; false for plain paper, tables, hands, screens' : 'true ONLY IF an actual physical paper document/page/receipt is clearly visible; false for empty white/dark tables, walls, hands, keyboards'}), ` +
+                  `angleOk (true ONLY IF camera is held flat above the subject), ` +
+                  `placementOk (true ONLY IF all 4 corners fit inside the frame cleanly), ` +
+                  `poseReady (true ONLY IF isDocument && angleOk && placementOk and details look sharp), ` +
+                  `guidance (short 2-5 word camera angle & placement subtitle, e.g. "Angle accurate · Placed properly", "Hold camera flat above", "Fit all 4 corners inside", "${mode === 'nid' ? 'Show NID card in view' : 'Place a document in view'}"), ` +
+                  `liveText (short verbatim text in original language), detectedName (person name from Name field or ""), ` +
+                  `corners (4 tight edges [TL, TR, BR, BL] in 0..1000 only when isDocument is true, else []).`,
               },
             ],
           },
@@ -89,7 +98,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const parsed = JSON.parse(text) as Record<string, unknown>;
 
   let corners: Array<{ x: number; y: number }> | null = null;
-  if (Array.isArray(parsed.corners) && parsed.corners.length === 4) {
+  if (parsed.isDocument && Array.isArray(parsed.corners) && parsed.corners.length === 4) {
     corners = parsed.corners.map((pt) => {
       const rec = pt as Record<string, unknown>;
       return {
@@ -99,11 +108,21 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     });
   }
 
+  const visibleObjects = Array.isArray(parsed.visibleObjects)
+    ? parsed.visibleObjects
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim().slice(0, 28))
+        .slice(0, 5)
+    : [];
+
   return jsonResponse({
     objectType: typeof parsed.objectType === 'string' && parsed.objectType ? parsed.objectType.slice(0, 60) : 'Scanning...',
+    visibleObjects,
     isDocument: Boolean(parsed.isDocument),
+    angleOk: parsed.angleOk !== undefined ? Boolean(parsed.angleOk) : Boolean(parsed.poseReady),
+    placementOk: parsed.placementOk !== undefined ? Boolean(parsed.placementOk) : Boolean(parsed.poseReady),
     poseReady: Boolean(parsed.poseReady),
-    guidance: typeof parsed.guidance === 'string' ? parsed.guidance.slice(0, 60) : '',
+    guidance: typeof parsed.guidance === 'string' ? parsed.guidance.slice(0, 80) : '',
     liveText: typeof parsed.liveText === 'string' ? parsed.liveText.slice(0, 2000) : '',
     detectedName: typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '',
     corners,

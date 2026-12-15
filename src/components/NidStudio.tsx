@@ -318,7 +318,7 @@ export function NidStudio({
     }
 
     try {
-      const quad = detectedQuad ?? (await detectQuadFromImageUrl(rawDataUrl));
+      const quad = detectedQuad ?? (await detectQuadFromImageUrl(rawDataUrl, 'nid'));
       const enhanced = await processAndEnhanceScan(rawDataUrl, {
         quad,
         boundingBox: fullBox,

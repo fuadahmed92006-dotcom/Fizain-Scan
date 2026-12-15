@@ -454,15 +454,109 @@ function extractQuadFromBinaryMask(
   return null;
 }
 
+export interface PerspectiveAssessment {
+  ok: boolean;
+  angleOk: boolean;
+  placementOk: boolean;
+  sizeOk: boolean;
+  subtitle: string;
+}
+
 /**
- * Multi-pass white-color corner detector (< 10ms) for live camera frames and still photos:
- * 1) Strict neutral-white paper/card pass (rejects colorful desks/hands/walls).
- * 2) Background-contrast white paper pass (measures outer-border background brightness to lock under warm/dim lighting).
+ * Evaluates whether a detected 4-point quad has accurate camera angle and proper placement.
+ */
+export function evaluatePerspectiveQuad(
+  quad: QuadPoints,
+  mode: 'nid' | 'document' = 'document'
+): PerspectiveAssessment {
+  const area = quadArea(quad);
+  const minArea = mode === 'nid' ? 0.055 : 0.14;
+  const sizeOk = area >= minArea && area <= 0.94;
+
+  const placementOk = quad.every(
+    (p) => p.x >= 0.015 && p.x <= 0.985 && p.y >= 0.015 && p.y <= 0.985
+  );
+
+  // Measure side lengths and corner cosines for camera-angle flatness
+  const topW = Math.hypot(quad[1].x - quad[0].x, quad[1].y - quad[0].y);
+  const botW = Math.hypot(quad[2].x - quad[3].x, quad[2].y - quad[3].y);
+  const leftH = Math.hypot(quad[3].x - quad[0].x, quad[3].y - quad[0].y);
+  const rightH = Math.hypot(quad[2].x - quad[1].x, quad[2].y - quad[1].y);
+
+  const widthSym = Math.min(topW, botW) / Math.max(1e-4, Math.max(topW, botW));
+  const heightSym = Math.min(leftH, rightH) / Math.max(1e-4, Math.max(leftH, rightH));
+
+  let maxCos = 0;
+  for (let i = 0; i < 4; i++) {
+    const prev = quad[(i + 3) % 4];
+    const curr = quad[i];
+    const next = quad[(i + 1) % 4];
+    const v1x = prev.x - curr.x;
+    const v1y = prev.y - curr.y;
+    const v2x = next.x - curr.x;
+    const v2y = next.y - curr.y;
+    const len1 = Math.hypot(v1x, v1y);
+    const len2 = Math.hypot(v2x, v2y);
+    if (len1 < 0.04 || len2 < 0.04) {
+      maxCos = 1;
+      break;
+    }
+    const c = Math.abs((v1x * v2x + v1y * v2y) / (len1 * len2));
+    if (c > maxCos) maxCos = c;
+  }
+
+  // Cosine <= 0.42 corresponds to corners within ~65°-115°; symmetry >= 0.68 means camera isn't steeply tilted
+  const angleOk = maxCos <= 0.42 && widthSym >= 0.68 && heightSym >= 0.68;
+
+  if (!placementOk) {
+    return {
+      ok: false,
+      angleOk,
+      placementOk: false,
+      sizeOk,
+      subtitle: 'Move back — fit all 4 edges inside frame',
+    };
+  }
+  if (!sizeOk) {
+    return {
+      ok: false,
+      angleOk,
+      placementOk: true,
+      sizeOk: false,
+      subtitle: area < minArea ? 'Move closer to fill frame' : 'Move slightly back',
+    };
+  }
+  if (!angleOk) {
+    return {
+      ok: false,
+      angleOk: false,
+      placementOk: true,
+      sizeOk: true,
+      subtitle: 'Hold phone flat above document',
+    };
+  }
+
+  return {
+    ok: true,
+    angleOk: true,
+    placementOk: true,
+    sizeOk: true,
+    subtitle: 'Angle accurate · Placed properly',
+  };
+}
+
+/**
+ * Multi-pass document/ID quad detector (< 10ms) designed to work across dark, colored, AND white surfaces:
+ * 1) Strict neutral-white paper/card pass.
+ * 2) Foreground-contrast pass (catches colored/dark ID cards or papers on bright/white surfaces).
+ * 3) Sobel Edge-Barrier Flood Fill pass (detects white paper on a white surface via outer shadow/seam gradients).
+ * 4) Warm/dim desk-relative white paper pass.
  */
 export function detectDocumentQuad(
   rgba: Uint8ClampedArray,
   w: number,
-  h: number
+  h: number,
+  mode: 'nid' | 'document' = 'document'
 ): QuadPoints | null {
   const n = w * h;
   const whiteScore = new Uint8Array(n);
@@ -471,9 +565,13 @@ export function detectDocumentQuad(
   const hist = new Int32Array(256);
 
   let borderWhiteSum = 0;
+  let borderLumSum = 0;
+  let borderRSum = 0;
+  let borderGSum = 0;
+  let borderBSum = 0;
   let borderCount = 0;
-  const marginX = Math.max(2, Math.floor(w * 0.07));
-  const marginY = Math.max(2, Math.floor(h * 0.07));
+  const marginX = Math.max(2, Math.floor(w * 0.06));
+  const marginY = Math.max(2, Math.floor(h * 0.06));
 
   for (let i = 0; i < n; i++) {
     const p = i * 4;
@@ -495,35 +593,154 @@ export function detectDocumentQuad(
     const y = (i - x) / w;
     if (x < marginX || x >= w - marginX || y < marginY || y >= h - marginY) {
       borderWhiteSum += score;
+      borderLumSum += lum;
+      borderRSum += r;
+      borderGSum += g;
+      borderBSum += b;
       borderCount++;
     }
   }
 
   const otsu = otsuThreshold(hist, n);
   const avgBorderScore = borderCount > 0 ? borderWhiteSum / borderCount : 80;
+  const avgBorderLum = borderCount > 0 ? borderLumSum / borderCount : 120;
+  const avgBorderR = borderCount > 0 ? borderRSum / borderCount : 120;
+  const avgBorderG = borderCount > 0 ? borderGSum / borderCount : 120;
+  const avgBorderB = borderCount > 0 ? borderBSum / borderCount : 120;
 
-  // Pass 1: Strict neutral white corners
-  const strictMask = new Uint8Array(n);
-  const strictScoreThresh = Math.max(88, Math.min(200, otsu - 4));
-  for (let i = 0; i < n; i++) {
-    const maxAllowedChroma = lumArr[i] > 160 ? 60 : 48;
-    strictMask[i] =
-      whiteScore[i] >= strictScoreThresh && lumArr[i] >= 112 && chromaArr[i] <= maxAllowedChroma
-        ? 1
-        : 0;
+  const isLightOrWhiteDesk = avgBorderLum >= 130;
+
+  // Pass 1: Strict neutral white paper on contrasting surface (skip if the desk itself is bright white)
+  if (!isLightOrWhiteDesk || avgBorderScore < 135) {
+    const strictMask = new Uint8Array(n);
+    const strictScoreThresh = Math.max(88, Math.min(200, otsu - 4));
+    for (let i = 0; i < n; i++) {
+      const maxAllowedChroma = lumArr[i] > 160 ? 60 : 48;
+      strictMask[i] =
+        whiteScore[i] >= strictScoreThresh && lumArr[i] >= 112 && chromaArr[i] <= maxAllowedChroma
+          ? 1
+          : 0;
+    }
+
+    const strictQuad = extractQuadFromBinaryMask(strictMask, w, h, rgba);
+    if (strictQuad) return strictQuad;
   }
 
-  const strictQuad = extractQuadFromBinaryMask(strictMask, w, h, rgba);
-  if (strictQuad) return strictQuad;
-
-  // Pass 2: Desk-relative white paper / ID card pass (handles warm indoor bulbs & softer shadows)
-  const relThresh = Math.max(66, Math.min(182, Math.max(otsu - 16, Math.round(avgBorderScore + 22))));
-  const warmMask = new Uint8Array(n);
+  // Pass 2: Foreground Object vs Surface Color/Luminance Delta (catches colored/printed ID cards & papers on white surfaces!)
+  const fgMask = new Uint8Array(n);
+  const colorDeltaThresh = mode === 'nid' ? 28 : 34;
   for (let i = 0; i < n; i++) {
-    warmMask[i] = whiteScore[i] >= relThresh && lumArr[i] >= 92 && chromaArr[i] <= 76 ? 1 : 0;
+    const p = i * 4;
+    const dr = Math.abs(rgba[p] - avgBorderR);
+    const dg = Math.abs(rgba[p + 1] - avgBorderG);
+    const db = Math.abs(rgba[p + 2] - avgBorderB);
+    const colorDiff = (dr + dg + db) * 0.3333;
+    const lumDiff = Math.abs(lumArr[i] - avgBorderLum);
+    fgMask[i] = colorDiff >= colorDeltaThresh || lumDiff >= 38 ? 1 : 0;
+  }
+  const fgQuad = extractQuadFromBinaryMask(fgMask, w, h, rgba);
+  if (fgQuad) return fgQuad;
+
+  // Pass 3: Sobel Edge-Barrier Flood Fill (isolates white paper / white card on a white table via subtle edge shadow seams)
+  const grad = new Uint8Array(n);
+  const edgeHist = new Int32Array(256);
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const idx = row + x;
+      const gx =
+        -lumArr[idx - w - 1] +
+        lumArr[idx - w + 1] -
+        2 * lumArr[idx - 1] +
+        2 * lumArr[idx + 1] -
+        lumArr[idx + w - 1] +
+        lumArr[idx + w + 1];
+      const gy =
+        -lumArr[idx - w - 1] -
+        2 * lumArr[idx - w] -
+        lumArr[idx - w + 1] +
+        lumArr[idx + w - 1] +
+        2 * lumArr[idx + w] +
+        lumArr[idx + w + 1];
+      const mag = Math.min(255, Math.round((Math.abs(gx) + Math.abs(gy)) * 0.25));
+      grad[idx] = mag;
+      edgeHist[mag]++;
+    }
   }
 
-  return extractQuadFromBinaryMask(warmMask, w, h, rgba);
+  // Adaptive gradient threshold: catch subtle shadow seams on white surfaces
+  const edgeThresh = isLightOrWhiteDesk ? 16 : 22;
+  const barrier = new Uint8Array(n);
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const idx = row + x;
+      if (grad[idx] >= edgeThresh) {
+        barrier[idx] = 1;
+        barrier[idx - 1] = 1;
+        barrier[idx + 1] = 1;
+        barrier[idx - w] = 1;
+        barrier[idx + w] = 1;
+      }
+    }
+  }
+
+  const outside = new Uint8Array(n);
+  const bfs = new Int32Array(n);
+  let head = 0;
+  let tail = 0;
+  const pushOutside = (idx: number) => {
+    if (!outside[idx] && !barrier[idx]) {
+      const p = idx * 4;
+      const colorDiff =
+        (Math.abs(rgba[p] - avgBorderR) +
+          Math.abs(rgba[p + 1] - avgBorderG) +
+          Math.abs(rgba[p + 2] - avgBorderB)) *
+        0.3333;
+      if (colorDiff < 32) {
+        outside[idx] = 1;
+        bfs[tail++] = idx;
+      }
+    }
+  };
+
+  for (let x = 0; x < w; x++) {
+    pushOutside(x);
+    pushOutside((h - 1) * w + x);
+  }
+  for (let y = 1; y < h - 1; y++) {
+    pushOutside(y * w);
+    pushOutside(y * w + (w - 1));
+  }
+
+  while (head < tail) {
+    const curr = bfs[head++];
+    const cx = curr % w;
+    const cy = (curr - cx) / w;
+    if (cx > 0) pushOutside(curr - 1);
+    if (cx < w - 1) pushOutside(curr + 1);
+    if (cy > 0) pushOutside(curr - w);
+    if (cy < h - 1) pushOutside(curr + w);
+  }
+
+  const enclosedMask = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    enclosedMask[i] = outside[i] ? 0 : 1;
+  }
+  const edgeQuad = extractQuadFromBinaryMask(enclosedMask, w, h, rgba);
+  if (edgeQuad) return edgeQuad;
+
+  // Pass 4: Desk-relative warm/dim white paper pass
+  if (!isLightOrWhiteDesk || avgBorderScore < 140) {
+    const relThresh = Math.max(66, Math.min(182, Math.max(otsu - 16, Math.round(avgBorderScore + 20))));
+    const warmMask = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      warmMask[i] = whiteScore[i] >= relThresh && lumArr[i] >= 92 && chromaArr[i] <= 76 ? 1 : 0;
+    }
+    return extractQuadFromBinaryMask(warmMask, w, h, rgba);
+  }
+
+  return null;
 }
 
 /**

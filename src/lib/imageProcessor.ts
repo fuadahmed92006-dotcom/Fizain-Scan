@@ -152,7 +152,10 @@ function applySharpen(data: Uint8ClampedArray, w: number, h: number, amount = 0.
 /**
  * Automatically detects the document/card perspective quad on an image if none is provided.
  */
-export async function detectQuadFromImageUrl(sourceDataUrl: string): Promise<QuadPoints | null> {
+export async function detectQuadFromImageUrl(
+  sourceDataUrl: string,
+  mode: ScanType = 'document'
+): Promise<QuadPoints | null> {
   const img = await loadImageElement(sourceDataUrl);
   const w = 180;
   const h = Math.max(100, Math.round(((img.naturalHeight || 1000) / (img.naturalWidth || 1000)) * w));
@@ -163,7 +166,7 @@ export async function detectQuadFromImageUrl(sourceDataUrl: string): Promise<Qua
   if (!ctx) return null;
   ctx.drawImage(img, 0, 0, w, h);
   const rgba = ctx.getImageData(0, 0, w, h).data;
-  return detectDocumentQuad(rgba, w, h);
+  return detectDocumentQuad(rgba, w, h, mode);
 }
 
 /**

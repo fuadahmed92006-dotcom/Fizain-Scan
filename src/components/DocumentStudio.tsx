@@ -446,7 +446,7 @@ export function DocumentStudio({
     }
 
     try {
-      const resolvedQuad = detectedQuad ?? (await detectQuadFromImageUrl(dataUrl));
+      const resolvedQuad = detectedQuad ?? (await detectQuadFromImageUrl(dataUrl, 'document'));
       const enhanced = await processAndEnhanceScan(dataUrl, {
         quad: resolvedQuad,
         boundingBox: fullBox,

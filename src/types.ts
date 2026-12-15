@@ -83,7 +83,10 @@ export interface DocumentExtractResponse {
 
 export interface LiveVisionResponse {
   objectType: string;
+  visibleObjects?: string[];
   isDocument: boolean;
+  angleOk?: boolean;
+  placementOk?: boolean;
   poseReady?: boolean;
   guidance?: string;
   liveText: string;
