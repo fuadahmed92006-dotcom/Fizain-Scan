@@ -48,11 +48,13 @@ export interface NidAnalyzeResponse {
   boundingBox: BoundingBox;
   rotationDegrees: number;
   qualityNote: string;
+  detectedName?: string;
 }
 
 export interface DocumentExtractResponse {
   detectedLanguage: string;
   suggestedTitle: string;
+  detectedName?: string;
   extractedText: string;
   boundingBox: BoundingBox;
 }

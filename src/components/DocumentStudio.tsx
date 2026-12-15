@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   AlignCenter,
@@ -32,6 +32,7 @@ import {
 import type { QuadPoints } from '../lib/perspectiveScanner';
 import { generateDocumentA4Pdf } from '../lib/pdfGenerator';
 import { createScanJob, updateScanJobFields } from '../lib/firebase';
+import { extractNameFromText } from '../lib/nameExtractor';
 
 interface DocumentStudioProps {
   user: User | null;
@@ -77,6 +78,7 @@ export function DocumentStudio({
   const [adjustingCorners, setAdjustingCorners] = useState(false);
 
   const [title, setTitle] = useState('Scanned Document');
+  const [titleEditedManually, setTitleEditedManually] = useState(false);
   const [language, setLanguage] = useState('Auto-detected');
   const [extractedText, setExtractedText] = useState('');
   const [exportMode, setExportMode] = useState<ExportMode>('image');
@@ -96,6 +98,16 @@ export function DocumentStudio({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pickupCode, setPickupCode] = useState<string>(() => makePickupCode());
   const [savedId, setSavedId] = useState<string | null>(null);
+  const titleEditedRef = useRef(false);
+  const savedIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    titleEditedRef.current = titleEditedManually;
+  }, [titleEditedManually]);
+
+  useEffect(() => {
+    savedIdRef.current = savedId;
+  }, [savedId]);
 
   useEffect(() => {
     if (editingJob && editingJob.scanType === 'document') {
@@ -168,10 +180,11 @@ export function DocumentStudio({
         setExtractingText(true);
         void (async () => {
           try {
+            const payloadImage = await compressForCloudSync(enhanced, 1_400_000);
             const controller = new AbortController();
-            const timer = window.setTimeout(() => controller.abort(), 7000);
+            const timer = window.setTimeout(() => controller.abort(), 9000);
             const token = await user.getIdToken();
-            const mimeMatch = dataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
+            const mimeMatch = payloadImage.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
             const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
 
             const res = await fetch('/api/scan/extract-document', {
@@ -181,7 +194,7 @@ export function DocumentStudio({
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${token}`,
               },
-              body: JSON.stringify({ imageBase64: dataUrl, mimeType }),
+              body: JSON.stringify({ imageBase64: payloadImage, mimeType }),
             });
             window.clearTimeout(timer);
 
@@ -192,7 +205,16 @@ export function DocumentStudio({
                 setBoundingBox(data.boundingBox);
               }
               setLanguage(data.detectedLanguage || 'Auto-detected');
-              if (data.suggestedTitle) setTitle(data.suggestedTitle);
+              const extractedName =
+                data.detectedName?.trim() ||
+                extractNameFromText(data.extractedText || '') ||
+                data.suggestedTitle?.trim();
+              if (extractedName && !titleEditedRef.current) {
+                setTitle(extractedName);
+                if (savedIdRef.current) {
+                  void updateScanJobFields(user.uid, savedIdRef.current, { title: extractedName }).catch(() => {});
+                }
+              }
               if (data.extractedText) {
                 setExtractedText(data.extractedText);
                 setStatusMessage(`Ready · Text extracted verbatim (${data.detectedLanguage}).`);
@@ -370,6 +392,7 @@ export function DocumentStudio({
     setQuad(null);
     setExtractedText('');
     setTitle('Scanned Document');
+    setTitleEditedManually(false);
     setLanguage('Auto-detected');
     setSavedId(null);
     setPickupCode(makePickupCode());
@@ -546,7 +569,10 @@ export function DocumentStudio({
               type="text"
               maxLength={120}
               value={title}
-              onChange={(e) => setTitle(e.target.value)}
+              onChange={(e) => {
+                setTitleEditedManually(true);
+                setTitle(e.target.value);
+              }}
               className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
             />
           </div>
@@ -610,7 +636,14 @@ export function DocumentStudio({
             rows={8}
             maxLength={25000}
             value={extractedText}
-            onChange={(e) => setExtractedText(e.target.value)}
+            onChange={(e) => {
+              const nextText = e.target.value;
+              setExtractedText(nextText);
+              if (!titleEditedManually && title === 'Scanned Document') {
+                const foundName = extractNameFromText(nextText);
+                if (foundName) setTitle(foundName);
+              }
+            }}
             placeholder="Text appears here verbatim so you can edit text or formatting if exporting a typeset page..."
             className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600 leading-relaxed resize-y"
           />

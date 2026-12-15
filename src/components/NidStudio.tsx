@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { Check, CloudUpload, Crop, Download, Loader2, LogIn, RotateCcw, Share2, SlidersHorizontal } from 'lucide-react';
 import type { BoundingBox, ColorMode, NidAnalyzeResponse, ScanJob } from '../types';
@@ -59,6 +59,7 @@ export function NidStudio({
   onSaved,
 }: NidStudioProps) {
   const [title, setTitle] = useState('National ID Card');
+  const [titleEditedManually, setTitleEditedManually] = useState(false);
   const [copies, setCopies] = useState(1);
   const [contrast, setContrast] = useState(1.2);
   const [brightness, setBrightness] = useState(6);
@@ -73,6 +74,16 @@ export function NidStudio({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pickupCode, setPickupCode] = useState<string>(() => makePickupCode());
   const [savedId, setSavedId] = useState<string | null>(null);
+  const titleEditedRef = useRef(false);
+  const savedIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    titleEditedRef.current = titleEditedManually;
+  }, [titleEditedManually]);
+
+  useEffect(() => {
+    savedIdRef.current = savedId;
+  }, [savedId]);
 
   useEffect(() => {
     if (editingJob && editingJob.scanType === 'nid') {
@@ -170,13 +181,14 @@ export function NidStudio({
         setStatusMessage('Both sides straightened and placed at equal size on A4.');
       }
 
-      if (!quad && user) {
+      if (user) {
         void (async () => {
           try {
+            const payloadImage = await compressForCloudSync(quad ? enhanced : rawDataUrl, 1_200_000);
             const controller = new AbortController();
-            const timer = window.setTimeout(() => controller.abort(), 4000);
+            const timer = window.setTimeout(() => controller.abort(), 8000);
             const token = await user.getIdToken();
-            const mimeMatch = rawDataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
+            const mimeMatch = payloadImage.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
             const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
 
             const res = await fetch('/api/scan/analyze-nid', {
@@ -186,31 +198,47 @@ export function NidStudio({
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${token}`,
               },
-              body: JSON.stringify({ imageBase64: rawDataUrl, mimeType, side }),
+              body: JSON.stringify({ imageBase64: payloadImage, mimeType, side }),
             });
             window.clearTimeout(timer);
 
             const contentType = res.headers.get('content-type') || '';
             if (res.ok && contentType.includes('application/json')) {
               const data = (await res.json()) as NidAnalyzeResponse;
-              const refined = await processAndEnhanceScan(rawDataUrl, {
-                quad: null,
-                boundingBox: data.boundingBox,
-                rotationDegrees: data.rotationDegrees,
-                colorMode,
-                scanType: 'nid',
-                contrast,
-                brightness,
-              });
-              const updated: CapturedSide = {
-                raw: rawDataUrl,
-                enhanced: refined,
-                quad: null,
-                box: data.boundingBox,
-                rotation: data.rotationDegrees,
-              };
-              if (side === 'front') setFront(updated);
-              else setBack(updated);
+
+              const detectedName = data.detectedName?.trim();
+              if (detectedName) {
+                setTitle((prev) => {
+                  if (!titleEditedRef.current && (prev === 'National ID Card' || side === 'front')) {
+                    return detectedName;
+                  }
+                  return prev;
+                });
+                if (savedIdRef.current && !titleEditedRef.current) {
+                  void updateScanJobFields(user.uid, savedIdRef.current, { title: detectedName }).catch(() => {});
+                }
+              }
+
+              if (!quad) {
+                const refined = await processAndEnhanceScan(rawDataUrl, {
+                  quad: null,
+                  boundingBox: data.boundingBox,
+                  rotationDegrees: data.rotationDegrees,
+                  colorMode,
+                  scanType: 'nid',
+                  contrast,
+                  brightness,
+                });
+                const updated: CapturedSide = {
+                  raw: rawDataUrl,
+                  enhanced: refined,
+                  quad: null,
+                  box: data.boundingBox,
+                  rotation: data.rotationDegrees,
+                };
+                if (side === 'front') setFront(updated);
+                else setBack(updated);
+              }
             }
           } catch {
             // Keep instant local crop
@@ -367,6 +395,8 @@ export function NidStudio({
     setFront(null);
     setBack(null);
     setActiveCapture('front');
+    setTitle('National ID Card');
+    setTitleEditedManually(false);
     setSavedId(null);
     setPickupCode(makePickupCode());
     setStatusMessage(null);
@@ -544,7 +574,10 @@ export function NidStudio({
               type="text"
               maxLength={120}
               value={title}
-              onChange={(e) => setTitle(e.target.value)}
+              onChange={(e) => {
+                setTitleEditedManually(true);
+                setTitle(e.target.value);
+              }}
               className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
             />
           </div>

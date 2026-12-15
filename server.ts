@@ -137,7 +137,8 @@ async function startServer() {
               text:
                 `Locate the ${side} side of the physical ID / NID card in this photograph so it can be cropped tightly and aligned cleanly onto an A4 sheet. ` +
                 `Return normalized bounding box coordinates from 0 to 1000 (ymin, xmin, ymax, xmax) tightly wrapping the card edges without cutting off any text, photo, barcode, or MRZ. ` +
-                `Also estimate clockwise rotation correction in degrees (-15 to 15) needed to level the card horizontally, and a brief 1-sentence clarity note.`,
+                `Also estimate clockwise rotation correction in degrees (-15 to 15) needed to level the card horizontally, a brief 1-sentence clarity note, and ` +
+                `if a Name field (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. in any language — NOT father/mother/guardian name) is visible, extract that person's exact name into detectedName (or empty string if none).`,
             },
           ],
         },
@@ -153,8 +154,9 @@ async function startServer() {
               xmax: { type: Type.INTEGER, description: 'Right edge 0-1000' },
               rotationDegrees: { type: Type.NUMBER, description: 'Small rotation angle -15 to 15' },
               qualityNote: { type: Type.STRING, description: 'Short clarity assessment' },
+              detectedName: { type: Type.STRING, description: 'Cardholder name found in Name field in any language, or empty string' },
             },
-            required: ['ymin', 'xmin', 'ymax', 'xmax', 'rotationDegrees', 'qualityNote'],
+            required: ['ymin', 'xmin', 'ymax', 'xmax', 'rotationDegrees', 'qualityNote', 'detectedName'],
           },
         },
       });
@@ -166,17 +168,20 @@ async function startServer() {
         xmax?: number;
         rotationDegrees?: number;
         qualityNote?: string;
+        detectedName?: string;
       };
 
       const ymin = Math.max(0, Math.min(900, Number(parsed.ymin ?? 60)));
       const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? 60)));
       const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 940)));
       const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 940)));
+      const detectedName = typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '';
 
       res.json({
         boundingBox: { ymin, xmin, ymax, xmax },
         rotationDegrees: Math.max(-15, Math.min(15, Number(parsed.rotationDegrees ?? 0))),
         qualityNote: typeof parsed.qualityNote === 'string' ? parsed.qualityNote : 'Card framing detected.',
+        detectedName,
       });
     } catch (err) {
       const formatted = formatGeminiError(err);
@@ -207,7 +212,8 @@ async function startServer() {
               text:
                 'Transcribe EVERY visible word, number, heading, date, and line from this document image verbatim in its original language(s). ' +
                 'CRITICAL RULES: Do NOT translate, paraphrase, summarize, fix spelling, or alter any text. Preserve line breaks and paragraph structure faithfully. ' +
-                'Also detect the paper page bounding box (0 to 1000) so borders outside the sheet can be trimmed cleanly, identify the primary language name, and provide a short 3-6 word document title.',
+                'If the document contains a Name field in ANY language (e.g. Name:, Full Name:, Applicant Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, Nama:, 姓名:, etc. — ignoring Father/Mother/Guardian fields), put that person\'s exact name in detectedName (empty string if none). ' +
+                'Also detect the paper page bounding box (0 to 1000), identify the primary language name, and provide suggestedTitle (use detectedName if present, otherwise a short 3-6 word document title).',
             },
           ],
         },
@@ -220,20 +226,22 @@ async function startServer() {
             type: Type.OBJECT,
             properties: {
               detectedLanguage: { type: Type.STRING, description: 'Detected language(s) e.g. English, Bengali, Arabic' },
-              suggestedTitle: { type: Type.STRING, description: 'Short 3-6 word title of the document' },
+              detectedName: { type: Type.STRING, description: 'Person name from any Name field in any language, or empty string' },
+              suggestedTitle: { type: Type.STRING, description: 'detectedName if present, else short 3-6 word title' },
               extractedText: { type: Type.STRING, description: 'Exact verbatim text preserving line breaks' },
               ymin: { type: Type.INTEGER, description: 'Document top edge 0-1000' },
               xmin: { type: Type.INTEGER, description: 'Document left edge 0-1000' },
               ymax: { type: Type.INTEGER, description: 'Document bottom edge 0-1000' },
               xmax: { type: Type.INTEGER, description: 'Document right edge 0-1000' },
             },
-            required: ['detectedLanguage', 'suggestedTitle', 'extractedText', 'ymin', 'xmin', 'ymax', 'xmax'],
+            required: ['detectedLanguage', 'detectedName', 'suggestedTitle', 'extractedText', 'ymin', 'xmin', 'ymax', 'xmax'],
           },
         },
       });
 
       const parsed = JSON.parse((response.text ?? '{}').trim()) as {
         detectedLanguage?: string;
+        detectedName?: string;
         suggestedTitle?: string;
         extractedText?: string;
         ymin?: number;
@@ -246,10 +254,13 @@ async function startServer() {
       const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? 20)));
       const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 980)));
       const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 980)));
+      const detectedName = typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '';
+      const rawTitle = typeof parsed.suggestedTitle === 'string' ? parsed.suggestedTitle.trim() : '';
 
       res.json({
         detectedLanguage: typeof parsed.detectedLanguage === 'string' && parsed.detectedLanguage ? parsed.detectedLanguage : 'Auto-detected',
-        suggestedTitle: typeof parsed.suggestedTitle === 'string' && parsed.suggestedTitle ? parsed.suggestedTitle.slice(0, 80) : 'Scanned Document',
+        detectedName,
+        suggestedTitle: (detectedName || rawTitle || 'Scanned Document').slice(0, 100),
         extractedText: typeof parsed.extractedText === 'string' ? parsed.extractedText : '',
         boundingBox: { ymin, xmin, ymax, xmax },
       });

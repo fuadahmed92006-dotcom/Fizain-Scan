@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { Camera, CreditCard, FileText, LogIn, LogOut, Moon, Sun, X } from 'lucide-react';
+import { Camera, CreditCard, FileText, LogOut, Moon, RefreshCw, Sun, X } from 'lucide-react';
 import type { ColorMode, ScanJob, ScanType } from './types';
 import {
   auth,
@@ -37,6 +37,7 @@ function FizainScanWorkspace() {
   const [scansLoading, setScansLoading] = useState(false);
   const [editingJob, setEditingJob] = useState<ScanJob | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -96,22 +97,56 @@ function FizainScanWorkspace() {
 
   const handleLoginClick = async () => {
     setAuthError(null);
+    if (user) {
+      setAccountMenuOpen((prev) => !prev);
+      return;
+    }
     try {
-      if (user) {
-        await signOutUser();
-        setNotice('Signed out.');
-      } else {
-        await signInWithGoogle();
-        setNotice(null);
-      }
+      await signInWithGoogle();
+      setNotice(null);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Google sign-in failed.');
     }
   };
 
-  const handleCameraIconClick = () => {
-    setCameraOpen((prev) => !prev);
+  const handleSwitchAccount = async () => {
+    setAuthError(null);
+    setAccountMenuOpen(false);
+    try {
+      await signInWithGoogle();
+      setNotice(null);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Could not switch Google account.');
+    }
+  };
+
+  const handleSignOut = async () => {
+    setAuthError(null);
+    setAccountMenuOpen(false);
+    try {
+      await signOutUser();
+      setNotice('Signed out.');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Sign out failed.');
+    }
+  };
+
+  const handleCameraIconClick = async () => {
     setNotice(null);
+    setAuthError(null);
+    if (!user) {
+      try {
+        await signInWithGoogle();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg && !msg.includes('popup-closed-by-user')) {
+          setAuthError(msg);
+        }
+      }
+      setCameraOpen(true);
+      return;
+    }
+    setCameraOpen((prev) => !prev);
   };
 
   const handleColorPick = (mode: ColorMode) => {
@@ -152,7 +187,7 @@ function FizainScanWorkspace() {
 
             <button
               type="button"
-              onClick={handleCameraIconClick}
+              onClick={() => void handleCameraIconClick()}
               aria-label="Open camera scanner options"
               title="Scan with camera"
               className={`min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl border transition-colors cursor-pointer ${
@@ -164,26 +199,63 @@ function FizainScanWorkspace() {
               <Camera className="w-5 h-5" />
             </button>
 
-            <button
-              type="button"
-              onClick={() => void handleLoginClick()}
-              aria-label={user ? `Sign out (${user.email ?? 'Google'})` : 'Sign in with Google'}
-              title={user ? `Signed in as ${user.displayName || user.email} (click to sign out)` : 'Sign in with Google'}
-              className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors overflow-hidden cursor-pointer"
-            >
-              {user?.photoURL ? (
-                <img
-                  src={user.photoURL}
-                  alt={user.displayName || 'User'}
-                  referrerPolicy="no-referrer"
-                  className="w-6 h-6 rounded-full object-cover"
-                />
-              ) : user ? (
-                <LogOut className="w-5 h-5" />
-              ) : (
-                <LogIn className="w-5 h-5" />
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => void handleLoginClick()}
+                aria-label={user ? `Google account (${user.email ?? 'Signed in'})` : 'Log In'}
+                title={user ? `Signed in as ${user.displayName || user.email}` : 'Log In with Google'}
+                className={`min-h-[44px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors overflow-hidden cursor-pointer ${
+                  user ? 'min-w-[44px] px-2' : 'px-3.5 text-xs sm:text-sm font-semibold whitespace-nowrap'
+                }`}
+              >
+                {user?.photoURL ? (
+                  <img
+                    src={user.photoURL}
+                    alt={user.displayName || 'User'}
+                    referrerPolicy="no-referrer"
+                    className="w-6 h-6 rounded-full object-cover"
+                  />
+                ) : user ? (
+                  <span className="text-xs font-semibold px-1 max-w-[90px] truncate">
+                    {user.displayName?.split(' ')[0] || 'Account'}
+                  </span>
+                ) : (
+                  <span>Log In</span>
+                )}
+              </button>
+
+              {user && accountMenuOpen && (
+                <div className="absolute right-0 mt-2 w-56 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-lg py-1.5 z-50">
+                  <div className="px-3.5 py-2 border-b border-slate-100 dark:border-slate-800">
+                    <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {user.displayName || 'Google Account'}
+                    </p>
+                    {user.email && (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                        {user.email}
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleSwitchAccount()}
+                    className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Switch Google Account</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSignOut()}
+                    className="w-full px-3.5 py-2 text-left text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>Log Out</span>
+                  </button>
+                </div>
               )}
-            </button>
+            </div>
           </div>
         </div>
       </header>
@@ -430,7 +502,7 @@ function FizainScanWorkspace() {
           <div className="min-h-[55vh] flex flex-col items-center justify-center text-center gap-3">
             <button
               type="button"
-              onClick={() => setCameraOpen(true)}
+              onClick={() => void handleCameraIconClick()}
               aria-label="Open camera scanner"
               className="w-14 h-14 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center hover:border-blue-600 dark:hover:border-blue-500 transition-colors cursor-pointer"
             >

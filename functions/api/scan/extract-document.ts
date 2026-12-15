@@ -68,7 +68,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  'Transcribe EVERY visible word, number, heading, and line verbatim in its original language(s) without altering text. Return JSON with fields: detectedLanguage, suggestedTitle, extractedText, ymin, xmin, ymax, xmax (0-1000).',
+                  'Transcribe EVERY visible word, number, heading, and line verbatim in its original language(s) without altering text. If there is a Name field in ANY language (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. — excluding Father/Mother/Guardian fields), put that person name in detectedName (empty string if none). Return JSON with fields: detectedLanguage, detectedName, suggestedTitle (use detectedName if present, else short 3-6 word title), extractedText, ymin, xmin, ymax, xmax (0-1000).',
               },
             ],
           },
@@ -95,10 +95,13 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? 20)));
   const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 980)));
   const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 980)));
+  const detectedName = typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '';
+  const rawTitle = typeof parsed.suggestedTitle === 'string' ? parsed.suggestedTitle.trim() : '';
 
   return jsonResponse({
     detectedLanguage: typeof parsed.detectedLanguage === 'string' && parsed.detectedLanguage ? parsed.detectedLanguage : 'Auto-detected',
-    suggestedTitle: typeof parsed.suggestedTitle === 'string' && parsed.suggestedTitle ? parsed.suggestedTitle.slice(0, 80) : 'Scanned Document',
+    detectedName,
+    suggestedTitle: (detectedName || rawTitle || 'Scanned Document').slice(0, 100),
     extractedText: typeof parsed.extractedText === 'string' ? parsed.extractedText : '',
     boundingBox: { ymin, xmin, ymax, xmax },
   });

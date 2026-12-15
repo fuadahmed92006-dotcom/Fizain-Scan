@@ -33,9 +33,9 @@ function sanitizeFilename(name: string): string {
   return (
     name
       .trim()
-      .replace(/[^a-zA-Z0-9_\-\s]/g, '')
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
       .replace(/\s+/g, '_')
-      .slice(0, 60) || 'Fizain_Scan_A4'
+      .slice(0, 80) || 'Fizain_Scan_A4'
   );
 }
 

@@ -182,7 +182,7 @@ export function SyncQueuePanel({
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
-              {tab === 'all' ? 'All Scans' : tab === 'ready' ? 'Ready for Pickup' : 'Printed'}
+              {tab === 'all' ? 'All Scans' : tab === 'ready' ? 'Scanned Documents' : 'Printed'}
             </button>
           ))}
         </div>
@@ -205,7 +205,7 @@ export function SyncQueuePanel({
             {filter === 'all' ? 'No active scans in your 2-hour cloud queue.' : `No ${filter} print jobs right now.`}
           </p>
           <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-            Scan an NID card or plain paper document, save it to your Google account, and open PressDesk on any print counter device to download or print.
+            Scan an NID card or plain paper document, save it to your Google account, and open Fizain Scan on any print counter device to download or print.
           </p>
           <button
             type="button"
@@ -256,7 +256,7 @@ export function SyncQueuePanel({
                           : 'text-blue-600 dark:text-blue-400 font-medium'
                       }
                     >
-                      {job.printStatus === 'printed' ? 'Printed' : 'Ready for Local Pickup'}
+                      {job.printStatus === 'printed' ? 'Printed' : 'Scanned Document'}
                     </span>
                     <span aria-hidden="true" className="text-slate-400">
                       ·
