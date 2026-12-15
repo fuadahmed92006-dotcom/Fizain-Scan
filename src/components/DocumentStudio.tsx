@@ -555,7 +555,7 @@ export function DocumentStudio({
         pageSourceMode: 'photo',
         loadedSynced: false,
       }));
-      setStatusMessage('Document straightened with natural paper & crisp readable text.');
+      setStatusMessage('Document straightened with pure white paper & crisp photos/text.');
 
       // Stage 2: Optional high-detail crisp enhancement pass preserved in toggle
       const regenerated = await regenerateDetailedPlainDocument(
@@ -1266,7 +1266,7 @@ export function DocumentStudio({
               A4 Page {activePageIndex + 1} of {pages.length}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {colorMode === 'bw' ? 'Black & White' : 'Full Color'} · Natural Paper &amp; Crisp Text
+              {colorMode === 'bw' ? 'Black & White' : 'Full Color'} · Pure White Paper · Photos &amp; Text Safe
             </p>
           </div>
 

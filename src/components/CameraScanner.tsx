@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Camera, Crop, Eye, EyeOff, RefreshCw, Smartphone, Upload, X } from 'lucide-react';
+import { ArrowLeft, Camera, Crop, Eye, EyeOff, RefreshCw, Upload, X } from 'lucide-react';
 import type { LiveVisionResponse, WorkspaceMode } from '../types';
 import { detectQuadFromImageUrl, fileToDataUrl, loadImageElement } from '../lib/imageProcessor';
 import { CornerAdjustModal } from './CornerAdjustModal';
@@ -135,7 +135,6 @@ export function CameraScanner({
   );
 
   const isHorizontalReady = isLandscapeViewport || physicalHorizontal;
-  const requireHorizontalRotate = mode === 'nid' && !isHorizontalReady;
   const isHorizontalReadyRef = useRef<boolean>(isHorizontalReady);
   useEffect(() => {
     isHorizontalReadyRef.current = isHorizontalReady;
@@ -183,36 +182,48 @@ export function CameraScanner({
     };
     const handleDeviceOrientation = (ev: DeviceOrientationEvent) => {
       if (typeof ev.gamma === 'number' && typeof ev.beta === 'number') {
-        const isPhysSideways = Math.abs(ev.gamma) >= 50 && Math.abs(ev.beta) <= 45;
+        const isPhysSideways =
+          Math.abs(ev.gamma) >= 24 && Math.abs(ev.gamma) > Math.abs(ev.beta) * 1.05;
         setPhysicalHorizontal(isPhysSideways);
+      }
+    };
+    const handleDeviceMotion = (ev: DeviceMotionEvent) => {
+      const g = ev.accelerationIncludingGravity;
+      if (g && typeof g.x === 'number' && typeof g.y === 'number') {
+        const ax = Math.abs(g.x);
+        const ay = Math.abs(g.y);
+        if (ax > 1.2 && ax > ay * 1.15) {
+          setPhysicalHorizontal(true);
+        } else if (ay > 1.6 && ay > ax * 1.2) {
+          setPhysicalHorizontal(false);
+        }
       }
     };
     window.addEventListener('resize', updateViewportOrient);
     window.addEventListener('orientationchange', updateViewportOrient);
     screen.orientation?.addEventListener?.('change', updateViewportOrient);
-    if (mode === 'nid') {
+
+    const orientationApi = screen.orientation as unknown as {
+      lock?: (orientation: string) => Promise<void>;
+      unlock?: () => void;
+    };
+    if (mode === 'document') {
+      void orientationApi?.lock?.('portrait')?.catch?.(() => {});
+    } else if (mode === 'nid') {
       window.addEventListener('deviceorientation', handleDeviceOrientation);
-      const orientationApi = screen.orientation as unknown as {
-        lock?: (orientation: string) => Promise<void>;
-        unlock?: () => void;
-      };
-      void orientationApi?.lock?.('landscape')?.catch?.(() => {});
+      window.addEventListener('devicemotion', handleDeviceMotion);
     }
     return () => {
       if (orientTimer) window.clearTimeout(orientTimer);
       window.removeEventListener('resize', updateViewportOrient);
       window.removeEventListener('orientationchange', updateViewportOrient);
       screen.orientation?.removeEventListener?.('change', updateViewportOrient);
-      if (mode === 'nid') {
-        window.removeEventListener('deviceorientation', handleDeviceOrientation);
-        const orientationApi = screen.orientation as unknown as {
-          unlock?: () => void;
-        };
-        try {
-          orientationApi?.unlock?.();
-        } catch {
-          // Ignore unlock failures on browsers that don't support locking
-        }
+      window.removeEventListener('deviceorientation', handleDeviceOrientation);
+      window.removeEventListener('devicemotion', handleDeviceMotion);
+      try {
+        orientationApi?.unlock?.();
+      } catch {
+        // Ignore unlock failures on browsers that don't support locking
       }
     };
   }, [facingMode, mode]);
@@ -261,13 +272,13 @@ export function CameraScanner({
       setCameraError(null);
 
       try {
-        const preferHorizontal = window.innerWidth >= window.innerHeight;
-        // Request normal 1x uncropped stream (avoid 4K digital zoom crop on mobile cameras)
+        const preferHorizontal = mode === 'nid' && window.innerWidth >= window.innerHeight;
+        // Document scanning uses portrait mode; NID adapts cleanly whether screen auto-rotate is on or off
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: requestedFacing },
-            width: { ideal: preferHorizontal ? 1920 : 1080 },
-            height: { ideal: preferHorizontal ? 1080 : 1920 },
+            width: { ideal: mode === 'document' ? 1080 : preferHorizontal ? 1920 : 1080 },
+            height: { ideal: mode === 'document' ? 1920 : preferHorizontal ? 1080 : 1920 },
           },
           audio: false,
         });
@@ -504,14 +515,6 @@ export function CameraScanner({
 
     const timer = window.setInterval(() => {
       if (capturedLockRef.current) return;
-      if (scanMode === 'nid' && !isHorizontalReadyRef.current) {
-        targetQuadRef.current = null;
-        clearTicksRef.current = 0;
-        quadFirstSeenAtRef.current = null;
-        setAlignState('searching');
-        setSubtitleText('Hold mobile horizontally to scan NID');
-        return;
-      }
       const video = videoRef.current;
       if (!video || !video.videoWidth || !video.videoHeight) return;
 
@@ -682,10 +685,6 @@ export function CameraScanner({
 
     const runSequentialVision = async () => {
       while (!cancelled && !capturedLockRef.current) {
-        if (mode === 'nid' && !isHorizontalReadyRef.current) {
-          await new Promise((r) => window.setTimeout(r, 120));
-          continue;
-        }
         const video = videoRef.current;
         if (!video || !video.videoWidth || !video.videoHeight) {
           await new Promise((r) => window.setTimeout(r, 40));
@@ -984,7 +983,7 @@ export function CameraScanner({
           />
 
           {/* Minimalist Perspective Outline + Corner Brackets */}
-          {cameraActive && overlayGeometry && !requireHorizontalRotate && (
+          {cameraActive && overlayGeometry && (
             <svg
               viewBox={`0 0 ${overlayGeometry.w} ${overlayGeometry.h}`}
               className="pointer-events-none absolute inset-0 w-full h-full"
@@ -1010,34 +1009,39 @@ export function CameraScanner({
             </svg>
           )}
 
-          {/* Simple Center Guide when searching */}
-          {cameraActive && !liveQuad && !requireHorizontalRotate && (
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
+          {/* Target Area Guide when searching (Portrait for Documents; Responsive NID Area even without Auto-Rotate) */}
+          {cameraActive && !liveQuad && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-5">
               {mode === 'nid' ? (
-                <div className="w-[72%] max-w-[640px] max-h-[82%] aspect-[1.586/1] border border-dashed border-white/45 rounded-lg" />
+                isLandscapeViewport ? (
+                  <div className="w-[74%] max-w-[660px] max-h-[82%] aspect-[1.586/1] border-2 border-dashed border-sky-300/80 rounded-xl flex items-center justify-center bg-sky-500/5">
+                    <span className="px-3 py-1 rounded-md bg-black/55 text-xs font-medium text-sky-100">
+                      Align NID Card Here
+                    </span>
+                  </div>
+                ) : (
+                  <div
+                    className={`${
+                      physicalHorizontal
+                        ? 'h-[66%] max-w-[82%] aspect-[1/1.586]'
+                        : 'w-[84%] max-w-[440px] aspect-[1.586/1]'
+                    } border-2 border-dashed border-sky-300/80 rounded-xl flex items-center justify-center bg-sky-500/5 transition-all duration-200`}
+                  >
+                    <span
+                      className={`px-3 py-1 rounded-md bg-black/55 text-xs font-medium text-sky-100 whitespace-nowrap ${
+                        physicalHorizontal ? '-rotate-90' : ''
+                      }`}
+                    >
+                      {physicalHorizontal ? 'NID Area (Horizontal)' : 'NID Area · Rotate Phone Sideways'}
+                    </span>
+                  </div>
+                )
               ) : (
-                <div className="h-[80%] max-w-[90%] aspect-[210/297] border border-dashed border-white/40 rounded-md" />
+                <div className="h-[82%] max-w-[92%] aspect-[210/297] border border-dashed border-white/45 rounded-md" />
               )}
             </div>
           )}
         </div>
-
-        {/* Enforce Horizontal Mobile Orientation for NID Scans */}
-        {cameraActive && requireHorizontalRotate && (
-          <div className="absolute inset-0 z-30 bg-slate-950/88 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center gap-4">
-            <div className="w-20 h-20 rounded-2xl bg-white/10 border border-white/20 flex items-center justify-center text-sky-300">
-              <Smartphone className="w-10 h-10 -rotate-90 transition-transform" />
-            </div>
-            <div className="space-y-1.5 max-w-xs">
-              <p className="text-base font-semibold text-white">
-                Keep Mobile Horizontally
-              </p>
-              <p className="text-xs text-slate-300 leading-relaxed">
-                Rotate your phone sideways to scan your NID card accurately with sharp surface &amp; edge detection.
-              </p>
-            </div>
-          </div>
-        )}
 
         {/* Optional Live Text Drawer */}
         {cameraActive && showLiveText && liveSeenText && (
@@ -1052,7 +1056,7 @@ export function CameraScanner({
         )}
 
         {/* Live Angle & Placement Subtitle */}
-        {cameraActive && !requireHorizontalRotate && (
+        {cameraActive && (
           <div className="pointer-events-none absolute inset-x-4 bottom-4 z-20 flex justify-center">
             <p
               className={`px-3 py-1 rounded-md text-xs font-medium text-center shadow-sm backdrop-blur-sm transition-colors ${
@@ -1112,7 +1116,7 @@ export function CameraScanner({
         <button
           type="button"
           onClick={() => void captureHighResPhoto(liveQuad, true)}
-          disabled={!cameraActive || disabled || capturing || requireHorizontalRotate}
+          disabled={!cameraActive || disabled || capturing}
           className="min-h-[44px] px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-xl border border-white/25 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
         >
           <Crop className="w-4 h-4" />
@@ -1122,18 +1126,16 @@ export function CameraScanner({
         <button
           type="button"
           onClick={() => void captureHighResPhoto(liveQuad, !liveQuad)}
-          disabled={!cameraActive || disabled || capturing || requireHorizontalRotate}
+          disabled={!cameraActive || disabled || capturing}
           className="min-h-[44px] px-4 sm:px-6 py-2 text-xs sm:text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
         >
           <Camera className="w-4 h-4" />
           <span>
-            {requireHorizontalRotate
-              ? 'Rotate Horizontally'
-              : capturing
-                ? 'Capturing...'
-                : liveQuad
-                  ? 'Capture'
-                  : 'Capture & Set Corners'}
+            {capturing
+              ? 'Capturing...'
+              : liveQuad
+                ? 'Capture'
+                : 'Capture & Set Corners'}
           </span>
         </button>
       </div>
