@@ -5,6 +5,7 @@ import {
   AlignJustify,
   AlignLeft,
   CloudUpload,
+  Crop,
   Download,
   FileText,
   Loader2,
@@ -22,7 +23,13 @@ import type {
   TextAlignMode,
 } from '../types';
 import { CameraScanner } from './CameraScanner';
-import { processAndEnhanceScan } from '../lib/imageProcessor';
+import { CornerAdjustModal } from './CornerAdjustModal';
+import {
+  compressForCloudSync,
+  detectQuadFromImageUrl,
+  processAndEnhanceScan,
+} from '../lib/imageProcessor';
+import type { QuadPoints } from '../lib/perspectiveScanner';
 import { generateDocumentA4Pdf } from '../lib/pdfGenerator';
 import { createScanJob, updateScanJobFields } from '../lib/firebase';
 
@@ -33,6 +40,7 @@ interface DocumentStudioProps {
   onColorModeChange: (mode: ColorMode) => void;
   editingJob: ScanJob | null;
   onClearEditing: () => void;
+  onExitScanner?: () => void;
   onSaved: (jobId: string, pickupCode: string) => void;
 }
 
@@ -45,6 +53,13 @@ function makePickupCode(): string {
   return code;
 }
 
+const FULL_QUAD: QuadPoints = [
+  { x: 0.04, y: 0.04 },
+  { x: 0.96, y: 0.04 },
+  { x: 0.96, y: 0.96 },
+  { x: 0.04, y: 0.96 },
+];
+
 export function DocumentStudio({
   user,
   onRequestLogin,
@@ -52,11 +67,14 @@ export function DocumentStudio({
   onColorModeChange,
   editingJob,
   onClearEditing,
+  onExitScanner,
   onSaved,
 }: DocumentStudioProps) {
   const [rawImage, setRawImage] = useState<string | null>(null);
   const [enhancedImage, setEnhancedImage] = useState<string | null>(null);
+  const [quad, setQuad] = useState<QuadPoints | null>(null);
   const [boundingBox, setBoundingBox] = useState<BoundingBox>({ ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 });
+  const [adjustingCorners, setAdjustingCorners] = useState(false);
 
   const [title, setTitle] = useState('Scanned Document');
   const [language, setLanguage] = useState('Auto-detected');
@@ -67,8 +85,8 @@ export function DocumentStudio({
   const [textAlign, setTextAlign] = useState<TextAlignMode>('left');
   const [copies, setCopies] = useState(1);
 
-  const [contrast, setContrast] = useState(1.38);
-  const [brightness, setBrightness] = useState(12);
+  const [contrast, setContrast] = useState(1.45);
+  const [brightness, setBrightness] = useState(14);
   const [previewTab, setPreviewTab] = useState<'scan' | 'text'>('scan');
 
   const [extractingText, setExtractingText] = useState(false);
@@ -83,6 +101,7 @@ export function DocumentStudio({
     if (editingJob && editingJob.scanType === 'document') {
       setRawImage(editingJob.frontImageData);
       setEnhancedImage(editingJob.frontImageData);
+      setQuad(null);
       setBoundingBox({ ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 });
       setTitle(editingJob.title);
       setLanguage(editingJob.language);
@@ -103,6 +122,7 @@ export function DocumentStudio({
     async function refreshImage() {
       if (!rawImage) return;
       const next = await processAndEnhanceScan(rawImage, {
+        quad,
         boundingBox,
         colorMode,
         scanType: 'document',
@@ -117,17 +137,20 @@ export function DocumentStudio({
     return () => {
       cancelled = true;
     };
-  }, [rawImage, boundingBox, colorMode, contrast, brightness]);
+  }, [rawImage, quad, boundingBox, colorMode, contrast, brightness]);
 
-  const handleCaptureDocument = async (dataUrl: string, fromGuideCrop: boolean) => {
+  const handleCaptureDocument = async (dataUrl: string, detectedQuad: QuadPoints | null) => {
     setRawImage(dataUrl);
     setErrorMessage(null);
     const fullBox: BoundingBox = { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 };
     setBoundingBox(fullBox);
 
     try {
-      // Instant local background removal & sharpening (< 250ms)
+      const resolvedQuad = detectedQuad ?? (await detectQuadFromImageUrl(dataUrl));
+      setQuad(resolvedQuad);
+
       const enhanced = await processAndEnhanceScan(dataUrl, {
+        quad: resolvedQuad,
         boundingBox: fullBox,
         colorMode,
         scanType: 'document',
@@ -135,9 +158,12 @@ export function DocumentStudio({
         brightness,
       });
       setEnhancedImage(enhanced);
-      setStatusMessage('Background removed & document enhanced.');
+      setStatusMessage(
+        resolvedQuad
+          ? 'Straightened & paper background cleaned.'
+          : 'Document enhanced. Tap Crop Corners if you want to adjust edges.'
+      );
 
-      // Non-blocking background text extraction so user never waits for preview/export
       if (user) {
         setExtractingText(true);
         void (async () => {
@@ -162,7 +188,7 @@ export function DocumentStudio({
             const contentType = res.headers.get('content-type') || '';
             if (res.ok && contentType.includes('application/json')) {
               const data = (await res.json()) as DocumentExtractResponse;
-              if (!fromGuideCrop && data.boundingBox) {
+              if (!resolvedQuad && data.boundingBox) {
                 setBoundingBox(data.boundingBox);
               }
               setLanguage(data.detectedLanguage || 'Auto-detected');
@@ -173,7 +199,7 @@ export function DocumentStudio({
               }
             }
           } catch {
-            // Instant local enhanced image remains ready
+            // Keep instant local enhanced image
           } finally {
             setExtractingText(false);
           }
@@ -182,6 +208,21 @@ export function DocumentStudio({
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to process document.');
     }
+  };
+
+  const handleApplyCornerAdjust = async (nextQuad: QuadPoints) => {
+    setAdjustingCorners(false);
+    setQuad(nextQuad);
+    if (!rawImage) return;
+    const enhanced = await processAndEnhanceScan(rawImage, {
+      quad: nextQuad,
+      colorMode,
+      scanType: 'document',
+      contrast,
+      brightness,
+    });
+    setEnhancedImage(enhanced);
+    setStatusMessage('Straightened & cleaned paper background.');
   };
 
   const handleSaveToCloud = async () => {
@@ -210,6 +251,7 @@ export function DocumentStudio({
       } else {
         const id = `doc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         const expiresAtMs = Date.now() + 2 * 60 * 60 * 1000;
+        const syncImg = await compressForCloudSync(enhancedImage);
         await createScanJob({
           id,
           ownerId: user.uid,
@@ -225,7 +267,7 @@ export function DocumentStudio({
           fontSize,
           lineHeight,
           textAlign,
-          frontImageData: enhancedImage,
+          frontImageData: syncImg,
           backImageData: '',
           printStatus: 'ready',
           expiresAtMs,
@@ -325,6 +367,7 @@ export function DocumentStudio({
   const handleReset = () => {
     setRawImage(null);
     setEnhancedImage(null);
+    setQuad(null);
     setExtractedText('');
     setTitle('Scanned Document');
     setLanguage('Auto-detected');
@@ -337,18 +380,26 @@ export function DocumentStudio({
 
   if (!rawImage) {
     return (
-      <div className="max-w-3xl mx-auto">
-        <CameraScanner
-          mode="document"
-          label="Scan Plain Paper or Printed Document"
-          onCapture={(url, fromGuide) => void handleCaptureDocument(url, fromGuide)}
-        />
-      </div>
+      <CameraScanner
+        mode="document"
+        label="Scan A4 Document"
+        onCapture={(url, detectedQuad) => void handleCaptureDocument(url, detectedQuad)}
+        onCancel={onExitScanner}
+      />
     );
   }
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {adjustingCorners && (
+        <CornerAdjustModal
+          rawImageUrl={rawImage}
+          initialQuad={quad ?? FULL_QUAD}
+          onApply={(nextQ) => void handleApplyCornerAdjust(nextQ)}
+          onClose={() => setAdjustingCorners(false)}
+        />
+      )}
+
       <div className="lg:col-span-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -356,33 +407,44 @@ export function DocumentStudio({
               A4 Page Preview
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {colorMode === 'bw' ? 'Black & White' : 'Full Color'} · Pure White Background
+              {colorMode === 'bw' ? 'Black & White' : 'Full Color'} · Pure White Paper
             </p>
           </div>
 
-          <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setPreviewTab('scan')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                previewTab === 'scan'
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
+              onClick={() => setAdjustingCorners(true)}
+              className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
             >
-              Cleaned Scan
+              <Crop className="w-3.5 h-3.5" />
+              <span>Adjust Corners</span>
             </button>
-            <button
-              type="button"
-              onClick={() => setPreviewTab('text')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                previewTab === 'text'
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              Typeset Text
-            </button>
+
+            <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setPreviewTab('scan')}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                  previewTab === 'scan'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                Cleaned Scan
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewTab('text')}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                  previewTab === 'text'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                Typeset Text
+              </button>
+            </div>
           </div>
         </div>
 

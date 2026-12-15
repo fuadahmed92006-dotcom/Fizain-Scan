@@ -1,23 +1,64 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, RefreshCw, Upload, X } from 'lucide-react';
 import type { ScanType } from '../types';
-import { fileToDataUrl } from '../lib/imageProcessor';
+import { fileToDataUrl, loadImageElement } from '../lib/imageProcessor';
+import { detectDocumentQuad, type Point2D, type QuadPoints } from '../lib/perspectiveScanner';
 
 interface CameraScannerProps {
   mode: ScanType;
   label: string;
-  onCapture: (dataUrl: string, fromGuideCrop: boolean) => void;
+  onCapture: (dataUrl: string, detectedQuad: QuadPoints | null) => void;
   onCancel?: () => void;
   disabled?: boolean;
+}
+
+interface ImageCaptureLike {
+  takePhoto: (photoSettings?: { imageWidth?: number; imageHeight?: number }) => Promise<Blob>;
+  getPhotoCapabilities?: () => Promise<{ imageWidth?: { max?: number }; imageHeight?: { max?: number } }>;
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('Failed to decode photo blob.'));
+    };
+    reader.onerror = () => reject(new Error('Failed to read captured photo.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+function lerpQuad(prev: QuadPoints, next: QuadPoints, t: number): QuadPoints {
+  return [
+    { x: lerp(prev[0].x, next[0].x, t), y: lerp(prev[0].y, next[0].y, t) },
+    { x: lerp(prev[1].x, next[1].x, t), y: lerp(prev[1].y, next[1].y, t) },
+    { x: lerp(prev[2].x, next[2].x, t), y: lerp(prev[2].y, next[2].y, t) },
+    { x: lerp(prev[3].x, next[3].x, t), y: lerp(prev[3].y, next[3].y, t) },
+  ];
+}
+
+function maxCornerMove(a: QuadPoints, b: QuadPoints): number {
+  let m = 0;
+  for (let i = 0; i < 4; i++) {
+    const d = Math.hypot(a[i].x - b[i].x, a[i].y - b[i].y);
+    if (d > m) m = d;
+  }
+  return m;
 }
 
 export function CameraScanner({ mode, label, onCapture, onCancel, disabled }: CameraScannerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const guideRef = useRef<HTMLDivElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const prevFrameRef = useRef<Uint8Array | null>(null);
+
+  const smoothQuadRef = useRef<QuadPoints | null>(null);
+  const lastStableQuadRef = useRef<QuadPoints | null>(null);
   const stableTicksRef = useRef(0);
   const capturedLockRef = useRef(false);
 
@@ -25,8 +66,11 @@ export function CameraScanner({ mode, label, onCapture, onCancel, disabled }: Ca
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  const [capturing, setCapturing] = useState(false);
   const [autoCapture, setAutoCapture] = useState(true);
+  const [liveQuad, setLiveQuad] = useState<QuadPoints | null>(null);
   const [alignState, setAlignState] = useState<'searching' | 'aligning' | 'locked'>('searching');
+  const [resolutionLabel, setResolutionLabel] = useState<string>('');
 
   const stopStream = useCallback(() => {
     if (streamRef.current) {
@@ -47,23 +91,61 @@ export function CameraScanner({ mode, label, onCapture, onCancel, disabled }: Ca
       stopStream();
       capturedLockRef.current = false;
       stableTicksRef.current = 0;
-      prevFrameRef.current = null;
+      smoothQuadRef.current = null;
+      lastStableQuadRef.current = null;
+      setLiveQuad(null);
       setAlignState('searching');
       setStarting(true);
       setCameraError(null);
+
       try {
+        const isPortraitViewport = window.innerHeight >= window.innerWidth;
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: requestedFacing },
-            width: { ideal: 1920 },
-            height: { ideal: 1080 },
+            width: { ideal: isPortraitViewport ? 2160 : 3840 },
+            height: { ideal: isPortraitViewport ? 3840 : 2160 },
           },
           audio: false,
         });
+
+        const videoTrack = stream.getVideoTracks()[0];
+        if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
+          try {
+            const caps = videoTrack.getCapabilities() as MediaTrackCapabilities & {
+              focusMode?: string[];
+            };
+            const maxW = caps.width?.max;
+            const maxH = caps.height?.max;
+            const advanced: Array<Record<string, unknown>> = [];
+            if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+              advanced.push({ focusMode: 'continuous' });
+            }
+            const constraintPatch: MediaTrackConstraints & { advanced?: Array<Record<string, unknown>> } = {};
+            if (maxW && maxH) {
+              constraintPatch.width = { ideal: Math.min(4096, maxW) };
+              constraintPatch.height = { ideal: Math.min(4096, maxH) };
+            }
+            if (advanced.length > 0) {
+              constraintPatch.advanced = advanced;
+            }
+            if (Object.keys(constraintPatch).length > 0) {
+              await videoTrack.applyConstraints(constraintPatch);
+            }
+          } catch {
+            // Device refused high constraint override; keep active stream
+          }
+        }
+
         streamRef.current = stream;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
+          const vw = videoRef.current.videoWidth;
+          const vh = videoRef.current.videoHeight;
+          if (vw && vh) {
+            setResolutionLabel(`${vw}×${vh}`);
+          }
         }
         setCameraActive(true);
       } catch (err) {
@@ -89,76 +171,118 @@ export function CameraScanner({ mode, label, onCapture, onCancel, disabled }: Ca
   }, [facingMode, startCamera, stopStream]);
 
   /**
-   * Computes exact source crop coordinates inside the <video> matching the guide box
-   * under CSS object-cover, so the scan is tightly cropped with zero desk clutter.
+   * Maps a normalized quad in visible container coordinates (0..1)
+   * back into normalized coordinates (0..1) of the underlying camera sensor frame
+   * (undoing CSS object-cover clipping).
    */
-  const getGuideCropRect = useCallback(() => {
-    const video = videoRef.current;
-    const container = containerRef.current;
-    const guide = guideRef.current;
-    if (!video || !container || !guide || !video.videoWidth || !video.videoHeight) {
-      return null;
-    }
+  const mapViewportQuadToSensorQuad = useCallback(
+    (vpQuad: QuadPoints, sensorW: number, sensorH: number): QuadPoints => {
+      const container = containerRef.current;
+      if (!container) return vpQuad;
+      const cRect = container.getBoundingClientRect();
+      const scale = Math.max(cRect.width / sensorW, cRect.height / sensorH);
+      const renderedW = sensorW * scale;
+      const renderedH = sensorH * scale;
+      const offsetX = (renderedW - cRect.width) / 2;
+      const offsetY = (renderedH - cRect.height) / 2;
 
-    const vW = video.videoWidth;
-    const vH = video.videoHeight;
-    const cRect = container.getBoundingClientRect();
-    const gRect = guide.getBoundingClientRect();
+      const mapPt = (p: Point2D): Point2D => {
+        const sx = (p.x * cRect.width + offsetX) / renderedW;
+        const sy = (p.y * cRect.height + offsetY) / renderedH;
+        return {
+          x: Math.max(0, Math.min(1, sx)),
+          y: Math.max(0, Math.min(1, sy)),
+        };
+      };
 
-    const scale = Math.max(cRect.width / vW, cRect.height / vH);
-    const renderedW = vW * scale;
-    const renderedH = vH * scale;
-    const offsetX = (renderedW - cRect.width) / 2;
-    const offsetY = (renderedH - cRect.height) / 2;
+      return [mapPt(vpQuad[0]), mapPt(vpQuad[1]), mapPt(vpQuad[2]), mapPt(vpQuad[3])];
+    },
+    []
+  );
 
-    const gx = gRect.left - cRect.left + offsetX;
-    const gy = gRect.top - cRect.top + offsetY;
+  /**
+   * Captures the highest-possible resolution still photo using ImageCapture.takePhoto()
+   * when supported by the phone browser, falling back to full-res video frame snapshot.
+   */
+  const captureHighResPhoto = useCallback(
+    async (detectedViewportQuad: QuadPoints | null) => {
+      if (capturedLockRef.current || disabled) return;
+      const video = videoRef.current;
+      if (!video || !cameraActive) return;
+      capturedLockRef.current = true;
+      setCapturing(true);
 
-    const sx = Math.max(0, Math.round(gx / scale));
-    const sy = Math.max(0, Math.round(gy / scale));
-    const sw = Math.min(vW - sx, Math.round(gRect.width / scale));
-    const sh = Math.min(vH - sy, Math.round(gRect.height / scale));
+      try {
+        const track = streamRef.current?.getVideoTracks()[0];
+        let capturedUrl: string | null = null;
+        let photoW = video.videoWidth || 1080;
+        let photoH = video.videoHeight || 1920;
 
-    return { sx, sy, sw, sh };
-  }, []);
+        // Try hardware still photo capture via ImageCapture API for maximum smartphone detail
+        const ImageCaptureCtor = (window as unknown as { ImageCapture?: new (t: MediaStreamTrack) => ImageCaptureLike })
+          .ImageCapture;
 
-  const captureCurrentFrame = useCallback(() => {
-    if (capturedLockRef.current || disabled) return;
-    const video = videoRef.current;
-    if (!video || !cameraActive) return;
-    capturedLockRef.current = true;
+        if (track && ImageCaptureCtor) {
+          try {
+            const ic = new ImageCaptureCtor(track);
+            let photoSettings: { imageWidth?: number; imageHeight?: number } | undefined;
+            if (typeof ic.getPhotoCapabilities === 'function') {
+              const pCaps = await ic.getPhotoCapabilities().catch(() => null);
+              if (pCaps?.imageWidth?.max && pCaps?.imageHeight?.max) {
+                photoSettings = {
+                  imageWidth: Math.min(4096, pCaps.imageWidth.max),
+                  imageHeight: Math.min(4096, pCaps.imageHeight.max),
+                };
+              }
+            }
+            const blob = await ic.takePhoto(photoSettings);
+            const url = await blobToDataUrl(blob);
+            const decoded = await loadImageElement(url);
+            photoW = decoded.naturalWidth || photoW;
+            photoH = decoded.naturalHeight || photoH;
+            capturedUrl = url;
+          } catch {
+            capturedUrl = null;
+          }
+        }
 
-    const crop = getGuideCropRect();
-    const canvas = document.createElement('canvas');
+        // Fallback: full-sensor video frame snapshot
+        if (!capturedUrl) {
+          const vW = video.videoWidth || 1080;
+          const vH = video.videoHeight || 1920;
+          photoW = vW;
+          photoH = vH;
+          const canvas = document.createElement('canvas');
+          canvas.width = vW;
+          canvas.height = vH;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return;
+          ctx.drawImage(video, 0, 0, vW, vH);
+          capturedUrl = canvas.toDataURL('image/jpeg', 0.96);
+        }
 
-    if (crop && crop.sw > 120 && crop.sh > 120) {
-      canvas.width = crop.sw;
-      canvas.height = crop.sh;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      ctx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, crop.sw, crop.sh);
-    } else {
-      const w = video.videoWidth || 1280;
-      const h = video.videoHeight || 720;
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      ctx.drawImage(video, 0, 0, w, h);
-    }
+        // Map viewport perspective quad onto captured full-res image coordinates
+        let sensorQuad: QuadPoints | null = null;
+        if (detectedViewportQuad) {
+          sensorQuad = mapViewportQuadToSensorQuad(detectedViewportQuad, photoW, photoH);
+        }
 
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
-    stopStream();
-    onCapture(dataUrl, Boolean(crop));
-  }, [cameraActive, disabled, getGuideCropRect, onCapture, stopStream]);
+        stopStream();
+        onCapture(capturedUrl, sensorQuad);
+      } finally {
+        setCapturing(false);
+      }
+    },
+    [cameraActive, disabled, mapViewportQuadToSensorQuad, onCapture, stopStream]
+  );
 
-  // Real-time alignment & stability auto-capture loop (~8 fps)
+  // Live perspective quad detection (~10 fps) on visible viewport
   useEffect(() => {
-    if (!cameraActive || !autoCapture || disabled) return;
+    if (!cameraActive || disabled) return;
 
     const probeCanvas = document.createElement('canvas');
     const pw = 160;
-    const ph = 120;
+    const ph = 214;
     probeCanvas.width = pw;
     probeCanvas.height = ph;
     const probeCtx = probeCanvas.getContext('2d', { willReadFrequently: true });
@@ -167,65 +291,68 @@ export function CameraScanner({ mode, label, onCapture, onCancel, disabled }: Ca
     const timer = window.setInterval(() => {
       if (capturedLockRef.current) return;
       const video = videoRef.current;
-      const crop = getGuideCropRect();
-      if (!video || !crop || crop.sw < 80 || crop.sh < 80) return;
+      const container = containerRef.current;
+      if (!video || !container || !video.videoWidth || !video.videoHeight) return;
 
-      probeCtx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, pw, ph);
-      const pixels = probeCtx.getImageData(0, 0, pw, ph).data;
+      const vW = video.videoWidth;
+      const vH = video.videoHeight;
+      const cRect = container.getBoundingClientRect();
+      if (cRect.width < 50 || cRect.height < 50) return;
 
-      // 1. Measure sharpness & document detail inside the guide box
-      let edgeEnergy = 0;
-      let brightSum = 0;
-      const lums = new Uint8Array(pw * ph);
+      // Render exact object-cover visible region into probeCanvas
+      const scale = Math.max(cRect.width / vW, cRect.height / vH);
+      const renderedW = vW * scale;
+      const renderedH = vH * scale;
+      const offsetX = (renderedW - cRect.width) / 2;
+      const offsetY = (renderedH - cRect.height) / 2;
 
-      for (let y = 0; y < ph; y++) {
-        for (let x = 0; x < pw; x++) {
-          const i = (y * pw + x) * 4;
-          const lum = Math.round(0.299 * pixels[i] + 0.587 * pixels[i + 1] + 0.114 * pixels[i + 2]);
-          lums[y * pw + x] = lum;
-          brightSum += lum;
-          if (x > 0 && y > 0) {
-            const dx = Math.abs(lum - lums[y * pw + (x - 1)]);
-            const dy = Math.abs(lum - lums[(y - 1) * pw + x]);
-            if (dx + dy > 22) edgeEnergy++;
+      const sx = Math.max(0, offsetX / scale);
+      const sy = Math.max(0, offsetY / scale);
+      const sw = Math.min(vW - sx, cRect.width / scale);
+      const sh = Math.min(vH - sy, cRect.height / scale);
+
+      probeCtx.drawImage(video, sx, sy, sw, sh, 0, 0, pw, ph);
+      const rgba = probeCtx.getImageData(0, 0, pw, ph).data;
+      const detected = detectDocumentQuad(rgba, pw, ph);
+
+      if (detected) {
+        const smoothed = smoothQuadRef.current
+          ? lerpQuad(smoothQuadRef.current, detected, 0.38)
+          : detected;
+        smoothQuadRef.current = smoothed;
+        setLiveQuad(smoothed);
+
+        if (autoCapture) {
+          const prevStable = lastStableQuadRef.current;
+          const move = prevStable ? maxCornerMove(prevStable, smoothed) : 1;
+          lastStableQuadRef.current = smoothed;
+
+          if (move < 0.024) {
+            stableTicksRef.current += 1;
+            if (stableTicksRef.current >= 6) {
+              setAlignState('locked');
+              void captureHighResPhoto(smoothed);
+            } else if (stableTicksRef.current >= 2) {
+              setAlignState('aligning');
+            }
+          } else {
+            stableTicksRef.current = 0;
+            setAlignState('aligning');
           }
-        }
-      }
-
-      const avgBright = brightSum / (pw * ph);
-      const edgeRatio = edgeEnergy / (pw * ph);
-
-      // 2. Measure frame-to-frame hand stability
-      let motion = 999;
-      if (prevFrameRef.current) {
-        let diffSum = 0;
-        for (let k = 0; k < lums.length; k += 2) {
-          diffSum += Math.abs(lums[k] - prevFrameRef.current[k]);
-        }
-        motion = diffSum / (lums.length / 2);
-      }
-      prevFrameRef.current = lums;
-
-      // Document/ID present = decent lighting + readable text/card detail + steady hand
-      const hasDocumentContent = avgBright > 60 && edgeRatio > 0.055;
-      const isSteady = motion < 4.5;
-
-      if (hasDocumentContent && isSteady) {
-        stableTicksRef.current += 1;
-        if (stableTicksRef.current >= 6) {
-          setAlignState('locked');
-          captureCurrentFrame();
-        } else if (stableTicksRef.current >= 2) {
+        } else {
           setAlignState('aligning');
         }
       } else {
-        stableTicksRef.current = Math.max(0, stableTicksRef.current - 1);
-        setAlignState(hasDocumentContent ? 'aligning' : 'searching');
+        smoothQuadRef.current = null;
+        lastStableQuadRef.current = null;
+        stableTicksRef.current = 0;
+        setLiveQuad(null);
+        setAlignState('searching');
       }
-    }, 140);
+    }, 110);
 
     return () => window.clearInterval(timer);
-  }, [autoCapture, cameraActive, captureCurrentFrame, disabled, getGuideCropRect]);
+  }, [autoCapture, cameraActive, captureHighResPhoto, disabled]);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -233,7 +360,7 @@ export function CameraScanner({ mode, label, onCapture, onCancel, disabled }: Ca
     try {
       const dataUrl = await fileToDataUrl(file);
       stopStream();
-      onCapture(dataUrl, false);
+      onCapture(dataUrl, null);
     } catch {
       setCameraError('Could not read that image file. Please try JPEG, PNG, or WebP.');
     } finally {
@@ -241,47 +368,49 @@ export function CameraScanner({ mode, label, onCapture, onCancel, disabled }: Ca
     }
   };
 
-  const frameBorderClass =
-    alignState === 'locked'
-      ? 'border-emerald-400'
-      : alignState === 'aligning'
-        ? 'border-amber-300'
-        : 'border-white/85';
+  const polyPoints = liveQuad
+    ? liveQuad.map((p) => `${(p.x * 100).toFixed(2)},${(p.y * 100).toFixed(2)}`).join(' ')
+    : '';
 
   return (
-    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 dark:border-slate-800">
-        <div>
-          <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">{label}</p>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            {autoCapture
-              ? alignState === 'aligning'
-                ? 'Hold steady — auto-capturing...'
-                : 'Align inside the frame for automatic instant capture.'
-              : 'Align inside the frame and press Capture.'}
+    <div className="fixed inset-0 z-50 bg-black flex flex-col select-none">
+      {/* Top Bar */}
+      <div className="relative z-20 flex items-center justify-between gap-3 px-4 py-3 bg-black/75 backdrop-blur-md border-b border-white/10">
+        <div className="min-w-0">
+          <p className="text-sm font-semibold text-white truncate">{label}</p>
+          <p className="text-[11px] text-slate-300 truncate">
+            {capturing
+              ? 'Capturing full-resolution frame...'
+              : liveQuad
+                ? alignState === 'aligning'
+                  ? 'Document detected — hold steady...'
+                  : 'Edges locked'
+                : 'Point camera at document over a contrasting surface'}
+            {resolutionLabel ? ` · ${resolutionLabel}` : ''}
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setAutoCapture((prev) => !prev)}
-            className={`min-h-[38px] px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+            className={`min-h-[40px] px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
               autoCapture
-                ? 'border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
-                : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+                : 'border-white/20 bg-white/10 text-slate-200'
             }`}
           >
-            Auto-Capture: {autoCapture ? 'On' : 'Off'}
+            Auto: {autoCapture ? 'On' : 'Off'}
           </button>
 
           <button
             type="button"
             onClick={() => setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'))}
-            className="min-h-[38px] px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            aria-label="Flip camera"
+            className="min-h-[40px] px-3 py-1.5 text-xs font-medium rounded-lg border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            <span>Flip</span>
+            <span className="hidden sm:inline">Flip</span>
           </button>
 
           {onCancel && (
@@ -292,7 +421,7 @@ export function CameraScanner({ mode, label, onCapture, onCancel, disabled }: Ca
                 onCancel();
               }}
               aria-label="Close camera"
-              className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -300,9 +429,10 @@ export function CameraScanner({ mode, label, onCapture, onCancel, disabled }: Ca
         </div>
       </div>
 
+      {/* Full-Screen Live Camera + Live Google Docs-Style Perspective Quad Overlay */}
       <div
         ref={containerRef}
-        className="relative bg-slate-950 aspect-[4/3] sm:aspect-[16/10] flex items-center justify-center overflow-hidden"
+        className="relative flex-1 w-full overflow-hidden flex items-center justify-center bg-slate-950"
       >
         <video
           ref={videoRef}
@@ -311,20 +441,46 @@ export function CameraScanner({ mode, label, onCapture, onCancel, disabled }: Ca
           className={`w-full h-full object-cover ${cameraActive ? 'opacity-100' : 'opacity-0'}`}
         />
 
-        {cameraActive && (
+        {/* Live Perspective Polygon Overlay */}
+        {cameraActive && liveQuad && (
+          <svg
+            viewBox="0 0 100 100"
+            preserveAspectRatio="none"
+            className="pointer-events-none absolute inset-0 w-full h-full"
+          >
+            <polygon
+              points={polyPoints}
+              fill={alignState === 'locked' ? 'rgba(16, 185, 129, 0.18)' : 'rgba(59, 130, 246, 0.16)'}
+              stroke={alignState === 'locked' ? '#10b981' : '#3b82f6'}
+              strokeWidth="0.6"
+              vectorEffect="non-scaling-stroke"
+            />
+            {liveQuad.map((pt, idx) => (
+              <circle
+                key={idx}
+                cx={pt.x * 100}
+                cy={pt.y * 100}
+                r="1.1"
+                fill={alignState === 'locked' ? '#10b981' : '#3b82f6'}
+                stroke="#ffffff"
+                strokeWidth="0.3"
+              />
+            ))}
+          </svg>
+        )}
+
+        {/* Fallback framing hint when edge quad isn't locked yet */}
+        {cameraActive && !liveQuad && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-5">
             <div
-              ref={guideRef}
-              className={`relative border-2 ${frameBorderClass} transition-colors duration-150 rounded-lg shadow-[0_0_0_9999px_rgba(2,6,23,0.48)] ${
-                mode === 'nid' ? 'w-full max-w-[440px] aspect-[1.586/1]' : 'h-full max-h-[92%] aspect-[1/1.414]'
+              className={`border border-dashed border-white/55 rounded-md flex items-center justify-center ${
+                mode === 'nid'
+                  ? 'w-[88vw] max-w-[440px] aspect-[1.586/1]'
+                  : 'h-[82%] max-w-[92%] aspect-[210/297]'
               }`}
             >
-              <span className="absolute -top-6 left-1/2 -translate-x-1/2 text-[11px] font-medium text-white bg-slate-900/85 px-2.5 py-0.5 rounded whitespace-nowrap">
-                {alignState === 'aligning'
-                  ? 'Hold Steady...'
-                  : mode === 'nid'
-                    ? 'Fit ID Card Inside Frame'
-                    : 'Fit Document Page Inside Frame'}
+              <span className="text-xs font-medium text-white/90 bg-black/55 px-3 py-1 rounded">
+                {mode === 'nid' ? 'Searching for ID card edges...' : 'Searching for document edges...'}
               </span>
             </div>
           </div>
@@ -332,17 +488,17 @@ export function CameraScanner({ mode, label, onCapture, onCancel, disabled }: Ca
 
         {!cameraActive && (
           <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center gap-3">
-            <div className="w-12 h-12 rounded-xl bg-slate-800 text-slate-200 flex items-center justify-center">
-              <Camera className="w-6 h-6" />
+            <div className="w-14 h-14 rounded-2xl bg-slate-800 text-slate-200 flex items-center justify-center">
+              <Camera className="w-7 h-7" />
             </div>
             <p className="text-sm font-medium text-slate-100 max-w-sm">
-              {starting ? 'Starting live camera...' : cameraError || 'Camera paused.'}
+              {starting ? 'Starting max-resolution camera...' : cameraError || 'Camera paused.'}
             </p>
             {!starting && (
               <button
                 type="button"
                 onClick={() => void startCamera(facingMode)}
-                className="px-4 py-2 text-xs font-medium rounded-lg bg-slate-800 text-slate-100 hover:bg-slate-700 transition-colors cursor-pointer"
+                className="min-h-[44px] px-5 py-2 text-xs font-medium rounded-xl bg-slate-800 text-slate-100 hover:bg-slate-700 transition-colors cursor-pointer"
               >
                 Retry Camera
               </button>
@@ -351,7 +507,8 @@ export function CameraScanner({ mode, label, onCapture, onCancel, disabled }: Ca
         )}
       </div>
 
-      <div className="p-4 flex flex-wrap items-center justify-between gap-3 bg-slate-50 dark:bg-slate-900/70 border-t border-slate-200 dark:border-slate-800">
+      {/* Bottom Shutter Bar */}
+      <div className="relative z-20 px-4 py-4 bg-black/80 backdrop-blur-md border-t border-white/10 flex items-center justify-between gap-4">
         <input
           ref={fileInputRef}
           type="file"
@@ -363,8 +520,8 @@ export function CameraScanner({ mode, label, onCapture, onCancel, disabled }: Ca
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
-          disabled={disabled}
-          className="min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+          disabled={disabled || capturing}
+          className="min-h-[48px] px-4 py-2.5 text-sm font-medium rounded-xl border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
         >
           <Upload className="w-4 h-4" />
           <span>Upload Photo</span>
@@ -372,12 +529,12 @@ export function CameraScanner({ mode, label, onCapture, onCancel, disabled }: Ca
 
         <button
           type="button"
-          onClick={captureCurrentFrame}
-          disabled={!cameraActive || disabled}
-          className="min-h-[44px] px-6 py-2.5 text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          onClick={() => void captureHighResPhoto(liveQuad)}
+          disabled={!cameraActive || disabled || capturing}
+          className="min-h-[48px] px-6 py-2.5 text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
         >
           <Camera className="w-4 h-4" />
-          <span>Capture Now</span>
+          <span>{capturing ? 'Capturing...' : 'Capture Scan'}</span>
         </button>
       </div>
     </div>

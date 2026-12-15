@@ -390,6 +390,7 @@ function FizainScanWorkspace() {
                     onColorModeChange={handleColorPick}
                     editingJob={editingJob}
                     onClearEditing={() => setEditingJob(null)}
+                    onExitScanner={() => setScanType(null)}
                     onSaved={(_id, code) =>
                       setNotice(`NID saved to your Google account (Ref ${code}) · Synced across devices for 2 hours.`)
                     }
@@ -402,6 +403,7 @@ function FizainScanWorkspace() {
                     onColorModeChange={handleColorPick}
                     editingJob={editingJob}
                     onClearEditing={() => setEditingJob(null)}
+                    onExitScanner={() => setScanType(null)}
                     onSaved={(_id, code) =>
                       setNotice(`Document saved to your Google account (Ref ${code}) · Synced across devices for 2 hours.`)
                     }

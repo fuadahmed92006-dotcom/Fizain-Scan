@@ -1,9 +1,15 @@
 import { useEffect, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { Check, CloudUpload, Download, Loader2, LogIn, RotateCcw, Share2, SlidersHorizontal } from 'lucide-react';
+import { Check, CloudUpload, Crop, Download, Loader2, LogIn, RotateCcw, Share2, SlidersHorizontal } from 'lucide-react';
 import type { BoundingBox, ColorMode, NidAnalyzeResponse, ScanJob } from '../types';
 import { CameraScanner } from './CameraScanner';
-import { processAndEnhanceScan } from '../lib/imageProcessor';
+import { CornerAdjustModal } from './CornerAdjustModal';
+import {
+  compressForCloudSync,
+  detectQuadFromImageUrl,
+  processAndEnhanceScan,
+} from '../lib/imageProcessor';
+import type { QuadPoints } from '../lib/perspectiveScanner';
 import { generateNidA4Pdf } from '../lib/pdfGenerator';
 import { createScanJob, updateScanJobFields } from '../lib/firebase';
 
@@ -14,12 +20,14 @@ interface NidStudioProps {
   onColorModeChange: (mode: ColorMode) => void;
   editingJob: ScanJob | null;
   onClearEditing: () => void;
+  onExitScanner?: () => void;
   onSaved: (jobId: string, pickupCode: string) => void;
 }
 
 interface CapturedSide {
   raw: string;
   enhanced: string;
+  quad: QuadPoints | null;
   box: BoundingBox;
   rotation: number;
 }
@@ -33,6 +41,13 @@ function makePickupCode(): string {
   return code;
 }
 
+const FULL_QUAD: QuadPoints = [
+  { x: 0.02, y: 0.02 },
+  { x: 0.98, y: 0.02 },
+  { x: 0.98, y: 0.98 },
+  { x: 0.02, y: 0.98 },
+];
+
 export function NidStudio({
   user,
   onRequestLogin,
@@ -40,6 +55,7 @@ export function NidStudio({
   onColorModeChange,
   editingJob,
   onClearEditing,
+  onExitScanner,
   onSaved,
 }: NidStudioProps) {
   const [title, setTitle] = useState('National ID Card');
@@ -50,6 +66,7 @@ export function NidStudio({
   const [front, setFront] = useState<CapturedSide | null>(null);
   const [back, setBack] = useState<CapturedSide | null>(null);
   const [activeCapture, setActiveCapture] = useState<'front' | 'back' | null>('front');
+  const [adjustingSide, setAdjustingSide] = useState<'front' | 'back' | null>(null);
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -66,12 +83,14 @@ export function NidStudio({
       setFront({
         raw: editingJob.frontImageData,
         enhanced: editingJob.frontImageData,
+        quad: null,
         box: { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
         rotation: 0,
       });
       setBack({
         raw: editingJob.backImageData,
         enhanced: editingJob.backImageData,
+        quad: null,
         box: { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
         rotation: 0,
       });
@@ -85,6 +104,7 @@ export function NidStudio({
     async function refreshEnhancements() {
       if (front) {
         const nextFront = await processAndEnhanceScan(front.raw, {
+          quad: front.quad,
           boundingBox: front.box,
           rotationDegrees: front.rotation,
           colorMode,
@@ -98,6 +118,7 @@ export function NidStudio({
       }
       if (back) {
         const nextBack = await processAndEnhanceScan(back.raw, {
+          quad: back.quad,
           boundingBox: back.box,
           rotationDegrees: back.rotation,
           colorMode,
@@ -116,15 +137,20 @@ export function NidStudio({
     return () => {
       cancelled = true;
     };
-  }, [colorMode, contrast, brightness, front?.raw, back?.raw]);
+  }, [colorMode, contrast, brightness, front?.raw, front?.quad, back?.raw, back?.quad]);
 
-  const handleCaptureSide = async (side: 'front' | 'back', rawDataUrl: string, fromGuideCrop: boolean) => {
+  const handleCaptureSide = async (
+    side: 'front' | 'back',
+    rawDataUrl: string,
+    detectedQuad: QuadPoints | null
+  ) => {
     setErrorMessage(null);
     const fullBox: BoundingBox = { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 };
 
     try {
-      // Instant local photostat enhancement (< 250ms)
+      const quad = detectedQuad ?? (await detectQuadFromImageUrl(rawDataUrl));
       const enhanced = await processAndEnhanceScan(rawDataUrl, {
+        quad,
         boundingBox: fullBox,
         rotationDegrees: 0,
         colorMode,
@@ -133,7 +159,7 @@ export function NidStudio({
         brightness,
       });
 
-      const sideData: CapturedSide = { raw: rawDataUrl, enhanced, box: fullBox, rotation: 0 };
+      const sideData: CapturedSide = { raw: rawDataUrl, enhanced, quad, box: fullBox, rotation: 0 };
       if (side === 'front') {
         setFront(sideData);
         setActiveCapture(back ? null : 'back');
@@ -141,15 +167,14 @@ export function NidStudio({
       } else {
         setBack(sideData);
         setActiveCapture(null);
-        setStatusMessage('Both sides ready on A4.');
+        setStatusMessage('Both sides straightened and placed at equal size on A4.');
       }
 
-      // If uploaded from gallery/file (might have outer margins), optionally refine crop in background
-      if (!fromGuideCrop && user) {
+      if (!quad && user) {
         void (async () => {
           try {
             const controller = new AbortController();
-            const timer = window.setTimeout(() => controller.abort(), 4500);
+            const timer = window.setTimeout(() => controller.abort(), 4000);
             const token = await user.getIdToken();
             const mimeMatch = rawDataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
             const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
@@ -169,6 +194,7 @@ export function NidStudio({
             if (res.ok && contentType.includes('application/json')) {
               const data = (await res.json()) as NidAnalyzeResponse;
               const refined = await processAndEnhanceScan(rawDataUrl, {
+                quad: null,
                 boundingBox: data.boundingBox,
                 rotationDegrees: data.rotationDegrees,
                 colorMode,
@@ -179,6 +205,7 @@ export function NidStudio({
               const updated: CapturedSide = {
                 raw: rawDataUrl,
                 enhanced: refined,
+                quad: null,
                 box: data.boundingBox,
                 rotation: data.rotationDegrees,
               };
@@ -193,6 +220,23 @@ export function NidStudio({
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to process ID scan.');
     }
+  };
+
+  const handleApplyCornerAdjust = async (side: 'front' | 'back', quad: QuadPoints) => {
+    const target = side === 'front' ? front : back;
+    setAdjustingSide(null);
+    if (!target) return;
+    const enhanced = await processAndEnhanceScan(target.raw, {
+      quad,
+      colorMode,
+      scanType: 'nid',
+      contrast,
+      brightness,
+    });
+    const updated: CapturedSide = { ...target, quad, enhanced };
+    if (side === 'front') setFront(updated);
+    else setBack(updated);
+    setStatusMessage(`Straightened ${side} side.`);
   };
 
   const handleSaveToCloud = async () => {
@@ -215,6 +259,10 @@ export function NidStudio({
       } else {
         const id = `nid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         const expiresAtMs = Date.now() + 2 * 60 * 60 * 1000;
+        const [syncFront, syncBack] = await Promise.all([
+          compressForCloudSync(front.enhanced),
+          compressForCloudSync(back.enhanced),
+        ]);
         await createScanJob({
           id,
           ownerId: user.uid,
@@ -230,8 +278,8 @@ export function NidStudio({
           fontSize: 12,
           lineHeight: 1.4,
           textAlign: 'left',
-          frontImageData: front.enhanced,
-          backImageData: back.enhanced,
+          frontImageData: syncFront,
+          backImageData: syncBack,
           printStatus: 'ready',
           expiresAtMs,
         });
@@ -326,36 +374,28 @@ export function NidStudio({
     onClearEditing();
   };
 
+  const adjustSideObj = adjustingSide === 'front' ? front : adjustingSide === 'back' ? back : null;
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {adjustingSide && adjustSideObj && (
+        <CornerAdjustModal
+          rawImageUrl={adjustSideObj.raw}
+          initialQuad={adjustSideObj.quad ?? FULL_QUAD}
+          onApply={(q) => void handleApplyCornerAdjust(adjustingSide, q)}
+          onClose={() => setAdjustingSide(null)}
+        />
+      )}
+
       <div className="lg:col-span-7 space-y-4">
         {activeCapture ? (
           <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-400">
-                <span>Step {activeCapture === 'front' ? '1 of 2' : '2 of 2'}</span>
-                <span aria-hidden="true">·</span>
-                <span className="text-slate-900 dark:text-slate-100 font-semibold">
-                  {activeCapture === 'front' ? 'Front Side of ID' : 'Back Side of ID'}
-                </span>
-              </div>
-              {front && back && (
-                <button
-                  type="button"
-                  onClick={() => setActiveCapture(null)}
-                  className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
-                >
-                  Back to A4 Preview
-                </button>
-              )}
-            </div>
-
             <CameraScanner
               key={activeCapture}
               mode="nid"
               label={activeCapture === 'front' ? 'Scan Front Side of NID' : 'Scan Back Side of NID'}
-              onCapture={(url, fromGuide) => void handleCaptureSide(activeCapture, url, fromGuide)}
-              onCancel={front && back ? () => setActiveCapture(null) : undefined}
+              onCapture={(url, quad) => void handleCaptureSide(activeCapture, url, quad)}
+              onCancel={front && back ? () => setActiveCapture(null) : onExitScanner}
             />
           </div>
         ) : (
@@ -369,25 +409,44 @@ export function NidStudio({
                   Equal card sizes · {colorMode === 'bw' ? 'Black & White' : 'Full Color'}
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {front && (
+                  <button
+                    type="button"
+                    onClick={() => setAdjustingSide('front')}
+                    className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Crop className="w-3.5 h-3.5" />
+                    <span>Crop Front</span>
+                  </button>
+                )}
+                {back && (
+                  <button
+                    type="button"
+                    onClick={() => setAdjustingSide('back')}
+                    className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Crop className="w-3.5 h-3.5" />
+                    <span>Crop Back</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setActiveCapture('front')}
-                  className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
                 >
                   Retake Front
                 </button>
                 <button
                   type="button"
                   onClick={() => setActiveCapture('back')}
-                  className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
                 >
                   Retake Back
                 </button>
               </div>
             </div>
 
-            {/* Clean A4 Sheet matching reference image: equal sizes, pure white, zero extra text */}
             <div className="bg-slate-100 dark:bg-slate-950 rounded-xl p-4 sm:p-6 flex justify-center">
               <div className="w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 flex flex-col items-center justify-center gap-6 px-10 py-10">
                 {front ? (
@@ -421,7 +480,7 @@ export function NidStudio({
         )}
       </div>
 
-      {/* Right 5 cols: Enhancement & Export Controls */}
+      {/* Right 5 cols */}
       <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-5">
         <div className="flex items-center justify-between">
           <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -452,7 +511,7 @@ export function NidStudio({
               {front && <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />}
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 truncate">
-              {front ? 'Captured & aligned' : 'Tap to scan front'}
+              {front ? 'Straightened & clean' : 'Tap to scan front'}
             </p>
           </button>
 
@@ -470,7 +529,7 @@ export function NidStudio({
               {back && <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />}
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 truncate">
-              {back ? 'Captured & aligned' : 'Tap to scan back'}
+              {back ? 'Straightened & clean' : 'Tap to scan back'}
             </p>
           </button>
         </div>

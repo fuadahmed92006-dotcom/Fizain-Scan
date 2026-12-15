@@ -1,4 +1,9 @@
 import type { BoundingBox, ColorMode, ScanType } from '../types';
+import {
+  detectDocumentQuad,
+  warpPerspectiveToCanvas,
+  type QuadPoints,
+} from './perspectiveScanner';
 
 export function fileToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -25,6 +30,7 @@ export function loadImageElement(src: string): Promise<HTMLImageElement> {
 }
 
 export interface EnhanceOptions {
+  quad?: QuadPoints | null;
   boundingBox?: BoundingBox;
   rotationDegrees?: number;
   colorMode: ColorMode;
@@ -32,19 +38,13 @@ export interface EnhanceOptions {
   contrast?: number;
   brightness?: number;
   maxDimension?: number;
-  maxDataUrlBytes?: number;
 }
 
 /**
- * Fast O(N) local max/percentile background surface estimator on a downsampled grid.
- * Eliminates uneven desk shadows and paper tint so paper background turns pure white.
+ * Estimates local paper white surface across uneven shadows and lighting gradients.
  */
-function buildIlluminationMap(
-  data: Uint8ClampedArray,
-  w: number,
-  h: number
-): Float32Array {
-  const ds = 8; // 8x downsample for < 8ms execution
+function buildIlluminationMap(data: Uint8ClampedArray, w: number, h: number): Float32Array {
+  const ds = 10;
   const gw = Math.max(8, Math.ceil(w / ds));
   const gh = Math.max(8, Math.ceil(h / ds));
   const grid = new Float32Array(gw * gh);
@@ -54,13 +54,12 @@ function buildIlluminationMap(
     for (let gx = 0; gx < gw; gx++) {
       const sx = Math.min(w - 1, gx * ds);
       const idx = (sy * w + sx) * 4;
-      const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-      grid[gy * gw + gx] = lum;
+      grid[gy * gw + gx] = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
     }
   }
 
-  // Local max dilation pass (radius 5 grid cells = ~40px) picks paper brightness over dark ink
-  const rad = 5;
+  // Local max dilation picks paper surface luminance over text strokes
+  const rad = 6;
   const dilated = new Float32Array(gw * gh);
   for (let gy = 0; gy < gh; gy++) {
     for (let gx = 0; gx < gw; gx++) {
@@ -76,13 +75,13 @@ function buildIlluminationMap(
           if (v > maxVal) maxVal = v;
         }
       }
-      dilated[gy * gw + gx] = Math.max(95, maxVal);
+      dilated[gy * gw + gx] = Math.max(80, maxVal);
     }
   }
 
-  // Smooth box average pass on dilated map so transitions have zero halos
+  // Smooth box blur pass prevents halos
   const smoothed = new Float32Array(gw * gh);
-  const sRad = 3;
+  const sRad = 4;
   for (let gy = 0; gy < gh; gy++) {
     for (let gx = 0; gx < gw; gx++) {
       let sum = 0;
@@ -102,7 +101,6 @@ function buildIlluminationMap(
     }
   }
 
-  // Bilinearly upsample back to full width x height
   const full = new Float32Array(w * h);
   for (let y = 0; y < h; y++) {
     const fy = (y / h) * (gh - 1);
@@ -128,9 +126,6 @@ function buildIlluminationMap(
   return full;
 }
 
-/**
- * Unsharp-mask sharpening pass for crisp small text, portraits, and barcodes.
- */
 function applySharpen(data: Uint8ClampedArray, w: number, h: number, amount = 0.42): void {
   const copy = new Uint8ClampedArray(data);
   for (let y = 1; y < h - 1; y++) {
@@ -152,70 +147,107 @@ function applySharpen(data: Uint8ClampedArray, w: number, h: number, amount = 0.
 }
 
 /**
- * Crops, levels, removes uneven background/shadows to pure white, sharpens text/barcodes,
- * and enforces exact uniform ID-1 dimensions for NID cards.
+ * Automatically detects the document/card perspective quad on an image if none is provided.
  */
-export async function processAndEnhanceScan(sourceDataUrl: string, options: EnhanceOptions): Promise<string> {
+export async function detectQuadFromImageUrl(sourceDataUrl: string): Promise<QuadPoints | null> {
+  const img = await loadImageElement(sourceDataUrl);
+  const w = 180;
+  const h = Math.max(100, Math.round(((img.naturalHeight || 1000) / (img.naturalWidth || 1000)) * w));
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.drawImage(img, 0, 0, w, h);
+  const rgba = ctx.getImageData(0, 0, w, h).data;
+  return detectDocumentQuad(rgba, w, h);
+}
+
+/**
+ * High-resolution perspective straightening + complete paper background removal + sharpening.
+ * Produces full-detail A4 / NID images matching Google Docs Scanner output.
+ */
+export async function processAndEnhanceScan(
+  sourceDataUrl: string,
+  options: EnhanceOptions
+): Promise<string> {
   const img = await loadImageElement(sourceDataUrl);
   const srcW = img.naturalWidth || img.width;
   const srcH = img.naturalHeight || img.height;
 
-  const box = options.boundingBox ?? { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 };
-  const cropX = Math.max(0, Math.round((box.xmin / 1000) * srcW));
-  const cropY = Math.max(0, Math.round((box.ymin / 1000) * srcH));
-  const cropW = Math.max(64, Math.min(srcW - cropX, Math.round(((box.xmax - box.xmin) / 1000) * srcW)));
-  const cropH = Math.max(64, Math.min(srcH - cropY, Math.round(((box.ymax - box.ymin) / 1000) * srcH)));
-
+  // High-detail output dimensions (200 DPI A4 for documents, 1600px ID-1 for NID)
   let outW: number;
   let outH: number;
-
   if (options.scanType === 'nid') {
-    // Enforce exact identical ISO ID-1 dimensions (1.586:1) for both Front and Back
-    outW = 1260;
-    outH = 795;
+    outW = 1600;
+    outH = 1009; // Exact 1.586:1 ISO ID-1
   } else {
-    const maxDim = options.maxDimension ?? 1500;
-    const scale = Math.min(1, maxDim / Math.max(cropW, cropH));
-    outW = Math.max(64, Math.round(cropW * scale));
-    outH = Math.max(64, Math.round(cropH * scale));
+    outW = 1654; // 200 DPI A4 width
+    outH = 2339; // 200 DPI A4 height
   }
 
-  const outCanvas = document.createElement('canvas');
-  outCanvas.width = outW;
-  outCanvas.height = outH;
+  let outCanvas: HTMLCanvasElement;
+
+  if (options.quad) {
+    // Projective homography warp strips 100% of outer background & straightens skewed pages
+    outCanvas = warpPerspectiveToCanvas(img, options.quad, outW, outH);
+  } else {
+    const box = options.boundingBox ?? { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 };
+    const cropX = Math.max(0, Math.round((box.xmin / 1000) * srcW));
+    const cropY = Math.max(0, Math.round((box.ymin / 1000) * srcH));
+    const cropW = Math.max(64, Math.min(srcW - cropX, Math.round(((box.xmax - box.xmin) / 1000) * srcW)));
+    const cropH = Math.max(64, Math.min(srcH - cropY, Math.round(((box.ymax - box.ymin) / 1000) * srcH)));
+
+    if (options.scanType === 'document') {
+      const ratio = cropW / cropH;
+      if (ratio > 1.05) {
+        // Landscape sheet fallback
+        outW = 2200;
+        outH = Math.round(outW / ratio);
+      } else {
+        outH = 2339;
+        outW = Math.min(1800, Math.round(outH * ratio));
+      }
+    }
+
+    outCanvas = document.createElement('canvas');
+    outCanvas.width = outW;
+    outCanvas.height = outH;
+    const ctx = outCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Canvas 2D context unavailable.');
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
+    const rotRad = ((options.rotationDegrees ?? 0) * Math.PI) / 180;
+    if (Math.abs(rotRad) > 0.002) {
+      ctx.save();
+      ctx.translate(outW / 2, outH / 2);
+      ctx.rotate(rotRad);
+      ctx.drawImage(img, cropX, cropY, cropW, cropH, -outW / 2, -outH / 2, outW, outH);
+      ctx.restore();
+    } else {
+      ctx.drawImage(img, cropX, cropY, cropW, cropH, 0, 0, outW, outH);
+    }
+  }
+
   const ctx = outCanvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Canvas 2D context unavailable.');
 
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, outW, outH);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-
-  const rotRad = ((options.rotationDegrees ?? 0) * Math.PI) / 180;
-  if (Math.abs(rotRad) > 0.002) {
-    ctx.save();
-    ctx.translate(outW / 2, outH / 2);
-    ctx.rotate(rotRad);
-    ctx.drawImage(img, cropX, cropY, cropW, cropH, -outW / 2, -outH / 2, outW, outH);
-    ctx.restore();
-  } else {
-    ctx.drawImage(img, cropX, cropY, cropW, cropH, 0, 0, outW, outH);
-  }
-
-  // Illumination normalization + pure white background removal
   const imageData = ctx.getImageData(0, 0, outW, outH);
   const data = imageData.data;
   const illum = buildIlluminationMap(data, outW, outH);
 
-  const contrast = options.contrast ?? (options.scanType === 'document' ? 1.38 : 1.18);
-  const brightness = options.brightness ?? (options.scanType === 'document' ? 12 : 6);
+  const contrast = options.contrast ?? (options.scanType === 'document' ? 1.45 : 1.2);
+  const brightness = options.brightness ?? (options.scanType === 'document' ? 14 : 6);
 
   for (let p = 0; p < outW * outH; p++) {
     const i = p * 4;
     const localWhite = illum[p];
     const gain = 255 / localWhite;
 
-    // Normalize paper illumination so shadows vanish cleanly
     let r = Math.min(255, data[i] * gain);
     let g = Math.min(255, data[i + 1] * gain);
     let b = Math.min(255, data[i + 2] * gain);
@@ -224,22 +256,22 @@ export async function processAndEnhanceScan(sourceDataUrl: string, options: Enha
       let lum = 0.299 * r + 0.587 * g + 0.114 * b;
       lum = (lum - 128) * contrast + 128 + brightness;
       if (options.scanType === 'document') {
-        // Pure white paper background, crisp dark ink
-        if (lum > 192) lum = 255;
-        else if (lum < 75) lum = Math.max(0, lum * 0.65);
+        // Pure clean white background with anti-aliased crisp dark ink
+        if (lum >= 186) lum = 255;
+        else if (lum < 85) lum = Math.max(0, lum * 0.55);
       } else {
-        if (lum > 224) lum = 255;
+        if (lum >= 218) lum = 255;
       }
       const c = lum < 0 ? 0 : lum > 255 ? 255 : Math.round(lum);
       data[i] = c;
       data[i + 1] = c;
       data[i + 2] = c;
     } else {
-      // Color mode: remove gray paper cast while keeping vivid text, seals & photos
+      // Color mode: turn neutral white/gray paper surface pure #ffffff while preserving colored ink/seals/photos
       const lum = 0.299 * r + 0.587 * g + 0.114 * b;
       const sat = Math.max(r, g, b) - Math.min(r, g, b);
 
-      if (options.scanType === 'document' && lum > 196 && sat < 28) {
+      if (options.scanType === 'document' && lum > 188 && sat < 34) {
         data[i] = 255;
         data[i + 1] = 255;
         data[i + 2] = 255;
@@ -247,7 +279,7 @@ export async function processAndEnhanceScan(sourceDataUrl: string, options: Enha
         r = (r - 128) * contrast + 128 + brightness;
         g = (g - 128) * contrast + 128 + brightness;
         b = (b - 128) * contrast + 128 + brightness;
-        if (options.scanType === 'nid' && lum > 228 && sat < 22) {
+        if (options.scanType === 'nid' && lum > 224 && sat < 26) {
           r = 255;
           g = 255;
           b = 255;
@@ -259,35 +291,42 @@ export async function processAndEnhanceScan(sourceDataUrl: string, options: Enha
     }
   }
 
-  applySharpen(data, outW, outH, options.scanType === 'nid' ? 0.45 : 0.35);
+  applySharpen(data, outW, outH, options.scanType === 'nid' ? 0.45 : 0.36);
   ctx.putImageData(imageData, 0, 0);
 
-  // Add a clean 1px framing hairline on NID cards like physical photostat output
   if (options.scanType === 'nid') {
     ctx.strokeStyle = '#334155';
     ctx.lineWidth = 2;
     ctx.strokeRect(1, 1, outW - 2, outH - 2);
   }
 
-  const maxBytes = options.maxDataUrlBytes ?? 335_000;
-  let quality = 0.9;
-  let result = outCanvas.toDataURL('image/jpeg', quality);
-  while (result.length > maxBytes && quality > 0.52) {
-    quality -= 0.06;
-    result = outCanvas.toDataURL('image/jpeg', quality);
-  }
+  // Keep full high-detail JPEG for crystal-clear A4 PDF export
+  return outCanvas.toDataURL('image/jpeg', 0.94);
+}
 
-  if (result.length > maxBytes) {
-    const downCanvas = document.createElement('canvas');
-    const ratio = Math.sqrt(maxBytes / result.length) * 0.93;
-    downCanvas.width = Math.max(480, Math.round(outW * ratio));
-    downCanvas.height = Math.max(320, Math.round(outH * ratio));
-    const downCtx = downCanvas.getContext('2d');
-    if (downCtx) {
-      downCtx.drawImage(outCanvas, 0, 0, downCanvas.width, downCanvas.height);
-      result = downCanvas.toDataURL('image/jpeg', 0.78);
-    }
-  }
+/**
+ * Compresses a high-resolution scan within Firestore's 335 KB per-field limit
+ * when saving/syncing across devices, without degrading the local PDF export.
+ */
+export async function compressForCloudSync(dataUrl: string, maxBytes = 330_000): Promise<string> {
+  if (dataUrl.length <= maxBytes) return dataUrl;
+  const img = await loadImageElement(dataUrl);
+  const w = img.naturalWidth || img.width;
+  const h = img.naturalHeight || img.height;
 
-  return result;
+  const scale = Math.min(1, 1150 / Math.max(w, h));
+  const c = document.createElement('canvas');
+  c.width = Math.round(w * scale);
+  c.height = Math.round(h * scale);
+  const ctx = c.getContext('2d');
+  if (!ctx) return dataUrl.slice(0, maxBytes);
+  ctx.drawImage(img, 0, 0, c.width, c.height);
+
+  let q = 0.82;
+  let out = c.toDataURL('image/jpeg', q);
+  while (out.length > maxBytes && q > 0.48) {
+    q -= 0.08;
+    out = c.toDataURL('image/jpeg', q);
+  }
+  return out;
 }
