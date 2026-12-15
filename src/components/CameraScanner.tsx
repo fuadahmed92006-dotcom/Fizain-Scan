@@ -12,6 +12,7 @@ import { getDriveAccessToken } from '../lib/firebase';
 import {
   computeSharpnessScore,
   detectDocumentQuad,
+  evaluatePerspectiveMeshLines,
   evaluatePerspectiveQuad,
   orderQuadPoints,
   quadArea,
@@ -46,6 +47,8 @@ interface AiLiveStatus {
   isDocument: boolean;
   angleOk: boolean;
   placementOk: boolean;
+  meshVerified: boolean;
+  textAnchoredA4: boolean;
   poseReady: boolean;
   hasAvoidedPlastic: boolean;
   guidance: string;
@@ -129,6 +132,8 @@ export function CameraScanner({
   const [visibleObjects, setVisibleObjects] = useState<string[]>([]);
   const [avoidObjects, setAvoidObjects] = useState<string[]>([]);
   const [targetSummary, setTargetSummary] = useState<string>('');
+  const [showMesh, setShowMesh] = useState(true);
+  const [meshStatusText, setMeshStatusText] = useState<string>('');
   const [liveSeenText, setLiveSeenText] = useState<string>('');
   const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 1000, h: 1000 });
   const [videoDims, setVideoDims] = useState<{ w: number; h: number } | null>(null);
@@ -277,6 +282,7 @@ export function CameraScanner({
       setVisibleObjects([]);
       setAvoidObjects([]);
       setTargetSummary('');
+      setMeshStatusText('');
       setLiveSeenText('');
       setManualPending(null);
       setVideoDims(null);
@@ -712,30 +718,39 @@ export function CameraScanner({
         clearTicksRef.current += 1;
         const usingStrictAi = Boolean(getAuthToken) && geminiStateRef.current !== 'unavailable';
         const aiConfirmed = Boolean(freshAiStatus?.isDocument);
+        const aiMeshVerified = freshAiStatus ? freshAiStatus.meshVerified : true;
         const lockedElapsed = now - quadFirstSeenAtRef.current;
 
-        // Immediately capture as soon as all 4 corners lock cleanly & sharp (never bypass AI if plastic was flagged)
+        if (freshAiStatus?.textAnchoredA4) {
+          setMeshStatusText('Text-anchored A4 mesh aligned');
+        } else if (aiConfirmed && aiMeshVerified) {
+          setMeshStatusText('White-paper mesh verified');
+        } else {
+          setMeshStatusText('Aligning 4x4 perspective mesh...');
+        }
+
+        // Immediately capture as soon as mesh self-verifies on valid white document/card & frame is sharp
         const readyToSnap = usingStrictAi
-          ? (aiConfirmed && clearTicksRef.current >= 1 && lockedElapsed >= 70) ||
+          ? (aiConfirmed && aiMeshVerified && clearTicksRef.current >= 1 && lockedElapsed >= 70) ||
             (!freshAiStatus?.hasAvoidedPlastic &&
               Boolean(localQuad) &&
-              lockedElapsed >= 260 &&
+              lockedElapsed >= 280 &&
               clearTicksRef.current >= 2 &&
-              sharpness >= 14.8)
-          : Boolean(localQuad) && clearTicksRef.current >= 1 && lockedElapsed >= 80 && sharpness >= 14.2;
+              sharpness >= 15.0)
+          : Boolean(localQuad) && clearTicksRef.current >= 1 && lockedElapsed >= 90 && sharpness >= 14.5;
 
         if (autoCapture) {
           if (readyToSnap && detected) {
             setAlignState('locked');
-            setSubtitleText('4 corners locked · Capturing sharp frame');
+            setSubtitleText('Mesh verified · Capturing full A4 white page');
             void captureHighResPhoto(targetQuadRef.current ?? smoothQuadRef.current ?? detected, false);
           } else {
             setAlignState('aligning');
-            setSubtitleText(freshAiStatus?.guidance || 'Detecting all 4 corners...');
+            setSubtitleText(freshAiStatus?.guidance || 'Verifying white paper mesh...');
           }
         } else {
           setAlignState('locked');
-          setSubtitleText('4 corners locked · Ready to capture');
+          setSubtitleText('Mesh verified · Ready to capture');
         }
       } else {
         missedFramesRef.current += 1;
@@ -744,9 +759,10 @@ export function CameraScanner({
           clearTicksRef.current = 0;
           quadFirstSeenAtRef.current = null;
           setAlignState('searching');
+          setMeshStatusText('');
           setSubtitleText(
             freshAiStatus?.guidance ||
-              (scanMode === 'nid' ? 'Place NID flat inside camera view' : 'Place document flat inside camera view')
+              (scanMode === 'nid' ? 'Place NID flat inside camera view' : 'Place white document flat inside camera view')
           );
         }
       }
@@ -832,7 +848,9 @@ export function CameraScanner({
             const isDoc = Boolean(data.isDocument);
             const angleOk = data.angleOk !== undefined ? Boolean(data.angleOk) : isDoc;
             const placementOk = data.placementOk !== undefined ? Boolean(data.placementOk) : isDoc;
-            const poseReady = data.poseReady !== undefined ? Boolean(data.poseReady) : isDoc && angleOk && placementOk;
+            const meshVerified = data.meshVerified !== undefined ? Boolean(data.meshVerified) : isDoc && angleOk && placementOk;
+            const textAnchoredA4 = Boolean(data.textAnchoredA4);
+            const poseReady = data.poseReady !== undefined ? Boolean(data.poseReady) : isDoc && angleOk && placementOk && meshVerified;
 
             const objs = Array.isArray(data.visibleObjects)
               ? data.visibleObjects.map((s) => s.trim()).filter(Boolean)
@@ -848,6 +866,8 @@ export function CameraScanner({
               isDocument: isDoc,
               angleOk,
               placementOk,
+              meshVerified,
+              textAnchoredA4,
               poseReady,
               hasAvoidedPlastic,
               guidance: (data.guidance || '').trim(),
@@ -861,6 +881,11 @@ export function CameraScanner({
             }
             setAvoidObjects(avoids);
             setTargetSummary(data.targetSummary?.trim() || '');
+            if (isDoc && meshVerified) {
+              setMeshStatusText(textAnchoredA4 ? 'Text-anchored A4 mesh aligned' : 'White-paper mesh verified');
+            } else if (!isDoc) {
+              setMeshStatusText('');
+            }
 
             if (data.objectType) {
               liveMetaRef.current.objectType = data.objectType;
@@ -935,12 +960,13 @@ export function CameraScanner({
     }
   };
 
-  // Build crisp pixel-space polygon + minimalist corner brackets inside exact videoDisplayLayout
+  // Build crisp pixel-space polygon + projective 4x4 perspective mesh + corner handles inside videoDisplayLayout
   const overlayGeometry = useMemo(() => {
     if (!liveQuad) return null;
     const { w, h } = videoDisplayLayout;
     const pts = liveQuad.map((p) => ({ x: p.x * w, y: p.y * h }));
     const polyPoints = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+    const meshLines = evaluatePerspectiveMeshLines(liveQuad, w, h, 4);
     const bracketPaths = pts.map((curr, i) => {
       const prev = pts[(i + 3) % 4];
       const next = pts[(i + 1) % 4];
@@ -958,7 +984,7 @@ export function CameraScanner({
       const p2y = curr.y + (v2y / len2) * arm2;
       return `M ${p1x.toFixed(1)} ${p1y.toFixed(1)} L ${curr.x.toFixed(1)} ${curr.y.toFixed(1)} L ${p2x.toFixed(1)} ${p2y.toFixed(1)}`;
     });
-    return { w, h, polyPoints, bracketPaths };
+    return { w, h, pts, meshLines, polyPoints, bracketPaths };
   }, [liveQuad, videoDisplayLayout]);
 
   const strokeColor =
@@ -1055,7 +1081,7 @@ export function CameraScanner({
           }`}
         />
 
-        {/* Minimalist Perspective Outline + Corner Brackets */}
+        {/* Live Perspective Warp Mesh + Corner Nodes */}
         {cameraActive && overlayGeometry && (
           <svg
             viewBox={`0 0 ${overlayGeometry.w} ${overlayGeometry.h}`}
@@ -1063,11 +1089,26 @@ export function CameraScanner({
           >
             <polygon
               points={overlayGeometry.polyPoints}
-              fill="none"
+              fill={showMesh ? strokeColor : 'none'}
+              fillOpacity={showMesh ? (alignState === 'locked' ? 0.14 : 0.08) : 0}
               stroke={strokeColor}
-              strokeOpacity="0.45"
-              strokeWidth="1.5"
+              strokeOpacity="0.65"
+              strokeWidth="1.8"
             />
+            {showMesh &&
+              overlayGeometry.meshLines.map((ln, idx) => (
+                <line
+                  key={`mesh-${idx}`}
+                  x1={ln.x1.toFixed(1)}
+                  y1={ln.y1.toFixed(1)}
+                  x2={ln.x2.toFixed(1)}
+                  y2={ln.y2.toFixed(1)}
+                  stroke={strokeColor}
+                  strokeOpacity="0.48"
+                  strokeWidth="1.2"
+                  strokeDasharray="5 4"
+                />
+              ))}
             {overlayGeometry.bracketPaths.map((d, idx) => (
               <path
                 key={idx}
@@ -1079,6 +1120,18 @@ export function CameraScanner({
                 strokeLinejoin="round"
               />
             ))}
+            {showMesh &&
+              overlayGeometry.pts.map((pt, idx) => (
+                <circle
+                  key={`node-${idx}`}
+                  cx={pt.x.toFixed(1)}
+                  cy={pt.y.toFixed(1)}
+                  r="4.5"
+                  fill={strokeColor}
+                  stroke="#ffffff"
+                  strokeWidth="1.5"
+                />
+              ))}
           </svg>
         )}
 
@@ -1092,6 +1145,9 @@ export function CameraScanner({
           <p className="text-[11px] text-sky-200 truncate">
             {visibleObjects.length > 0 ? `Seeing: ${visibleObjects.join(', ')}` : 'Detecting white text area...'}
           </p>
+          {meshStatusText && (
+            <p className="text-[11px] text-emerald-300 truncate">{meshStatusText}</p>
+          )}
           {avoidObjects.length > 0 && (
             <p className="text-[11px] text-amber-300 truncate">
               Avoiding: {avoidObjects.join(', ')}
@@ -1249,6 +1305,19 @@ export function CameraScanner({
 
               <button
                 type="button"
+                onClick={() => setShowMesh((prev) => !prev)}
+                title="Toggle live perspective mesh"
+                className={`min-h-[38px] w-full px-1 py-1 text-[11px] font-medium rounded-lg border transition-colors cursor-pointer ${
+                  showMesh
+                    ? 'border-sky-400/70 bg-sky-500/20 text-sky-100'
+                    : 'border-white/20 bg-white/10 text-slate-300'
+                }`}
+              >
+                Mesh
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'))}
                 aria-label="Flip camera"
                 title="Flip camera"
@@ -1349,6 +1418,19 @@ export function CameraScanner({
               >
                 {showLiveText ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
                 <span className="hidden sm:inline">Text</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowMesh((prev) => !prev)}
+                title="Toggle live perspective mesh"
+                className={`min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                  showMesh
+                    ? 'border-sky-400/70 bg-sky-500/20 text-sky-100'
+                    : 'border-white/20 bg-white/10 text-slate-300'
+                }`}
+              >
+                Mesh
               </button>
 
               <button

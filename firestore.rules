@@ -62,6 +62,50 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    // Validation Blueprint: PushToken
+    function isValidPushToken(data, userId, tokenId) {
+      return data.keys().hasAll([
+        'id',
+        'ownerId',
+        'token',
+        'platform',
+        'deviceLabel',
+        'userAgent',
+        'enabled',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id',
+        'ownerId',
+        'token',
+        'platform',
+        'deviceLabel',
+        'userAgent',
+        'enabled',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.id is string
+      && data.id == tokenId
+      && isValidId(data.id)
+      && data.ownerId is string
+      && data.ownerId == userId
+      && data.ownerId == request.auth.uid
+      && isValidId(data.ownerId)
+      && data.token is string
+      && data.token.size() >= 20
+      && data.token.size() <= 512
+      && data.platform == 'web'
+      && data.deviceLabel is string
+      && data.deviceLabel.size() <= 80
+      && data.userAgent is string
+      && data.userAgent.size() <= 220
+      && data.enabled is bool
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
     // Validation Blueprint: ScanJob
     function isValidScanJob(data, userId, scanId) {
       return data.keys().hasAll([
@@ -222,6 +266,39 @@ service cloud.firestore {
         ]);
 
       allow delete: if isValidId(userId) && isOwner(userId);
+
+      // PushTokens Subcollection (Cross-device FCM registration tokens)
+      match /pushTokens/{tokenId} {
+        allow get: if isValidId(userId) && isValidId(tokenId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(tokenId)
+          && isOwner(userId)
+          && isValidPushToken(incoming(), userId, tokenId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isValidId(userId)
+          && isValidId(tokenId)
+          && isOwner(userId)
+          && isValidPushToken(incoming(), userId, tokenId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().platform == existing().platform
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'token',
+            'deviceLabel',
+            'userAgent',
+            'enabled',
+            'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId) && isValidId(tokenId) && isOwner(userId);
+      }
 
       // Scans Subcollection (Cross-device synced A4 PDF jobs, 2-hour TTL)
       match /scans/{scanId} {

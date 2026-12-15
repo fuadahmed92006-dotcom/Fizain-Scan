@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
-import { ArrowLeft, Camera, CreditCard, FileText, Loader2, LogOut, Moon, RefreshCw, Sun, X } from 'lucide-react';
+import { ArrowLeft, Bell, BellOff, Camera, CreditCard, FileText, Loader2, LogOut, Moon, RefreshCw, Sun, X } from 'lucide-react';
 import type { ColorMode, DocumentBlock, ExportMode, ScanJob, TextAlignMode, WorkspaceMode } from './types';
+import {
+  disableDevicePushNotifications,
+  enableDevicePushNotifications,
+  fetchPushServerConfigured,
+  isPushOptedOutForUser,
+  isWebPushSupported,
+  subscribeForegroundPush,
+  syncExistingPushRegistration,
+} from './lib/webPush';
 import {
   auth,
   ensureUserProfile,
@@ -108,6 +117,8 @@ function FizainScanWorkspace() {
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [navSaving, setNavSaving] = useState(false);
   const [driveConnected, setDriveConnected] = useState(() => Boolean(getDriveAccessToken()));
+  const [pushEnabled, setPushEnabled] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
 
   useEffect(() => {
     setDriveConnected(Boolean(getDriveAccessToken()));
@@ -359,6 +370,19 @@ function FizainScanWorkspace() {
       setAuthReady(true);
 
       if (currentUser) {
+        if (
+          isWebPushSupported() &&
+          Notification.permission === 'granted' &&
+          !isPushOptedOutForUser(currentUser.uid)
+        ) {
+          void syncExistingPushRegistration(currentUser).then((active) => {
+            if (auth.currentUser?.uid === currentUser.uid) {
+              setPushEnabled(active);
+            }
+          });
+        } else {
+          setPushEnabled(false);
+        }
         try {
           const profile = await ensureUserProfile(currentUser, {
             defaultColorMode: colorMode,
@@ -371,10 +395,19 @@ function FizainScanWorkspace() {
         } catch {
           // Offline / network error during profile sync — keep local preferences & projects intact
         }
+      } else {
+        setPushEnabled(false);
       }
     });
     return () => unsub();
   }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    return subscribeForegroundPush((msg) => {
+      setNotice(`${msg.title}: ${msg.body}`);
+    });
+  }, [user]);
 
   // Load & subscribe projects (authenticated user -> immediate Firestore real-time stream + isolated local cache; signed out -> local 2h Projects)
   useEffect(() => {
@@ -485,6 +518,33 @@ function FizainScanWorkspace() {
       }
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Could not connect Google Drive.');
+    }
+  };
+
+  const handleTogglePushAlerts = async () => {
+    if (!user || pushBusy) return;
+    setAuthError(null);
+    setAccountMenuOpen(false);
+    setPushBusy(true);
+    try {
+      if (pushEnabled) {
+        await disableDevicePushNotifications(user);
+        setPushEnabled(false);
+        setNotice('Cross-device scan alerts turned off for this device.');
+      } else {
+        await enableDevicePushNotifications(user);
+        setPushEnabled(true);
+        const serverReady = await fetchPushServerConfigured();
+        setNotice(
+          serverReady
+            ? 'Cross-device scan alerts enabled on this device.'
+            : 'Device alerts registered. Cross-device pushes start automatically when push credentials are active.'
+        );
+      }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Could not update scan notification setting.');
+    } finally {
+      setPushBusy(false);
     }
   };
 
@@ -732,6 +792,21 @@ function FizainScanWorkspace() {
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
                       <span>Connect Google Drive</span>
+                    </button>
+                  )}
+                  {isWebPushSupported() && (
+                    <button
+                      type="button"
+                      disabled={pushBusy}
+                      onClick={() => void handleTogglePushAlerts()}
+                      className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-2 cursor-pointer disabled:opacity-60"
+                    >
+                      {pushEnabled ? (
+                        <Bell className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      ) : (
+                        <BellOff className="w-3.5 h-3.5 text-slate-400" />
+                      )}
+                      <span>{pushEnabled ? 'Scan Alerts: On' : 'Enable Scan Alerts'}</span>
                     </button>
                   )}
                   <button

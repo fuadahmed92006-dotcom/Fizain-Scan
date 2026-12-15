@@ -38,7 +38,7 @@ import {
   upsertCachedScanLocally,
 } from './localDraftStore';
 
-const app = initializeApp(firebaseConfig);
+export const app = initializeApp(firebaseConfig);
 const firestoreDatabaseId =
   (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
   'ai-studio-966c9bf4-7fbb-4704-a3d0-fde8e95fe766';

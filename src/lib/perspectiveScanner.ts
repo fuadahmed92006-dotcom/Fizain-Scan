@@ -681,19 +681,25 @@ function scoreQuadCandidate(
   const rimWhiteRatio = rimNeutralWhite / Math.max(1, rimSamples);
   const rimPlasticRatio = rimTintedPlastic / Math.max(1, rimSamples);
 
-  // Hard reject blank tinted plastic pouches, keyboards, or glossy surfaces with zero paper/text content
-  if (tintedRatio > 0.56 && textInkRatio < 0.05 && whiteRatio < 0.25) return -1;
-  if (rimPlasticRatio >= 0.45 && rimWhiteRatio < 0.3 && whiteRatio < 0.65) return -1;
+  // Strict white-paper + content gate: avoid non-white desks, polythene sleeves, keyboards, or blank tables
+  if (mode === 'document') {
+    if (whiteRatio < 0.42 || textInkRatio < 0.025) return -1;
+    if (tintedRatio > 0.36 && whiteRatio < 0.56) return -1;
+  } else {
+    if (whiteRatio < 0.24 && textInkRatio < 0.06) return -1;
+  }
+  if (tintedRatio > 0.52 && textInkRatio < 0.06 && whiteRatio < 0.32) return -1;
+  if (rimPlasticRatio >= 0.42 && rimWhiteRatio < 0.34 && whiteRatio < 0.68) return -1;
 
   const edgeSupportScore = (supportedSamples / Math.max(1, totalEdgeSamples)) * 46;
   const contrastScore = (contrastJumps / Math.max(1, totalEdgeSamples)) * 16;
   const rectScore = Math.min(1, rectFill / 0.88) * 14;
 
   // Strongly favor white/neutral document surface packed with readable text/graphics
-  const whitePaperScore = Math.min(1, whiteRatio / 0.55) * 20;
+  const whitePaperScore = Math.min(1, whiteRatio / 0.58) * 22;
   const textInkScore = Math.min(1, textInkRatio / 0.14) * 16;
   const cleanRimBonus =
-    rimWhiteRatio >= 0.48 && textInkRatio >= 0.04 ? 10 : rimPlasticRatio >= 0.35 ? -28 : 0;
+    rimWhiteRatio >= 0.48 && textInkRatio >= 0.03 ? 10 : rimPlasticRatio >= 0.35 ? -28 : 0;
 
   // Aspect ratio alignment check (supports all document shapes: A4, Letter, Receipts, Folded halves, Notebooks)
   const sz = quadPixelSize(quad, w, h);
@@ -1135,7 +1141,7 @@ export function detectDocumentQuad(
 
   // Pick the highest-scoring candidate backed by actual physical edges, rectangularity, white area & text
   let bestQuad: QuadPoints | null = null;
-  let bestScore = 36; // Strict minimum threshold prevents empty tables/plastic from falsely triggering corners
+  let bestScore = 44; // Strict minimum threshold prevents empty tables/plastic/keyboards from triggering corners
   for (const cand of allCandidates) {
     const s = scoreQuadCandidate(cand, gradVec, sR, sG, sB, sLum, chromaArr, w, h, mode);
     if (s > bestScore) {
@@ -1144,11 +1150,166 @@ export function detectDocumentQuad(
     }
   }
 
+  // White-on-white table fallback: when background around white paper is ALSO white/light,
+  // cluster sharp text on white background and project an accurate A4-aspect perspective quad.
+  if (!bestQuad && mode === 'document' && isLightOrWhiteDesk) {
+    bestQuad = detectTextAnchoredA4Quad(sLum, chromaArr, gradVec, w, h);
+  }
+
   if (bestQuad) {
     bestQuad = trimLaminationPlasticRim(bestQuad, gradVec, sR, sG, sB, sLum, w, h, mode);
   }
 
   return bestQuad;
+}
+
+/**
+ * Projects an A4-proportioned (1:1.414 or 1.414:1) quad cleanly around a normalized text box (0..1000).
+ * Ideal when a white document lies on a white desk where outer edges blend into the table.
+ */
+export function projectTextAnchoredA4Quad(
+  box: { ymin: number; xmin: number; ymax: number; xmax: number },
+  frameAspect = 1.333
+): QuadPoints {
+  const bx0 = Math.max(0.02, Math.min(0.95, box.xmin / 1000));
+  const by0 = Math.max(0.02, Math.min(0.95, box.ymin / 1000));
+  const bx1 = Math.max(bx0 + 0.05, Math.min(0.98, box.xmax / 1000));
+  const by1 = Math.max(by0 + 0.05, Math.min(0.98, box.ymax / 1000));
+
+  const bw = bx1 - bx0;
+  const bh = by1 - by0;
+  const cx = (bx0 + bx1) * 0.5;
+  const cy = (by0 + by1) * 0.5;
+
+  // Estimate physical paper aspect based on visual spans & frame aspect
+  const physW = bw * Math.max(0.5, frameAspect);
+  const physH = bh;
+  const isLandscapePage = physW > physH * 1.08;
+  const targetPhysAspect = isLandscapePage ? 1.414 : 1 / 1.414;
+
+  // Pad comfortably around detected text block for A4 page margins
+  let padPhysW = physW * 1.24;
+  let padPhysH = physH * 1.22;
+  if (padPhysW / Math.max(0.05, padPhysH) < targetPhysAspect) {
+    padPhysW = padPhysH * targetPhysAspect;
+  } else {
+    padPhysH = padPhysW / targetPhysAspect;
+  }
+
+  let normW = padPhysW / Math.max(0.5, frameAspect);
+  let normH = padPhysH;
+  if (normW > 0.92) {
+    const s = 0.92 / normW;
+    normW *= s;
+    normH *= s;
+  }
+  if (normH > 0.92) {
+    const s = 0.92 / normH;
+    normW *= s;
+    normH *= s;
+  }
+
+  const halfW = Math.max(0.16, normW * 0.5);
+  const halfH = Math.max(0.16, normH * 0.5);
+  const clampedCx = Math.max(halfW + 0.02, Math.min(0.98 - halfW, cx));
+  const clampedCy = Math.max(halfH + 0.02, Math.min(0.98 - halfH, cy));
+
+  return [
+    { x: Math.max(0.02, clampedCx - halfW), y: Math.max(0.02, clampedCy - halfH) },
+    { x: Math.min(0.98, clampedCx + halfW), y: Math.max(0.02, clampedCy - halfH) },
+    { x: Math.min(0.98, clampedCx + halfW), y: Math.min(0.98, clampedCy + halfH) },
+    { x: Math.max(0.02, clampedCx - halfW), y: Math.min(0.98, clampedCy + halfH) },
+  ];
+}
+
+function detectTextAnchoredA4Quad(
+  sLum: Uint8Array,
+  chromaArr: Uint8Array,
+  gradVec: Uint8Array,
+  w: number,
+  h: number
+): QuadPoints | null {
+  const gxN = 36;
+  const gyN = 36;
+  const cellInk = new Uint16Array(gxN * gyN);
+  const cellWhite = new Uint16Array(gxN * gyN);
+  const cellTotal = new Uint16Array(gxN * gyN);
+
+  for (let y = 3; y < h - 3; y++) {
+    const cy = Math.min(gyN - 1, Math.floor((y / h) * gyN));
+    const row = y * w;
+    for (let x = 3; x < w - 3; x++) {
+      const cx = Math.min(gxN - 1, Math.floor((x / w) * gxN));
+      const cIdx = cy * gxN + cx;
+      const idx = row + x;
+      cellTotal[cIdx]++;
+      const lum = sLum[idx];
+      const chr = chromaArr[idx];
+      if (chr <= 28 && lum >= 132) {
+        cellWhite[cIdx]++;
+      }
+      if (lum < 152 && gradVec[idx] >= 16 && chr <= 52) {
+        cellInk[cIdx]++;
+      }
+    }
+  }
+
+  const activeCells = new Uint8Array(gxN * gyN);
+  let activeCount = 0;
+  for (let i = 0; i < gxN * gyN; i++) {
+    const tot = Math.max(1, cellTotal[i]);
+    if (cellInk[i] >= 2 && cellWhite[i] / tot >= 0.25) {
+      activeCells[i] = 1;
+      activeCount++;
+    }
+  }
+  if (activeCount < 8) return null;
+
+  // Keep only cells supported by neighbor text cells so isolated desk marks are ignored
+  let minGx = gxN;
+  let maxGx = -1;
+  let minGy = gyN;
+  let maxGy = -1;
+  let clusteredCells = 0;
+
+  for (let gy = 0; gy < gyN; gy++) {
+    for (let gx = 0; gx < gxN; gx++) {
+      if (!activeCells[gy * gxN + gx]) continue;
+      let neighbors = 0;
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = gx + dx;
+          const ny = gy + dy;
+          if (nx >= 0 && nx < gxN && ny >= 0 && ny < gyN && activeCells[ny * gxN + nx]) {
+            neighbors++;
+          }
+        }
+      }
+      if (neighbors >= 2) {
+        clusteredCells++;
+        if (gx < minGx) minGx = gx;
+        if (gx > maxGx) maxGx = gx;
+        if (gy < minGy) minGy = gy;
+        if (gy > maxGy) maxGy = gy;
+      }
+    }
+  }
+
+  if (clusteredCells < 8 || maxGx <= minGx || maxGy <= minGy) return null;
+  const spanX = (maxGx - minGx + 1) / gxN;
+  const spanY = (maxGy - minGy + 1) / gyN;
+  if (spanX < 0.16 || spanY < 0.16) return null;
+
+  return projectTextAnchoredA4Quad(
+    {
+      xmin: Math.round((minGx / gxN) * 1000),
+      ymin: Math.round((minGy / gyN) * 1000),
+      xmax: Math.round(((maxGx + 1) / gxN) * 1000),
+      ymax: Math.round(((maxGy + 1) / gyN) * 1000),
+    },
+    w / Math.max(1, h)
+  );
 }
 
 /**
@@ -1724,3 +1885,51 @@ export function warpPerspectiveToCanvas(
   dstCtx.putImageData(dstImgData, 0, 0);
   return dstCanvas;
 }
+
+export interface PerspectiveMeshLine {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+/**
+ * Generates projective perspective-foreshortened internal warp mesh lines across a detected quad
+ * so the live camera viewfinder displays a true 3D-warped mesh overlay inside the outer frame.
+ */
+export function evaluatePerspectiveMeshLines(
+  quad: QuadPoints,
+  viewportW: number,
+  viewportH: number,
+  divisions = 4
+): PerspectiveMeshLine[] {
+  const pxQuad: [Point2D, Point2D, Point2D, Point2D] = [
+    { x: quad[0].x * viewportW, y: quad[0].y * viewportH },
+    { x: quad[1].x * viewportW, y: quad[1].y * viewportH },
+    { x: quad[2].x * viewportW, y: quad[2].y * viewportH },
+    { x: quad[3].x * viewportW, y: quad[3].y * viewportH },
+  ];
+  const H = solveHomographyInverse(1, 1, pxQuad);
+  const project = (u: number, v: number): Point2D => {
+    const denom = H[6] * u + H[7] * v + H[8];
+    const safeDenom = Math.abs(denom) < 1e-5 ? 1e-5 : denom;
+    return {
+      x: (H[0] * u + H[1] * v + H[2]) / safeDenom,
+      y: (H[3] * u + H[4] * v + H[5]) / safeDenom,
+    };
+  };
+
+  const lines: PerspectiveMeshLine[] = [];
+  for (let i = 1; i < divisions; i++) {
+    const t = i / divisions;
+    const vStart = project(t, 0);
+    const vEnd = project(t, 1);
+    lines.push({ x1: vStart.x, y1: vStart.y, x2: vEnd.x, y2: vEnd.y });
+
+    const hStart = project(0, t);
+    const hEnd = project(1, t);
+    lines.push({ x1: hStart.x, y1: hStart.y, x2: hEnd.x, y2: hEnd.y });
+  }
+  return lines;
+}
+

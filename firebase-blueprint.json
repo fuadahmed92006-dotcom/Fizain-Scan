@@ -248,6 +248,73 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "PushToken": {
+      "title": "PushToken",
+      "description": "Device Web Push (FCM) registration token for cross-device scan notifications.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic per-device token document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the device owner."
+        },
+        "token": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 512,
+          "description": "Firebase Cloud Messaging Web Push registration token."
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["web"],
+          "description": "Client platform type."
+        },
+        "deviceLabel": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Short human-friendly device label."
+        },
+        "userAgent": {
+          "type": "string",
+          "maxLength": 220,
+          "description": "Truncated browser user-agent metadata."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether push notifications are enabled on this device."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "token",
+        "platform",
+        "deviceLabel",
+        "userAgent",
+        "enabled",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -268,6 +335,12 @@
         "$ref": "#/entities/ScanDocumentPage"
       },
       "description": "Individual pages of a multi-page scanned A4 document."
+    },
+    "/users/{userId}/pushTokens/{tokenId}": {
+      "schema": {
+        "$ref": "#/entities/PushToken"
+      },
+      "description": "Registered Web Push (FCM) device tokens owned by the user for scan update alerts."
     }
   }
 }

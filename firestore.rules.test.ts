@@ -137,4 +137,21 @@ export const DIRTY_DOZEN_TESTS: SecurityTestCase[] = [
     payload: { id: 'page_31', ownerId: 'userA', pageIndex: 30, imageData: 'data:image/jpeg;base64,a' },
     expected: 'PERMISSION_DENIED',
   },
+  {
+    name: '15. Cross-user pushToken list read',
+    path: '/users/userB/pushTokens/dev_1',
+    operation: 'get',
+    authUid: 'userA',
+    emailVerified: true,
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '16. Oversized pushToken payload (> 512 chars)',
+    path: '/users/userA/pushTokens/dev_1',
+    operation: 'create',
+    authUid: 'userA',
+    emailVerified: true,
+    payload: { id: 'dev_1', ownerId: 'userA', token: 't'.repeat(513), platform: 'web', enabled: true },
+    expected: 'PERMISSION_DENIED',
+  },
 ];

@@ -1146,10 +1146,10 @@ export async function processAndEnhanceScan(
     removePaperDustSpeckles(data, outW, outH);
   }
 
-  // Tight local paper illumination map (prevents bright outer borders from creating 60px shadow halos)
+  // Smooth document paper illumination field (larger 16px grid spans fold shadows & uneven lighting without gray margin halos)
   const illum =
     options.scanType === 'document'
-      ? buildIlluminationMap(data, outW, outH, 8, 3, 2)
+      ? buildIlluminationMap(data, outW, outH, 16, 4, 3)
       : buildIlluminationMap(data, outW, outH, 10, 5, 3);
 
   const photoMask =
@@ -1159,21 +1159,33 @@ export async function processAndEnhanceScan(
 
   const contrast = options.contrast ?? (options.scanType === 'document' ? 1.16 : 1.2);
   const brightness = options.brightness ?? (options.scanType === 'document' ? 4 : 6);
-  const whiteThresh = Math.max(190, Math.min(232, 222 - brightness * 0.5));
-  const inkCut = whiteThresh - 30;
+  const whiteThresh = Math.max(194, Math.min(230, 214 - brightness * 0.45));
+
+  // Precompute normalized luminance map for fast local gradient check (protects anti-aliased text strokes!)
+  const normLumMap = options.scanType === 'document' ? new Float32Array(outW * outH) : null;
+  if (normLumMap) {
+    for (let p = 0; p < outW * outH; p++) {
+      const i = p * 4;
+      const lw = Math.max(95, illum[p]);
+      const nr = Math.min(255, (data[i] / lw) * 255);
+      const ng = Math.min(255, (data[i + 1] / lw) * 255);
+      const nb = Math.min(255, (data[i + 2] / lw) * 255);
+      normLumMap[p] = 0.299 * nr + 0.587 * ng + 0.114 * nb;
+    }
+  }
 
   for (let p = 0; p < outW * outH; p++) {
     const i = p * 4;
     const localWhite = Math.max(95, illum[p]);
 
-    if (options.scanType === 'document') {
+    if (options.scanType === 'document' && normLumMap) {
       const origR = data[i];
       const origG = data[i + 1];
       const origB = data[i + 2];
       const normR = Math.min(255, (origR / localWhite) * 255);
       const normG = Math.min(255, (origG / localWhite) * 255);
       const normB = Math.min(255, (origB / localWhite) * 255);
-      const normLum = 0.299 * normR + 0.587 * normG + 0.114 * normB;
+      const normLum = normLumMap[p];
       const origSat = Math.max(origR, origG, origB) - Math.min(origR, origG, origB);
       const normSat = Math.max(normR, normG, normB) - Math.min(normR, normG, normB);
       const isPhotoPixel = photoMask ? photoMask[p] >= 0.45 : false;
@@ -1185,12 +1197,12 @@ export async function processAndEnhanceScan(
         data[i] = r < 0 ? 0 : r > 255 ? 255 : Math.round(r);
         data[i + 1] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
         data[i + 2] = b < 0 ? 0 : b > 255 ? 255 : Math.round(b);
-      } else if ((origSat >= 24 || normSat >= 28) && normLum < whiteThresh + 2) {
+      } else if ((origSat >= 24 || normSat >= 28) && normLum < whiteThresh + 4) {
         // Blue/red pen, stamps & seals: clean vibrant ink on pure #ffffff white paper
-        const cAmt = Math.min(1.2, Math.max(1.04, contrast));
-        const r = Math.max(0, Math.min(255, (normR - 145) * cAmt + 138));
-        const g = Math.max(0, Math.min(255, (normG - 145) * cAmt + 138));
-        const b = Math.max(0, Math.min(255, (normB - 145) * cAmt + 138));
+        const cAmt = Math.min(1.22, Math.max(1.06, contrast));
+        const r = Math.max(0, Math.min(255, (normR - 148) * cAmt + 138));
+        const g = Math.max(0, Math.min(255, (normG - 148) * cAmt + 138));
+        const b = Math.max(0, Math.min(255, (normB - 148) * cAmt + 138));
         if (options.colorMode === 'bw') {
           const bw = Math.max(0, Math.min(255, Math.round(0.299 * r + 0.587 * g + 0.114 * b)));
           data[i] = bw;
@@ -1201,16 +1213,44 @@ export async function processAndEnhanceScan(
           data[i + 1] = Math.round(g);
           data[i + 2] = Math.round(b);
         }
+      } else if (normLum >= whiteThresh && normSat <= 28) {
+        data[i] = 255;
+        data[i + 1] = 255;
+        data[i + 2] = 255;
       } else {
-        const crispCut = inkCut + (whiteThresh - inkCut) * 0.36;
-        if (normLum >= crispCut) {
+        // Measure local stroke sharpness (4-neighbor + 2px stroke delta) so thin headings & fine fonts are NEVER erased,
+        // while smooth flat gray paper shadows melt cleanly to pure #ffffff!
+        const x = p % outW;
+        const y = (p - x) / outW;
+        let localGrad = 0;
+        let minNeighLum = normLum;
+        if (x > 1 && x < outW - 2 && y > 1 && y < outH - 2) {
+          const l1 = normLumMap[p - 1];
+          const r1 = normLumMap[p + 1];
+          const u1 = normLumMap[p - outW];
+          const d1 = normLumMap[p + outW];
+          const l2 = normLumMap[p - 2];
+          const r2 = normLumMap[p + 2];
+          const u2 = normLumMap[p - 2 * outW];
+          const d2 = normLumMap[p + 2 * outW];
+          localGrad = Math.max(
+            Math.abs(l1 - r1),
+            Math.abs(u1 - d1),
+            Math.abs(l2 - r2) * 0.85,
+            Math.abs(u2 - d2) * 0.85
+          );
+          minNeighLum = Math.min(l1, r1, u1, d1, l2, r2, u2, d2);
+        }
+
+        // Smooth paper shadow or faint fold gradient with zero nearby crisp ink -> lift to pure white
+        if (normLum >= 162 && normSat <= 26 && localGrad < 16 && minNeighLum >= 152) {
           data[i] = 255;
           data[i + 1] = 255;
           data[i + 2] = 255;
         } else {
-          // Smooth, natural solid dark ink without eating thin heading strokes or magnifying shadow patches
-          const cAmt = Math.max(1.04, Math.min(1.36, contrast * 1.04));
-          const cLum = Math.max(0, Math.min(normLum, (normLum - 142) * cAmt + 126));
+          // Real ink pixel or anti-aliased glyph edge: preserve full letter body smoothly & deepen clarity
+          const cAmt = Math.max(1.06, Math.min(1.34, contrast * 1.04));
+          const cLum = Math.max(0, Math.min(normLum, (normLum - 152) * cAmt + 132));
           if (options.colorMode === 'bw') {
             const bw = Math.round(cLum);
             data[i] = bw;
@@ -1258,7 +1298,7 @@ export async function processAndEnhanceScan(
     }
   }
 
-  applySharpen(data, outW, outH, options.scanType === 'nid' ? 0.36 : 0.2, photoMask);
+  applySharpen(data, outW, outH, options.scanType === 'nid' ? 0.36 : 0.18, photoMask);
   stripOuterPlasticRim(data, outW, outH, rimType, false);
   if (options.scanType === 'document') {
     removeDocumentGlitchBlotches(data, outW, outH, photoMask);
@@ -1501,7 +1541,7 @@ function placeCleanContentOnWhiteA4(
   let maxX = -1;
   let maxY = -1;
 
-  // Measure real dark ink / rich colored ink bounds (ignore pale gray stray traces >= 210)
+  // Measure real dark ink / rich colored ink bounds (ignore pale gray stray traces >= 205)
   for (let y = marginEdge; y < outH - marginEdge; y++) {
     let rowInk = 0;
     for (let x = marginEdge; x < outW - marginEdge; x += 2) {
@@ -1511,11 +1551,11 @@ function placeCleanContentOnWhiteA4(
       const b = data[p + 2];
       const lum = 0.299 * r + 0.587 * g + 0.114 * b;
       const sat = Math.max(r, g, b) - Math.min(r, g, b);
-      if (lum < 205 || sat >= 28) {
+      if (lum < 196 || sat >= 28) {
         rowInk++;
       }
     }
-    if (rowInk >= 3) {
+    if (rowInk >= 2) {
       if (y < minY) minY = y;
       if (y > maxY) maxY = y;
     }
@@ -1530,22 +1570,35 @@ function placeCleanContentOnWhiteA4(
       const b = data[p + 2];
       const lum = 0.299 * r + 0.587 * g + 0.114 * b;
       const sat = Math.max(r, g, b) - Math.min(r, g, b);
-      if (lum < 205 || sat >= 28) {
+      if (lum < 196 || sat >= 28) {
         colInk++;
       }
     }
-    if (colInk >= 3) {
+    if (colInk >= 2) {
       if (x < minX) minX = x;
       if (x > maxX) maxX = x;
     }
   }
 
+  const isLandscapePage = outW > outH * 1.08;
+  const pageW = isLandscapePage ? 2339 : 1654;
+  const pageH = isLandscapePage ? 1654 : 2339;
+
+  const whitePage = document.createElement('canvas');
+  whitePage.width = pageW;
+  whitePage.height = pageH;
+  const wCtx = whitePage.getContext('2d');
+  if (!wCtx) return canvas.toDataURL('image/jpeg', 0.96);
+
+  wCtx.fillStyle = '#ffffff';
+  wCtx.fillRect(0, 0, pageW, pageH);
+  wCtx.imageSmoothingEnabled = true;
+  wCtx.imageSmoothingQuality = 'high';
+
   const contentW = maxX - minX + 1;
   const contentH = maxY - minY + 1;
-  if (contentW >= outW * 0.1 && contentH >= outH * 0.08) {
-    const pageW = outW >= outH ? outW : 1654;
-    const pageH = outW >= outH ? outH : 2339;
-    const padX = Math.round(pageW * 0.055);
+  if (contentW >= outW * 0.08 && contentH >= outH * 0.06) {
+    const padX = Math.round(pageW * 0.06);
     const padY = Math.round(pageH * 0.055);
     const availW = pageW - padX * 2;
     const availH = pageH - padY * 2;
@@ -1554,26 +1607,21 @@ function placeCleanContentOnWhiteA4(
     const drawH = Math.round(contentH * fitScale);
     const drawX = Math.round((pageW - drawW) / 2);
     const drawY = Math.round((pageH - drawH) / 2);
-
-    const whitePage = document.createElement('canvas');
-    whitePage.width = pageW;
-    whitePage.height = pageH;
-    const wCtx = whitePage.getContext('2d');
-    if (wCtx) {
-      wCtx.fillStyle = '#ffffff';
-      wCtx.fillRect(0, 0, pageW, pageH);
-      wCtx.imageSmoothingEnabled = true;
-      wCtx.imageSmoothingQuality = 'high';
-      wCtx.drawImage(canvas, minX, minY, contentW, contentH, drawX, drawY, drawW, drawH);
-      return whitePage.toDataURL('image/jpeg', 0.96);
-    }
+    wCtx.drawImage(canvas, minX, minY, contentW, contentH, drawX, drawY, drawW, drawH);
+    return whitePage.toDataURL('image/jpeg', 0.96);
   }
 
-  return canvas.toDataURL('image/jpeg', 0.96);
+  const fitScale = Math.min(pageW / outW, pageH / outH);
+  const drawW = Math.round(outW * fitScale);
+  const drawH = Math.round(outH * fitScale);
+  const drawX = Math.round((pageW - drawW) / 2);
+  const drawY = Math.round((pageH - drawH) / 2);
+  wCtx.drawImage(canvas, 0, 0, outW, outH, drawX, drawY, drawW, drawH);
+  return whitePage.toDataURL('image/jpeg', 0.96);
 }
 
 /**
- * Generates a spotless pure #ffffff A4 White Page directly from a processed scan WITHOUT
+ * Generates a spotless pure #ffffff full-A4 White Page directly from a processed scan WITHOUT
  * compounding illumination normalization or edge halos over already-thresholded paper.
  */
 export async function regenerateDetailedPlainDocument(
@@ -1583,22 +1631,11 @@ export async function regenerateDetailedPlainDocument(
   _brightness = 4
 ): Promise<string> {
   const img = await loadImageElement(cleanedDataUrl);
-  const srcW = img.naturalWidth || img.width || 1400;
-  const srcH = img.naturalHeight || img.height || 1980;
-  const ratio = srcW / Math.max(1, srcH);
-
-  const targetLongEdge = 2339;
-  const isPortraitA4 = ratio >= 0.65 && ratio <= 0.77;
-  const outW = isPortraitA4
-    ? 1654
-    : ratio >= 1
-      ? targetLongEdge
-      : Math.max(1100, Math.round(targetLongEdge * ratio));
-  const outH = isPortraitA4
-    ? 2339
-    : ratio >= 1
-      ? Math.max(1100, Math.round(targetLongEdge / ratio))
-      : targetLongEdge;
+  const srcW = img.naturalWidth || img.width || 1654;
+  const srcH = img.naturalHeight || img.height || 2339;
+  const isLandscape = srcW > srcH * 1.08;
+  const outW = isLandscape ? 2339 : 1654;
+  const outH = isLandscape ? 1654 : 2339;
 
   const canvas = document.createElement('canvas');
   canvas.width = outW;
@@ -1610,7 +1647,13 @@ export async function regenerateDetailedPlainDocument(
   ctx.fillRect(0, 0, outW, outH);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(img, 0, 0, outW, outH);
+
+  const fitScale = Math.min(outW / srcW, outH / srcH);
+  const drawW = Math.round(srcW * fitScale);
+  const drawH = Math.round(srcH * fitScale);
+  const drawX = Math.round((outW - drawW) / 2);
+  const drawY = Math.round((outH - drawH) / 2);
+  ctx.drawImage(img, 0, 0, srcW, srcH, drawX, drawY, drawW, drawH);
 
   const imageData = ctx.getImageData(0, 0, outW, outH);
   const data = imageData.data;
@@ -1618,16 +1661,32 @@ export async function regenerateDetailedPlainDocument(
   stripOuterPlasticRim(data, outW, outH, 'document', false);
   removePaperDustSpeckles(data, outW, outH);
 
-  // Gently whiten faint residual shadow grain (>= 198 low-saturation) while keeping 100% of real ink intact
+  const lumBuf = new Float32Array(outW * outH);
+  for (let p = 0; p < outW * outH; p++) {
+    const i = p * 4;
+    lumBuf[p] = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+  }
+
+  // Gently whiten faint residual shadow grain while keeping 100% of anti-aliased & sharp ink strokes crisp
   for (let p = 0; p < outW * outH; p++) {
     const i = p * 4;
     const r = data[i];
     const g = data[i + 1];
     const b = data[i + 2];
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const lum = lumBuf[p];
     const sat = Math.max(r, g, b) - Math.min(r, g, b);
 
-    if (lum >= 202 && sat <= 24) {
+    let localGrad = 0;
+    const x = p % outW;
+    const y = (p - x) / outW;
+    if (x > 0 && x < outW - 1 && y > 0 && y < outH - 1) {
+      localGrad = Math.max(
+        Math.abs(lumBuf[p - 1] - lumBuf[p + 1]),
+        Math.abs(lumBuf[p - outW] - lumBuf[p + outW])
+      );
+    }
+
+    if ((lum >= 198 && sat <= 24) || (lum >= 174 && sat <= 20 && localGrad < 14)) {
       data[i] = 255;
       data[i + 1] = 255;
       data[i + 2] = 255;
@@ -1644,7 +1703,7 @@ export async function regenerateDetailedPlainDocument(
 
 /**
  * Post-scan self-repair: applies Gemini's inspected cleanContentBox crop, fixes upright rotation
- * if wrong, strips remaining glitch blotches/shadow boxes, and re-centers onto a crisp #ffffff page.
+ * if wrong, strips remaining glitch blotches/shadow boxes, and re-centers onto a full #ffffff A4 page.
  */
 export async function repairDocumentPageFromVerifyBox(
   pageImageUrl: string,
@@ -1670,10 +1729,10 @@ export async function repairDocumentPageFromVerifyBox(
   const rotatedSwapped = orientationDegrees === 90 || orientationDegrees === 270;
   const effW = rotatedSwapped ? cropH : cropW;
   const effH = rotatedSwapped ? cropW : cropH;
-  const ratio = effW / Math.max(1, effH);
+  const isLandscape = effW > effH * 1.08;
 
-  const pageW = ratio >= 1 ? 2339 : 1654;
-  const pageH = ratio >= 1 ? Math.max(1100, Math.round(2339 / ratio)) : 2339;
+  const pageW = isLandscape ? 2339 : 1654;
+  const pageH = isLandscape ? 1654 : 2339;
 
   const canvas = document.createElement('canvas');
   canvas.width = pageW;
@@ -1686,7 +1745,7 @@ export async function repairDocumentPageFromVerifyBox(
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
 
-  const padX = Math.round(pageW * 0.055);
+  const padX = Math.round(pageW * 0.06);
   const padY = Math.round(pageH * 0.055);
   const fitScale = Math.min((pageW - padX * 2) / effW, (pageH - padY * 2) / effH);
   const drawW = Math.round(cropW * fitScale);
@@ -1713,7 +1772,7 @@ export async function repairDocumentPageFromVerifyBox(
     const b = data[i + 2];
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
     const sat = Math.max(r, g, b) - Math.min(r, g, b);
-    if (lum >= 200 && sat <= 24) {
+    if (lum >= 198 && sat <= 24) {
       data[i] = 255;
       data[i + 1] = 255;
       data[i + 2] = 255;

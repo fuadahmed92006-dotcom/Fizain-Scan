@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { CheckCircle2, Download, FolderOpen, HardDrive, Loader2, Printer, Share2, Trash2 } from 'lucide-react';
 import type { ScanJob } from '../types';
 import {
+  auth,
   deleteScanJob,
   getScanDocumentPages,
   markScanAsPrinted,
@@ -9,6 +10,7 @@ import {
 } from '../lib/firebase';
 import { loadJobPageScales } from '../lib/localDraftStore';
 import { generateDocumentA4Pdf, generateNidA4Pdf } from '../lib/pdfGenerator';
+import { notifyScanDevices } from '../lib/webPush';
 
 interface SyncQueuePanelProps {
   uid: string;
@@ -194,6 +196,15 @@ export function SyncQueuePanel({
       await markScanAsPrinted(uid, job.id);
       onProjectsChanged?.();
       setFeedback(`Marked ${job.title} (${job.pickupCode}) as printed.`);
+      if (isSignedIn) {
+        void notifyScanDevices(auth.currentUser, {
+          title: 'Scan Marked Printed',
+          body: `${job.title} (Ref ${job.pickupCode}) was printed.`,
+          scanId: job.id,
+          eventType: 'printed',
+          pickupCode: job.pickupCode,
+        });
+      }
     } finally {
       setBusyId(null);
     }

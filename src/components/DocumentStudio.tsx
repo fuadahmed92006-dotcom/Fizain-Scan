@@ -47,6 +47,7 @@ import {
   type QuadPoints,
 } from '../lib/perspectiveScanner';
 import { generateDocumentA4Pdf } from '../lib/pdfGenerator';
+import { notifyScanDevices } from '../lib/webPush';
 import {
   getDriveAccessToken,
   getScanDocumentPages,
@@ -177,6 +178,7 @@ export function DocumentStudio({
   const colorModeRef = useRef<ColorMode>(colorMode);
   const draftExpiresAtRef = useRef<number | undefined>(undefined);
   const lastAutoSyncedSigRef = useRef<string>('');
+  const lastPushNotifiedKeyRef = useRef<string>('');
   const liveStateRef = useRef({
     user,
     ownerUid,
@@ -1113,6 +1115,17 @@ export function DocumentStudio({
           try {
             await upsertProjectJob(jobPayload, compressedPages);
             await removePendingSyncEntry(user.uid, id);
+            const pushKey = `${id}:${compressedPages.length}:${jobPayload.title}`;
+            if (lastPushNotifiedKeyRef.current !== pushKey) {
+              lastPushNotifiedKeyRef.current = pushKey;
+              void notifyScanDevices(user, {
+                title: 'Scan Synced Across Devices',
+                body: `${jobPayload.title} (${compressedPages.length} ${compressedPages.length === 1 ? 'page' : 'pages'} · Ref ${pickupCode})`,
+                scanId: id,
+                eventType: 'updated',
+                pickupCode,
+              });
+            }
           } catch {
             await upsertCachedScanLocally(user.uid, jobPayload as ScanJob, compressedPages);
             await enqueuePendingSync(user.uid, jobPayload, compressedPages);
@@ -1201,6 +1214,13 @@ export function DocumentStudio({
         try {
           await upsertProjectJob(jobPayload, compressedPages);
           await removePendingSyncEntry(snap.user.uid, id);
+          void notifyScanDevices(snap.user, {
+            title: 'Document Ready',
+            body: `${jobPayload.title} (${compressedPages.length} ${compressedPages.length === 1 ? 'page' : 'pages'} · Ref ${snap.pickupCode})`,
+            scanId: id,
+            eventType: 'saved',
+            pickupCode: snap.pickupCode,
+          });
         } catch {
           await enqueuePendingSync(snap.user.uid, jobPayload, compressedPages);
         }
@@ -1265,6 +1285,7 @@ export function DocumentStudio({
       };
 
       try {
+        const isUpdate = Boolean(savedId);
         await upsertProjectJob(jobPayload, compressedPages);
         await upsertCachedScanLocally(user.uid, jobPayload as ScanJob, compressedPages);
         saveJobPageScales(id, pages.map((p) => p.pageScale ?? 100));
@@ -1272,11 +1293,18 @@ export function DocumentStudio({
         await clearStudioDraft('document', ownerUid);
         setSavedId(id);
         setStatusMessage(
-          savedId
+          isUpdate
             ? `Updated synced ${compressedPages.length === 1 ? 'document' : `${compressedPages.length}-page document`} in Projects.`
             : `Saved ${compressedPages.length === 1 ? 'document' : `${compressedPages.length}-page document`} to Projects. Synced for 2 hours.`
         );
         onSaved(id, pickupCode);
+        void notifyScanDevices(user, {
+          title: isUpdate ? 'Document Updated' : 'New Document Ready',
+          body: `${jobPayload.title} (${compressedPages.length} ${compressedPages.length === 1 ? 'page' : 'pages'} · Ref ${pickupCode})`,
+          scanId: id,
+          eventType: isUpdate ? 'updated' : 'saved',
+          pickupCode,
+        });
       } catch (err) {
         await upsertCachedScanLocally(user.uid, jobPayload as ScanJob, compressedPages);
         await enqueuePendingSync(user.uid, jobPayload, compressedPages);

@@ -10,6 +10,7 @@ import {
   extractTextWithGoogleDriveOcr,
   resolveDriveAccessTokenHeader,
 } from './shared/googleDriveOcr';
+import { isPushAdminConfigured, sendCrossDevicePush } from './shared/firebasePush';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -56,6 +57,7 @@ function verifyBearerToken(req: express.Request, res: express.Response, next: ex
       res.status(401).json({ error: 'Your sign-in session expired. Please refresh or sign in again.' });
       return;
     }
+    res.locals.authUid = payload.sub;
     next();
   } catch {
     res.status(401).json({ error: 'Could not validate authentication session.' });
@@ -417,29 +419,32 @@ async function startServer() {
                     : mode === 'passport'
                       ? 'Passport Studio Portrait'
                       : 'Paper Document / Text Sheet'
-                }).${fusedGrounding}\nThink step-by-step like a real human inspector before placing any corners:\n\n` +
+                }).${fusedGrounding}\nThink step-by-step like a real human inspector before placing any warp mesh:\n\n` +
                 `STEP 1 — SEE EVERY OBJECT IN THE SCENE:\n` +
-                `• Scan the entire image top-to-bottom and list ALL distinct objects in visibleObjects (e.g., ["White NID Card Back", "Green Plastic Lamination Pouch", "Black Keyboard", "Wooden Desk", "Barcode", "Hand"]).\n\n` +
+                `• Scan the entire image top-to-bottom and list ALL distinct objects in visibleObjects (e.g., ["White NID Card Back", "Green Plastic Lamination Pouch", "Black Keyboard", "Wooden Desk", "White Table", "Barcode", "Hand"]).\n\n` +
                 `STEP 2 — STRICTLY IDENTIFY WHAT TO AVOID (avoidObjects — NEVER WRAP THESE INSIDE CORNERS):\n` +
                 `• PLASTIC & POLYTHENE ("POLITIN") OBJECTS: Clear lamination plastic pouches, green/blue/yellow/cloudy/frosted lamination sheets, sealed plastic borders sticking out around an ID card, polythene bags/covers, glossy cellophane, plastic sleeves, binder pockets, tape, or shiny plastic glare.\n` +
                 `• ELECTRONICS & DESK CLUTTER: Keyboards, black/silver keycaps, laptops, monitors, mice, phones, cables, pens, coins, rulers.\n` +
-                `• SURFACES & FURNITURE: Wooden desks, white/gray/glass tables (do NOT mistake a blank white tabletop for white paper), marble/tiles, cloth, bedsheets, walls, floors.\n` +
+                `• SURFACES & FURNITURE: Wooden desks, dark/colored/glass tables, blank white tables without printed document text, marble/tiles, cloth, bedsheets, walls, floors.\n` +
                 `• HANDS & SHADOWS: Fingers, thumbs holding corners, cast phone/hand shadows.\n` +
+                `• CRITICAL WHITE-PAPER ONLY RULE: NEVER place warp corners on any region where a genuine white paper sheet or opaque white/neutral printed ID card with text/content is NOT clearly visible!\n` +
+                `• WHITE-ON-WHITE TABLE RULE: When the desk/table behind a white paper sheet is ALSO white or cream so paper outer borders fade into the table, use the printed/handwritten TEXT layout and project an accurate A4-proportioned (1:1.414 or 1.414:1) perspective rectangle centered tightly around the paper page margins — NEVER wrap the whole empty white tabletop!\n` +
                 `• CRITICAL PLASTIC RULE: When a white ID card or document is sealed inside a green, colored, cloudy, or clear lamination plastic pouch or polythene cover, the outer rectangle is PLASTIC — NOT the card! Look THROUGH the plastic rim and lock ONLY onto the INNER OPAQUE WHITE PRINTED CARD / PAPER edge!\n\n` +
                 `STEP 3 — FIND THE TRUE WHITE TEXT-BEARING TARGET (targetSummary & corners):\n` +
                 `• Look specifically for the WHITE or light-neutral opaque paper/card area that actually contains printed or handwritten TEXT, numbers, lines, boxes, portrait photo, national emblem, signature, or barcode.\n` +
                 `• If the white card/paper has a thin printed black inner border frame, hug the tight outer edge of that white printed card/paper (preserving its thin black printed frame) and EXCLUDE 100% of any green/clear/cloudy plastic border extending outside it!\n` +
                 `• MODE ACCEPTANCE RULES (STRICT isDocument & guidance):\n` +
                 `  - NID MODE: ACCEPT official Government National IDs, Smart NIDs, Voter IDs, Driver's Licenses, Aadhaar/PAN/Emirates/Resident ID cards (front or back showing official header/emblem, portrait, ID number, address, or barcode/MRZ). REJECT (isDocument=false) A4 letters, handwritten notes, receipts, blank sheets, desks, keyboards, hands, or plastic covers alone.\n` +
-                `  - DOCUMENT MODE: ACCEPT all genuine printed or handwritten physical documents — letters, declarations, applications, contracts, receipts, invoices, exam papers, bills, certificates, notebook/book pages, or printed sheets lying flat (locking STRICTLY onto the inner white printed paper borders without outer desk, screen frame, or gray cast shadow). REJECT (isDocument=false) empty desks, blank paper, bare keyboards/laptops, hands alone, or walls.\n` +
+                `  - DOCUMENT MODE: ACCEPT all genuine printed or handwritten white-paper documents — letters, declarations, applications, contracts, receipts, invoices, exam papers, bills, certificates, notebook/book pages, or printed sheets lying flat (locking STRICTLY onto the inner white printed paper borders without outer desk, screen frame, or gray cast shadow). REJECT (isDocument=false) empty desks, blank paper/tables without text, bare keyboards/laptops, hands alone, or walls.\n` +
                 `  - PASSPORT MODE: ACCEPT a clear real human head-and-shoulders portrait with unobstructed face/eyes ready for passport framing; REJECT (isDocument=false) empty walls, paper documents without a person, keyboards, or extreme blur.\n\n` +
-                `STEP 4 — IMMEDIATE WARP READINESS & MULTILINGUAL LIVE TEXT:\n` +
+                `STEP 4 — MESH SELF-CHECK, IMMEDIATE WARP READINESS & MULTILINGUAL LIVE TEXT:\n` +
                 `• orientationDegrees: Exact clockwise rotation (0, 90, 180, or 270) needed so the subject text & face read upright right-side-up.\n` +
                 `• angleOk: true when camera angle is reasonably flat overhead.\n` +
                 `• placementOk: true when ALL 4 corners of the INNER WHITE PRINTED CARD/PAPER (ignoring any overhanging plastic sleeve!) fit inside the frame.\n` +
-                `• poseReady: true IMMEDIATELY when isDocument && angleOk && placementOk.\n` +
-                `• guidance: Concise 2-5 word actionable guidance (e.g., "Locked white card · Ready", "Avoid plastic — hold steady", "Not an ID card", "Move slightly back", "Hold flat above card").\n` +
-                `• corners: Exact 4 corners [TL, TR, BR, BL] normalized 0..1000 hugging ONLY the inner white printed card/paper rectangle (0% plastic/polythene/desk/keyboard inside corners). Return [] if isDocument=false.\n` +
+                `• meshVerified: Self-check — set true ONLY if you visually confirm your 4 corners align accurately on the valid white paper/card edges for this mode with 0% desk/plastic/keyboard clutter.\n` +
+                `• poseReady: true IMMEDIATELY when isDocument && angleOk && placementOk && meshVerified.\n` +
+                `• guidance: Concise 2-5 word actionable guidance (e.g., "Mesh aligned · Ready", "Avoid plastic — hold steady", "Not an ID card", "Move slightly back", "Hold flat above card").\n` +
+                `• corners: Exact 4 corners [TL, TR, BR, BL] normalized 0..1000 hugging ONLY the inner white printed card/paper rectangle (or A4 text-anchored page rectangle on white table; 0% plastic/polythene/desk/keyboard inside corners). Return [] if isDocument=false.\n` +
                 `• liveText: Immediately transcribe all clearly readable visible text verbatim in its EXACT original language and script (Bengali, Arabic, Hindi/Devanagari, English, Urdu, CJK, Cyrillic, etc.) without translating or changing anything. Also set detectedName if a Name field is visible.`,
             },
           ],
@@ -468,14 +473,15 @@ async function startServer() {
               },
               targetSummary: {
                 type: Type.STRING,
-                description: 'Short label of the exact locked target area (e.g. White NID Card with Bengali Text)',
+                description: 'Short label of the exact locked target area (e.g. White A4 Paper with English Text)',
               },
               objectType: { type: Type.STRING, description: 'Simple primary target object name' },
               isDocument: { type: Type.BOOLEAN, description: 'True ONLY if an accepted subject for the active scan mode with real content is clearly visible' },
               orientationDegrees: { type: Type.INTEGER, description: 'Clockwise rotation (0, 90, 180, or 270) needed so subject reads upright' },
               angleOk: { type: Type.BOOLEAN, description: 'True when camera angle is flat above the subject' },
               placementOk: { type: Type.BOOLEAN, description: 'True when all 4 corners of the inner white text area fit cleanly in frame' },
-              poseReady: { type: Type.BOOLEAN, description: 'True immediately when isDocument && angleOk && placementOk' },
+              meshVerified: { type: Type.BOOLEAN, description: 'Self-check true ONLY if corners sit accurately on valid white paper/card edges without desk/plastic clutter' },
+              poseReady: { type: Type.BOOLEAN, description: 'True immediately when isDocument && angleOk && placementOk && meshVerified' },
               guidance: { type: Type.STRING, description: 'Short subtitle on camera angle and placement' },
               liveText: { type: Type.STRING, description: 'Immediate verbatim visible text in any language/script' },
               detectedName: { type: Type.STRING, description: 'Name found in Name field, or empty string' },
@@ -502,6 +508,7 @@ async function startServer() {
               'orientationDegrees',
               'angleOk',
               'placementOk',
+              'meshVerified',
               'poseReady',
               'guidance',
               'liveText',
@@ -521,6 +528,7 @@ async function startServer() {
         orientationDegrees?: number;
         angleOk?: boolean;
         placementOk?: boolean;
+        meshVerified?: boolean;
         poseReady?: boolean;
         guidance?: string;
         liveText?: string;
@@ -529,11 +537,57 @@ async function startServer() {
       };
 
       let corners: Array<{ x: number; y: number }> | null = null;
+      let textAnchoredA4 = false;
       if (parsed.isDocument && Array.isArray(parsed.corners) && parsed.corners.length === 4) {
         corners = parsed.corners.map((pt) => ({
           x: Math.max(10, Math.min(990, Number(pt?.x ?? 500))),
           y: Math.max(10, Math.min(990, Number(pt?.y ?? 500))),
         }));
+      }
+
+      if (parsed.isDocument && mode === 'document' && vision?.textRegionBox) {
+        const tb = vision.textRegionBox;
+        const tbW = Math.max(10, tb.xmax - tb.xmin);
+        const tbH = Math.max(10, tb.ymax - tb.ymin);
+        const cornersOversized = corners
+          ? Math.max(...corners.map((c) => c.x)) - Math.min(...corners.map((c) => c.x)) > 930 &&
+            Math.max(...corners.map((c) => c.y)) - Math.min(...corners.map((c) => c.y)) > 930 &&
+            tbW < 820 &&
+            tbH < 820
+          : false;
+        if (!corners || cornersOversized) {
+          const cx = (tb.xmin + tb.xmax) * 0.5;
+          const cy = (tb.ymin + tb.ymax) * 0.5;
+          const isLandscapeText = tbW > tbH * 1.1;
+          const a4Ratio = isLandscapeText ? 1.414 : 1 / 1.414;
+          let wSpan = Math.max(tbW * 1.24, tbH * 1.22 * a4Ratio);
+          let hSpan = wSpan / a4Ratio;
+          if (hSpan < tbH * 1.22) {
+            hSpan = tbH * 1.22;
+            wSpan = hSpan * a4Ratio;
+          }
+          if (wSpan > 920) {
+            const s = 920 / wSpan;
+            wSpan *= s;
+            hSpan *= s;
+          }
+          if (hSpan > 920) {
+            const s = 920 / hSpan;
+            wSpan *= s;
+            hSpan *= s;
+          }
+          const x0 = Math.round(Math.max(20, Math.min(980 - wSpan, cx - wSpan * 0.5)));
+          const y0 = Math.round(Math.max(20, Math.min(980 - hSpan, cy - hSpan * 0.5)));
+          const x1 = Math.round(Math.min(980, x0 + wSpan));
+          const y1 = Math.round(Math.min(980, y0 + hSpan));
+          corners = [
+            { x: x0, y: y0 },
+            { x: x1, y: y0 },
+            { x: x1, y: y1 },
+            { x: x0, y: y1 },
+          ];
+          textAnchoredA4 = true;
+        }
       }
 
       const geminiVisible = Array.isArray(parsed.visibleObjects)
@@ -555,6 +609,15 @@ async function startServer() {
       const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
       const geminiLiveText = typeof parsed.liveText === 'string' ? parsed.liveText.trim() : '';
       const mergedLiveText = geminiLiveText || vision?.ocrText || driveOcr?.ocrText || '';
+      const angleOk = parsed.angleOk !== undefined ? Boolean(parsed.angleOk) : Boolean(parsed.poseReady);
+      const placementOk = parsed.placementOk !== undefined ? Boolean(parsed.placementOk) : Boolean(parsed.poseReady);
+      const meshVerified = Boolean(
+        parsed.isDocument &&
+          angleOk &&
+          placementOk &&
+          (parsed.meshVerified !== undefined ? Boolean(parsed.meshVerified) : true) &&
+          (mode === 'passport' || (corners && corners.length === 4))
+      );
 
       res.json({
         objectType: typeof parsed.objectType === 'string' && parsed.objectType ? parsed.objectType.slice(0, 60) : 'Scanning...',
@@ -563,9 +626,11 @@ async function startServer() {
         targetSummary: typeof parsed.targetSummary === 'string' ? parsed.targetSummary.trim().slice(0, 80) : '',
         isDocument: Boolean(parsed.isDocument),
         orientationDegrees,
-        angleOk: parsed.angleOk !== undefined ? Boolean(parsed.angleOk) : Boolean(parsed.poseReady),
-        placementOk: parsed.placementOk !== undefined ? Boolean(parsed.placementOk) : Boolean(parsed.poseReady),
-        poseReady: Boolean(parsed.poseReady),
+        angleOk,
+        placementOk,
+        meshVerified,
+        textAnchoredA4,
+        poseReady: Boolean(parsed.poseReady) && meshVerified,
         guidance: typeof parsed.guidance === 'string' ? parsed.guidance.slice(0, 80) : '',
         liveText: mergedLiveText.slice(0, 2000),
         detectedName: typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '',
@@ -774,6 +839,48 @@ async function startServer() {
     } catch (err) {
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.get('/api/push/status', (_req, res) => {
+    res.json({
+      configured: isPushAdminConfigured(),
+    });
+  });
+
+  app.post('/api/push/notify', verifyBearerToken, async (req, res) => {
+    const uid = typeof res.locals.authUid === 'string' ? res.locals.authUid : '';
+    if (!uid) {
+      res.status(401).json({ error: 'Google sign-in is required.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown> | null;
+    const title = body && typeof body.title === 'string' ? body.title.trim().slice(0, 80) : '';
+    const msgBody = body && typeof body.body === 'string' ? body.body.trim().slice(0, 180) : '';
+    if (!title || !msgBody) {
+      res.status(400).json({ error: 'Notification title and body are required.' });
+      return;
+    }
+
+    const eventType =
+      body?.eventType === 'printed' || body?.eventType === 'updated' ? body.eventType : 'saved';
+
+    try {
+      const result = await sendCrossDevicePush({
+        uid,
+        title,
+        body: msgBody,
+        scanId: typeof body?.scanId === 'string' ? body.scanId : undefined,
+        eventType,
+        pickupCode: typeof body?.pickupCode === 'string' ? body.pickupCode : undefined,
+        excludeToken: typeof body?.excludeToken === 'string' ? body.excludeToken : undefined,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Push dispatch failed.',
+      });
     }
   });
 

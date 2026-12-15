@@ -28,6 +28,7 @@ import {
   type QuadPoints,
 } from '../lib/perspectiveScanner';
 import { generateNidA4Pdf } from '../lib/pdfGenerator';
+import { notifyScanDevices } from '../lib/webPush';
 import {
   getDriveAccessToken,
   updateScanJobFields,
@@ -618,6 +619,7 @@ export function NidStudio({
 
   // Real-time automatic Google account sync whenever NID sides or settings update
   const lastAutoSyncedSigRef = useRef<string>('');
+  const lastPushNotifiedKeyRef = useRef<string>('');
   useEffect(() => {
     if (!draftHydrated || !user || (!front && !back)) return;
     if (front?.loadedSynced && (!back || back.loadedSynced)) {
@@ -669,6 +671,17 @@ export function NidStudio({
           try {
             await upsertProjectJob(jobPayload);
             await removePendingSyncEntry(user.uid, id);
+            const pushKey = `${id}:${Boolean(syncFront)}:${Boolean(syncBack)}:${jobPayload.title}`;
+            if (lastPushNotifiedKeyRef.current !== pushKey) {
+              lastPushNotifiedKeyRef.current = pushKey;
+              void notifyScanDevices(user, {
+                title: 'NID Scan Synced',
+                body: `${jobPayload.title} (${syncFront && syncBack ? 'Front & Back' : '1 side'} · Ref ${pickupCode})`,
+                scanId: id,
+                eventType: 'updated',
+                pickupCode,
+              });
+            }
           } catch {
             await upsertCachedScanLocally(user.uid, jobPayload as ScanJob);
             await enqueuePendingSync(user.uid, jobPayload);
@@ -727,6 +740,13 @@ export function NidStudio({
         try {
           await upsertProjectJob(jobPayload);
           await removePendingSyncEntry(snap.user.uid, id);
+          void notifyScanDevices(snap.user, {
+            title: 'NID Project Ready',
+            body: `${jobPayload.title} (Ref ${snap.pickupCode})`,
+            scanId: id,
+            eventType: 'saved',
+            pickupCode: snap.pickupCode,
+          });
         } catch {
           await enqueuePendingSync(snap.user.uid, jobPayload);
         }
@@ -777,17 +797,25 @@ export function NidStudio({
       };
 
       try {
+        const isUpdate = Boolean(savedId);
         await upsertProjectJob(jobPayload);
         await upsertCachedScanLocally(user.uid, jobPayload as ScanJob);
         await removePendingSyncEntry(user.uid, id);
         await clearStudioDraft('nid', ownerUid);
         setSavedId(id);
         setStatusMessage(
-          savedId
+          isUpdate
             ? 'Updated synced NID project on your Google account.'
             : 'Saved to your Google account. Synced across devices for 2 hours.'
         );
         onSaved(id, pickupCode);
+        void notifyScanDevices(user, {
+          title: isUpdate ? 'NID Updated' : 'New NID Ready',
+          body: `${jobPayload.title} (Front & Back · Ref ${pickupCode})`,
+          scanId: id,
+          eventType: isUpdate ? 'updated' : 'saved',
+          pickupCode,
+        });
       } catch (err) {
         await upsertCachedScanLocally(user.uid, jobPayload as ScanJob);
         await enqueuePendingSync(user.uid, jobPayload);

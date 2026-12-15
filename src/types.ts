@@ -108,6 +108,8 @@ export interface LiveVisionResponse {
   angleOk?: boolean;
   placementOk?: boolean;
   poseReady?: boolean;
+  meshVerified?: boolean;
+  textAnchoredA4?: boolean;
   orientationDegrees?: 0 | 90 | 180 | 270;
   guidance?: string;
   liveText: string;
