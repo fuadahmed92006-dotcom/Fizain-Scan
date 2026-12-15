@@ -58,3 +58,11 @@ export interface DocumentExtractResponse {
   extractedText: string;
   boundingBox: BoundingBox;
 }
+
+export interface LiveVisionResponse {
+  objectType: string;
+  isDocument: boolean;
+  liveText: string;
+  detectedName: string;
+  corners: Array<{ x: number; y: number }> | null; // 4 corners [TL, TR, BR, BL] normalized 0..1000
+}

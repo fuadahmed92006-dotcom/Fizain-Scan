@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { Check, CloudUpload, Crop, Download, Loader2, LogIn, RotateCcw, Share2, SlidersHorizontal } from 'lucide-react';
 import type { BoundingBox, ColorMode, NidAnalyzeResponse, ScanJob } from '../types';
-import { CameraScanner } from './CameraScanner';
+import { CameraScanner, type LiveCaptureMeta } from './CameraScanner';
 import { CornerAdjustModal } from './CornerAdjustModal';
 import {
   compressForCloudSync,
@@ -150,13 +150,23 @@ export function NidStudio({
     };
   }, [colorMode, contrast, brightness, front?.raw, front?.quad, back?.raw, back?.quad]);
 
+  const getAuthToken = useCallback(async () => {
+    if (!user) return null;
+    return user.getIdToken();
+  }, [user]);
+
   const handleCaptureSide = async (
     side: 'front' | 'back',
     rawDataUrl: string,
-    detectedQuad: QuadPoints | null
+    detectedQuad: QuadPoints | null,
+    liveMeta?: LiveCaptureMeta
   ) => {
     setErrorMessage(null);
     const fullBox: BoundingBox = { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 };
+
+    if (liveMeta?.detectedName?.trim() && !titleEditedRef.current) {
+      setTitle(liveMeta.detectedName.trim());
+    }
 
     try {
       const quad = detectedQuad ?? (await detectQuadFromImageUrl(rawDataUrl));
@@ -424,7 +434,8 @@ export function NidStudio({
               key={activeCapture}
               mode="nid"
               label={activeCapture === 'front' ? 'Scan Front Side of NID' : 'Scan Back Side of NID'}
-              onCapture={(url, quad) => void handleCaptureSide(activeCapture, url, quad)}
+              getAuthToken={user ? getAuthToken : undefined}
+              onCapture={(url, quad, liveMeta) => void handleCaptureSide(activeCapture, url, quad, liveMeta)}
               onCancel={front && back ? () => setActiveCapture(null) : onExitScanner}
             />
           </div>

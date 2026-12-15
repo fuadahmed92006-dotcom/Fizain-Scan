@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   AlignCenter,
@@ -22,7 +22,7 @@ import type {
   ScanJob,
   TextAlignMode,
 } from '../types';
-import { CameraScanner } from './CameraScanner';
+import { CameraScanner, type LiveCaptureMeta } from './CameraScanner';
 import { CornerAdjustModal } from './CornerAdjustModal';
 import {
   compressForCloudSync,
@@ -151,11 +151,30 @@ export function DocumentStudio({
     };
   }, [rawImage, quad, boundingBox, colorMode, contrast, brightness]);
 
-  const handleCaptureDocument = async (dataUrl: string, detectedQuad: QuadPoints | null) => {
+  const getAuthToken = useCallback(async () => {
+    if (!user) return null;
+    return user.getIdToken();
+  }, [user]);
+
+  const handleCaptureDocument = async (
+    dataUrl: string,
+    detectedQuad: QuadPoints | null,
+    liveMeta?: LiveCaptureMeta
+  ) => {
     setRawImage(dataUrl);
     setErrorMessage(null);
     const fullBox: BoundingBox = { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 };
     setBoundingBox(fullBox);
+
+    if (liveMeta?.liveText?.trim()) {
+      setExtractedText(liveMeta.liveText.trim());
+    }
+    const immediateName =
+      liveMeta?.detectedName?.trim() ||
+      (liveMeta?.liveText ? extractNameFromText(liveMeta.liveText) : null);
+    if (immediateName && !titleEditedRef.current) {
+      setTitle(immediateName);
+    }
 
     try {
       const resolvedQuad = detectedQuad ?? (await detectQuadFromImageUrl(dataUrl));
@@ -406,7 +425,8 @@ export function DocumentStudio({
       <CameraScanner
         mode="document"
         label="Scan A4 Document"
-        onCapture={(url, detectedQuad) => void handleCaptureDocument(url, detectedQuad)}
+        getAuthToken={user ? getAuthToken : undefined}
+        onCapture={(url, detectedQuad, liveMeta) => void handleCaptureDocument(url, detectedQuad, liveMeta)}
         onCancel={onExitScanner}
       />
     );

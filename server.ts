@@ -270,6 +270,94 @@ async function startServer() {
     }
   });
 
+  app.post('/api/scan/live-vision', verifyBearerToken, async (req, res) => {
+    const validated = validateImagePayload(req.body);
+    if ('error' in validated) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    const mode = (req.body as Record<string, unknown>).mode === 'nid' ? 'nid' : 'document';
+
+    try {
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: validated.mimeType,
+                data: validated.imageBase64,
+              },
+            },
+            {
+              text:
+                `Look at this live camera frame (${mode === 'nid' ? 'expecting ID/NID card' : 'expecting document or white sheet'}). ` +
+                `1) Recognize the main object in view (e.g. "National ID Card", "Printed Document", "Handwritten Paper", "Receipt", "Book Page", or what object you see). ` +
+                `2) Set isDocument=true if a readable card/paper/document is present. ` +
+                `3) If a white paper or ID card is visible, locate its 4 exact white outer corners [Top-Left, Top-Right, Bottom-Right, Bottom-Left] normalized 0..1000. ` +
+                `4) Read and return the visible live text verbatim in its original language(s) in liveText (empty if unreadable), and detectedName if any Name field is visible.`,
+            },
+          ],
+        },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              objectType: { type: Type.STRING, description: 'Recognized object label' },
+              isDocument: { type: Type.BOOLEAN, description: 'True if card or document is visible' },
+              liveText: { type: Type.STRING, description: 'Visible text seen verbatim in original language' },
+              detectedName: { type: Type.STRING, description: 'Name found in Name field, or empty string' },
+              corners: {
+                type: Type.ARRAY,
+                description: '4 corners [TL, TR, BR, BL] normalized 0-1000, or empty array if not visible',
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    x: { type: Type.INTEGER },
+                    y: { type: Type.INTEGER },
+                  },
+                  required: ['x', 'y'],
+                },
+              },
+            },
+            required: ['objectType', 'isDocument', 'liveText', 'detectedName', 'corners'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        objectType?: string;
+        isDocument?: boolean;
+        liveText?: string;
+        detectedName?: string;
+        corners?: Array<{ x?: number; y?: number }>;
+      };
+
+      let corners: Array<{ x: number; y: number }> | null = null;
+      if (Array.isArray(parsed.corners) && parsed.corners.length === 4) {
+        corners = parsed.corners.map((pt) => ({
+          x: Math.max(10, Math.min(990, Number(pt?.x ?? 500))),
+          y: Math.max(10, Math.min(990, Number(pt?.y ?? 500))),
+        }));
+      }
+
+      res.json({
+        objectType: typeof parsed.objectType === 'string' && parsed.objectType ? parsed.objectType.slice(0, 60) : 'Scanning...',
+        isDocument: Boolean(parsed.isDocument),
+        liveText: typeof parsed.liveText === 'string' ? parsed.liveText.slice(0, 2000) : '',
+        detectedName: typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '',
+        corners,
+      });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
