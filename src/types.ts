@@ -52,12 +52,19 @@ export interface NidAnalyzeResponse {
   detectedName?: string;
 }
 
+export interface DocumentBlock {
+  type: 'heading' | 'subheading' | 'paragraph' | 'bullet';
+  text: string;
+  align?: 'left' | 'center' | 'right';
+}
+
 export interface DocumentExtractResponse {
   detectedLanguage: string;
   suggestedTitle: string;
   detectedName?: string;
   extractedText: string;
   boundingBox: BoundingBox;
+  blocks?: DocumentBlock[];
 }
 
 export interface LiveVisionResponse {

@@ -548,6 +548,10 @@ export function CameraScanner({
     ? liveQuad.map((p) => `${(p.x * 1000).toFixed(1)},${(p.y * 1000).toFixed(1)}`).join(' ')
     : '';
 
+  const cutoutPath = liveQuad
+    ? `M 0 0 H 1000 V 1000 H 0 Z M ${(liveQuad[0].x * 1000).toFixed(1)} ${(liveQuad[0].y * 1000).toFixed(1)} L ${(liveQuad[1].x * 1000).toFixed(1)} ${(liveQuad[1].y * 1000).toFixed(1)} L ${(liveQuad[2].x * 1000).toFixed(1)} ${(liveQuad[2].y * 1000).toFixed(1)} L ${(liveQuad[3].x * 1000).toFixed(1)} ${(liveQuad[3].y * 1000).toFixed(1)} Z`
+    : '';
+
   return (
     <div className="fixed inset-0 z-50 bg-black flex flex-col select-none">
       {/* Top Bar */}
@@ -572,8 +576,8 @@ export function CameraScanner({
               ? 'Capturing full-resolution frame...'
               : liveQuad
                 ? alignState === 'locked'
-                  ? 'White corners locked'
-                  : 'Corners locked — hold steady...'
+                  ? 'White corners locked · Live BG Cutout'
+                  : 'Live BG Cutout active — hold steady...'
                 : mode === 'nid' && !isLandscapeViewport
                   ? 'Hold NID horizontally along tall frame (or rotate phone) for HD'
                   : 'Searching white paper / card corners...'}
@@ -642,13 +646,14 @@ export function CameraScanner({
           className={`w-full h-full object-cover ${cameraActive ? 'opacity-100' : 'opacity-0'}`}
         />
 
-        {/* Perspective Polygon Lines + Crisp Corner Handles */}
+        {/* Live Outer Background Cutout Mask + Perspective Polygon + Corner Handles */}
         {cameraActive && liveQuad && (
           <div className="pointer-events-none absolute inset-0">
             <svg viewBox="0 0 1000 1000" preserveAspectRatio="none" className="w-full h-full">
+              <path d={cutoutPath} fillRule="evenodd" fill="rgba(2, 6, 23, 0.78)" />
               <polygon
                 points={polyPoints}
-                fill={alignState === 'locked' ? 'rgba(16, 185, 129, 0.18)' : 'rgba(59, 130, 246, 0.16)'}
+                fill={alignState === 'locked' ? 'rgba(16, 185, 129, 0.08)' : 'rgba(59, 130, 246, 0.06)'}
                 stroke={alignState === 'locked' ? '#10b981' : '#60a5fa'}
                 strokeWidth="3"
                 vectorEffect="non-scaling-stroke"

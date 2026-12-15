@@ -219,13 +219,14 @@ async function startServer() {
                 'Transcribe EVERY visible word, number, heading, date, and line from this document image verbatim in its original language(s). ' +
                 'CRITICAL RULES: Do NOT translate, paraphrase, summarize, fix spelling, or alter any text. Preserve line breaks and paragraph structure faithfully. ' +
                 'If the document contains a Name field in ANY language (e.g. Name:, Full Name:, Applicant Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, Nama:, 姓名:, etc. — ignoring Father/Mother/Guardian fields), put that person\'s exact name in detectedName (empty string if none). ' +
-                'Also detect the paper page bounding box (0 to 1000), identify the primary language name, and provide suggestedTitle (use detectedName if present, otherwise a short 3-6 word document title).',
+                'Also return blocks (ordered array of {type: "heading" | "subheading" | "paragraph" | "bullet", text, align: "left" | "center" | "right"}) reproducing the document layout verbatim so it can be rendered onto a crisp white A4 page. ' +
+                'Detect the paper page bounding box (0 to 1000), identify the primary language name, and provide suggestedTitle (use detectedName if present, otherwise a short 3-6 word document title).',
             },
           ],
         },
         config: {
           systemInstruction:
-            'You are a high-accuracy multilingual optical character recognition engine. Never alter, translate, or omit source text. Output exact verbatim transcription.',
+            'You are a high-accuracy multilingual optical character recognition engine. Never alter, translate, or omit source text. Output exact verbatim transcription and layout blocks.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
@@ -235,12 +236,25 @@ async function startServer() {
               detectedName: { type: Type.STRING, description: 'Person name from any Name field in any language, or empty string' },
               suggestedTitle: { type: Type.STRING, description: 'detectedName if present, else short 3-6 word title' },
               extractedText: { type: Type.STRING, description: 'Exact verbatim text preserving line breaks' },
+              blocks: {
+                type: Type.ARRAY,
+                description: 'Ordered layout blocks reproducing headings, paragraphs, and bullets verbatim',
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    type: { type: Type.STRING, description: 'heading, subheading, paragraph, or bullet' },
+                    text: { type: Type.STRING, description: 'Exact verbatim text of this block' },
+                    align: { type: Type.STRING, description: 'left, center, or right' },
+                  },
+                  required: ['type', 'text'],
+                },
+              },
               ymin: { type: Type.INTEGER, description: 'Document top edge 0-1000' },
               xmin: { type: Type.INTEGER, description: 'Document left edge 0-1000' },
               ymax: { type: Type.INTEGER, description: 'Document bottom edge 0-1000' },
               xmax: { type: Type.INTEGER, description: 'Document right edge 0-1000' },
             },
-            required: ['detectedLanguage', 'detectedName', 'suggestedTitle', 'extractedText', 'ymin', 'xmin', 'ymax', 'xmax'],
+            required: ['detectedLanguage', 'detectedName', 'suggestedTitle', 'extractedText', 'blocks', 'ymin', 'xmin', 'ymax', 'xmax'],
           },
         },
       });
@@ -250,6 +264,7 @@ async function startServer() {
         detectedName?: string;
         suggestedTitle?: string;
         extractedText?: string;
+        blocks?: Array<{ type?: string; text?: string; align?: string }>;
         ymin?: number;
         xmin?: number;
         ymax?: number;
@@ -263,12 +278,28 @@ async function startServer() {
       const detectedName = typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '';
       const rawTitle = typeof parsed.suggestedTitle === 'string' ? parsed.suggestedTitle.trim() : '';
 
+      const blocks = Array.isArray(parsed.blocks)
+        ? parsed.blocks
+            .filter((b) => typeof b?.text === 'string' && b.text.trim().length > 0)
+            .slice(0, 120)
+            .map((b) => ({
+              type:
+                b.type === 'heading' || b.type === 'subheading' || b.type === 'bullet'
+                  ? b.type
+                  : ('paragraph' as const),
+              text: String(b.text).trim(),
+              align:
+                b.align === 'center' || b.align === 'right' ? b.align : ('left' as const),
+            }))
+        : [];
+
       res.json({
         detectedLanguage: typeof parsed.detectedLanguage === 'string' && parsed.detectedLanguage ? parsed.detectedLanguage : 'Auto-detected',
         detectedName,
         suggestedTitle: (detectedName || rawTitle || 'Scanned Document').slice(0, 100),
         extractedText: typeof parsed.extractedText === 'string' ? parsed.extractedText : '',
         boundingBox: { ymin, xmin, ymax, xmax },
+        blocks,
       });
     } catch (err) {
       const formatted = formatGeminiError(err);
@@ -308,7 +339,7 @@ async function startServer() {
           ],
         },
         config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,

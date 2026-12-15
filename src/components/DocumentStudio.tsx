@@ -13,10 +13,12 @@ import {
   RotateCcw,
   Share2,
   SlidersHorizontal,
+  Sparkles,
 } from 'lucide-react';
 import type {
   BoundingBox,
   ColorMode,
+  DocumentBlock,
   DocumentExtractResponse,
   ExportMode,
   ScanJob,
@@ -28,6 +30,7 @@ import {
   compressForCloudSync,
   detectQuadFromImageUrl,
   processAndEnhanceScan,
+  renderStructuredDocumentImage,
 } from '../lib/imageProcessor';
 import type { QuadPoints } from '../lib/perspectiveScanner';
 import { generateDocumentA4Pdf } from '../lib/pdfGenerator';
@@ -73,6 +76,9 @@ export function DocumentStudio({
 }: DocumentStudioProps) {
   const [rawImage, setRawImage] = useState<string | null>(null);
   const [enhancedImage, setEnhancedImage] = useState<string | null>(null);
+  const [layoutBlocks, setLayoutBlocks] = useState<DocumentBlock[]>([]);
+  const [regeneratedImage, setRegeneratedImage] = useState<string | null>(null);
+  const [pageSourceMode, setPageSourceMode] = useState<'regenerated' | 'photo'>('regenerated');
   const [quad, setQuad] = useState<QuadPoints | null>(null);
   const [boundingBox, setBoundingBox] = useState<BoundingBox>({ ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 });
   const [adjustingCorners, setAdjustingCorners] = useState(false);
@@ -113,6 +119,9 @@ export function DocumentStudio({
     if (editingJob && editingJob.scanType === 'document') {
       setRawImage(editingJob.frontImageData);
       setEnhancedImage(editingJob.frontImageData);
+      setLayoutBlocks([]);
+      setRegeneratedImage(null);
+      setPageSourceMode('photo');
       setQuad(null);
       setBoundingBox({ ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 });
       setTitle(editingJob.title);
@@ -151,6 +160,13 @@ export function DocumentStudio({
     };
   }, [rawImage, quad, boundingBox, colorMode, contrast, brightness]);
 
+  useEffect(() => {
+    if (layoutBlocks.length > 0) {
+      const regen = renderStructuredDocumentImage(layoutBlocks, colorMode);
+      if (regen) setRegeneratedImage(regen);
+    }
+  }, [colorMode, layoutBlocks]);
+
   const getAuthToken = useCallback(async () => {
     if (!user) return null;
     return user.getIdToken();
@@ -162,6 +178,9 @@ export function DocumentStudio({
     liveMeta?: LiveCaptureMeta
   ) => {
     setRawImage(dataUrl);
+    setLayoutBlocks([]);
+    setRegeneratedImage(null);
+    setPageSourceMode('regenerated');
     setErrorMessage(null);
     const fullBox: BoundingBox = { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 };
     setBoundingBox(fullBox);
@@ -236,6 +255,17 @@ export function DocumentStudio({
               }
               if (data.extractedText) {
                 setExtractedText(data.extractedText);
+              }
+              const nextBlocks = Array.isArray(data.blocks) ? data.blocks : [];
+              if (nextBlocks.length > 0 || data.extractedText?.trim()) {
+                setLayoutBlocks(nextBlocks);
+                const regen = renderStructuredDocumentImage(nextBlocks, colorMode, data.extractedText);
+                if (regen) {
+                  setRegeneratedImage(regen);
+                  setPageSourceMode('regenerated');
+                  setStatusMessage(`Ready · Pure-white A4 page regenerated free (${data.detectedLanguage}).`);
+                }
+              } else if (data.extractedText) {
                 setStatusMessage(`Ready · Text extracted verbatim (${data.detectedLanguage}).`);
               }
             }
@@ -266,8 +296,24 @@ export function DocumentStudio({
     setStatusMessage('Straightened & cleaned paper background.');
   };
 
+  const activeSheetImage =
+    pageSourceMode === 'regenerated' && regeneratedImage ? regeneratedImage : enhancedImage;
+
+  const handleRegeneratePage = () => {
+    if (!extractedText.trim() && layoutBlocks.length === 0) return;
+    const blocksToUse = extractedText.trim() ? [] : layoutBlocks;
+    const regen = renderStructuredDocumentImage(blocksToUse, colorMode, extractedText);
+    if (regen) {
+      setLayoutBlocks(blocksToUse);
+      setRegeneratedImage(regen);
+      setPageSourceMode('regenerated');
+      setPreviewTab('scan');
+      setStatusMessage('Regenerated pure-white A4 page from document text.');
+    }
+  };
+
   const handleSaveToCloud = async () => {
-    if (!enhancedImage) return;
+    if (!activeSheetImage) return;
     if (!user) {
       await onRequestLogin();
       return;
@@ -292,7 +338,7 @@ export function DocumentStudio({
       } else {
         const id = `doc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         const expiresAtMs = Date.now() + 2 * 60 * 60 * 1000;
-        const syncImg = await compressForCloudSync(enhancedImage);
+        const syncImg = await compressForCloudSync(activeSheetImage);
         await createScanJob({
           id,
           ownerId: user.uid,
@@ -325,7 +371,7 @@ export function DocumentStudio({
   };
 
   const handleDownloadPdf = async () => {
-    if (!enhancedImage) return;
+    if (!activeSheetImage) return;
     setExporting(true);
     setErrorMessage(null);
     try {
@@ -333,7 +379,7 @@ export function DocumentStudio({
         exportMode !== 'image' && !extractedText.trim() ? 'image' : exportMode;
       const pdf = await generateDocumentA4Pdf({
         title,
-        imageData: enhancedImage,
+        imageData: activeSheetImage,
         extractedText,
         exportMode: effectiveMode,
         fontSize,
@@ -359,7 +405,7 @@ export function DocumentStudio({
   };
 
   const handleSharePdf = async () => {
-    if (!enhancedImage) return;
+    if (!activeSheetImage) return;
     setExporting(true);
     setErrorMessage(null);
     try {
@@ -367,7 +413,7 @@ export function DocumentStudio({
         exportMode !== 'image' && !extractedText.trim() ? 'image' : exportMode;
       const pdf = await generateDocumentA4Pdf({
         title,
-        imageData: enhancedImage,
+        imageData: activeSheetImage,
         extractedText,
         exportMode: effectiveMode,
         fontSize,
@@ -408,6 +454,9 @@ export function DocumentStudio({
   const handleReset = () => {
     setRawImage(null);
     setEnhancedImage(null);
+    setLayoutBlocks([]);
+    setRegeneratedImage(null);
+    setPageSourceMode('regenerated');
     setQuad(null);
     setExtractedText('');
     setTitle('Scanned Document');
@@ -465,21 +514,41 @@ export function DocumentStudio({
             </button>
 
             <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
+              {regeneratedImage && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPageSourceMode('regenerated');
+                    setPreviewTab('scan');
+                  }}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap inline-flex items-center gap-1 cursor-pointer ${
+                    previewTab === 'scan' && pageSourceMode === 'regenerated'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  <Sparkles className="w-3 h-3 text-blue-600" />
+                  <span>AI Regenerated</span>
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => setPreviewTab('scan')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                  previewTab === 'scan'
+                onClick={() => {
+                  setPageSourceMode('photo');
+                  setPreviewTab('scan');
+                }}
+                className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                  previewTab === 'scan' && (!regeneratedImage || pageSourceMode === 'photo')
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
                     : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
-                Cleaned Scan
+                Cleaned Photo
               </button>
               <button
                 type="button"
                 onClick={() => setPreviewTab('text')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                   previewTab === 'text'
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
                     : 'text-slate-600 dark:text-slate-400'
@@ -494,9 +563,9 @@ export function DocumentStudio({
         <div className="bg-slate-100 dark:bg-slate-950 rounded-xl p-4 sm:p-5 flex justify-center">
           {previewTab === 'scan' ? (
             <div className="w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 p-4 flex items-center justify-center overflow-hidden">
-              {enhancedImage ? (
+              {activeSheetImage ? (
                 <img
-                  src={enhancedImage}
+                  src={activeSheetImage}
                   alt="Enhanced scanned document"
                   referrerPolicy="no-referrer"
                   className="w-full h-full object-contain"
@@ -642,13 +711,25 @@ export function DocumentStudio({
         </div>
 
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
             <label htmlFor="doc-text-editor" className="font-medium">
               Extracted Text (Editable · Any Language)
             </label>
-            <span className="font-mono tabular-nums text-slate-400">
-              {extractedText.length.toLocaleString()} chars
-            </span>
+            <div className="flex items-center gap-2.5">
+              {extractedText.trim().length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleRegeneratePage}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40 transition-colors cursor-pointer"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  <span>Regenerate Page</span>
+                </button>
+              )}
+              <span className="font-mono tabular-nums text-slate-400">
+                {extractedText.length.toLocaleString()} chars
+              </span>
+            </div>
           </div>
           <textarea
             id="doc-text-editor"
@@ -777,7 +858,7 @@ export function DocumentStudio({
         <div className="space-y-2.5 pt-2">
           <button
             type="button"
-            disabled={!enhancedImage || saving}
+            disabled={!activeSheetImage || saving}
             onClick={() => void handleSaveToCloud()}
             className="w-full min-h-[44px] px-4 py-2.5 text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
@@ -800,7 +881,7 @@ export function DocumentStudio({
           <div className="grid grid-cols-2 gap-2.5">
             <button
               type="button"
-              disabled={!enhancedImage || exporting}
+              disabled={!activeSheetImage || exporting}
               onClick={() => void handleDownloadPdf()}
               className="min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 transition-opacity inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -810,7 +891,7 @@ export function DocumentStudio({
 
             <button
               type="button"
-              disabled={!enhancedImage || exporting}
+              disabled={!activeSheetImage || exporting}
               onClick={() => void handleSharePdf()}
               className="min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >

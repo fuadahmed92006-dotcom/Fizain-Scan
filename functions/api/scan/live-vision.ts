@@ -72,7 +72,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
         ],
         generationConfig: {
           responseMimeType: 'application/json',
-          thinkingConfig: { thinkingLevel: 'MINIMAL' },
+          thinkingConfig: { thinkingLevel: 'LOW' },
         },
       }),
     }

@@ -68,7 +68,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  'Transcribe EVERY visible word, number, heading, and line verbatim in its original language(s) without altering text. If there is a Name field in ANY language (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. — excluding Father/Mother/Guardian fields), put that person name in detectedName (empty string if none). Return JSON with fields: detectedLanguage, detectedName, suggestedTitle (use detectedName if present, else short 3-6 word title), extractedText, ymin, xmin, ymax, xmax (0-1000).',
+                  'Transcribe EVERY visible word, number, heading, and line verbatim in its original language(s) without altering text. If there is a Name field in ANY language (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. — excluding Father/Mother/Guardian fields), put that person name in detectedName (empty string if none). Return JSON with fields: detectedLanguage, detectedName, suggestedTitle (use detectedName if present, else short 3-6 word title), extractedText, blocks (array of {type: "heading"|"subheading"|"paragraph"|"bullet", text, align: "left"|"center"|"right"}), ymin, xmin, ymax, xmax (0-1000).',
               },
             ],
           },
@@ -98,11 +98,26 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const detectedName = typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '';
   const rawTitle = typeof parsed.suggestedTitle === 'string' ? parsed.suggestedTitle.trim() : '';
 
+  const rawBlocks = Array.isArray(parsed.blocks) ? parsed.blocks : [];
+  const blocks = rawBlocks
+    .map((b) => b as Record<string, unknown>)
+    .filter((b) => typeof b?.text === 'string' && b.text.trim().length > 0)
+    .slice(0, 120)
+    .map((b) => ({
+      type:
+        b.type === 'heading' || b.type === 'subheading' || b.type === 'bullet'
+          ? b.type
+          : ('paragraph' as const),
+      text: String(b.text).trim(),
+      align: b.align === 'center' || b.align === 'right' ? b.align : ('left' as const),
+    }));
+
   return jsonResponse({
     detectedLanguage: typeof parsed.detectedLanguage === 'string' && parsed.detectedLanguage ? parsed.detectedLanguage : 'Auto-detected',
     detectedName,
     suggestedTitle: (detectedName || rawTitle || 'Scanned Document').slice(0, 100),
     extractedText: typeof parsed.extractedText === 'string' ? parsed.extractedText : '',
     boundingBox: { ymin, xmin, ymax, xmax },
+    blocks,
   });
 }

@@ -1,4 +1,4 @@
-import type { BoundingBox, ColorMode, ScanType } from '../types';
+import type { BoundingBox, ColorMode, DocumentBlock, ScanType } from '../types';
 import {
   detectDocumentQuad,
   quadPixelSize,
@@ -291,7 +291,7 @@ export async function processAndEnhanceScan(
         if (lum >= 186) lum = 255;
         else if (lum < 85) lum = Math.max(0, lum * 0.55);
       } else {
-        if (lum >= 218) lum = 255;
+        if (lum >= 198) lum = 255;
       }
       const c = lum < 0 ? 0 : lum > 255 ? 255 : Math.round(lum);
       data[i] = c;
@@ -302,7 +302,10 @@ export async function processAndEnhanceScan(
       const lum = 0.299 * r + 0.587 * g + 0.114 * b;
       const sat = Math.max(r, g, b) - Math.min(r, g, b);
 
-      if (options.scanType === 'document' && lum > 188 && sat < 34) {
+      if (
+        (options.scanType === 'document' && lum > 186 && sat < 36) ||
+        (options.scanType === 'nid' && lum > 192 && sat < 34)
+      ) {
         data[i] = 255;
         data[i + 1] = 255;
         data[i + 2] = 255;
@@ -310,11 +313,6 @@ export async function processAndEnhanceScan(
         r = (r - 128) * contrast + 128 + brightness;
         g = (g - 128) * contrast + 128 + brightness;
         b = (b - 128) * contrast + 128 + brightness;
-        if (options.scanType === 'nid' && lum > 224 && sat < 26) {
-          r = 255;
-          g = 255;
-          b = 255;
-        }
         data[i] = r < 0 ? 0 : r > 255 ? 255 : Math.round(r);
         data[i + 1] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
         data[i + 2] = b < 0 ? 0 : b > 255 ? 255 : Math.round(b);
@@ -360,4 +358,185 @@ export async function compressForCloudSync(dataUrl: string, maxBytes = 330_000):
     out = c.toDataURL('image/jpeg', q);
   }
   return out;
+}
+
+function parsePlainTextIntoBlocks(rawText: string): DocumentBlock[] {
+  const lines = rawText.replace(/\r\n/g, '\n').split('\n');
+  const result: DocumentBlock[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    if (/^([•\-*]|\d+[.)])\s+/.test(trimmed)) {
+      result.push({
+        type: 'bullet',
+        text: trimmed.replace(/^([•\-*])\s+/, ''),
+        align: 'left',
+      });
+    } else if (i === 0 && trimmed.length <= 72) {
+      result.push({ type: 'heading', text: trimmed, align: 'left' });
+    } else if (trimmed.length <= 54 && trimmed.endsWith(':')) {
+      result.push({ type: 'subheading', text: trimmed, align: 'left' });
+    } else {
+      result.push({ type: 'paragraph', text: trimmed, align: 'left' });
+    }
+  }
+  return result;
+}
+
+function wrapCanvasText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): string[] {
+  const paragraphs = text.replace(/\r\n/g, '\n').split('\n');
+  const lines: string[] = [];
+
+  for (const para of paragraphs) {
+    const clean = para.trim();
+    if (!clean) {
+      lines.push('');
+      continue;
+    }
+    const words = clean.split(/\s+/);
+    let current = '';
+
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (ctx.measureText(candidate).width <= maxWidth) {
+        current = candidate;
+      } else {
+        if (current) {
+          lines.push(current);
+          current = '';
+        }
+        // Fallback character wrapping for very long tokens or CJK strings
+        if (ctx.measureText(word).width > maxWidth) {
+          let chunk = '';
+          for (const ch of Array.from(word)) {
+            if (ctx.measureText(chunk + ch).width > maxWidth && chunk) {
+              lines.push(chunk);
+              chunk = ch;
+            } else {
+              chunk += ch;
+            }
+          }
+          current = chunk;
+        } else {
+          current = word;
+        }
+      }
+    }
+    if (current) lines.push(current);
+  }
+  return lines;
+}
+
+/**
+ * Generates a brand-new 200 DPI (1654×2339) pure-white A4 document image from
+ * free Gemini structured layout blocks or verbatim text, completely free of shadows/background.
+ */
+export function renderStructuredDocumentImage(
+  blocks: DocumentBlock[],
+  colorMode: ColorMode,
+  fallbackText = ''
+): string {
+  const pageW = 1654;
+  const pageH = 2339;
+  const canvas = document.createElement('canvas');
+  canvas.width = pageW;
+  canvas.height = pageH;
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+
+  const resolvedBlocks =
+    blocks.length > 0 ? blocks : parsePlainTextIntoBlocks(fallbackText);
+
+  const fontStack =
+    '"Inter", "Noto Sans", "Noto Sans Bengali", "Noto Sans Arabic", system-ui, -apple-system, "Segoe UI", sans-serif';
+  const inkColor = colorMode === 'bw' ? '#000000' : '#0f172a';
+  const subInkColor = colorMode === 'bw' ? '#111111' : '#1e293b';
+
+  const measureLayoutHeight = (scale: number): number => {
+    const marginX = 148;
+    const maxW = pageW - marginX * 2;
+    let y = 148;
+
+    for (const block of resolvedBlocks) {
+      const isHeading = block.type === 'heading';
+      const isSub = block.type === 'subheading';
+      const isBullet = block.type === 'bullet';
+      const fontSize = Math.round((isHeading ? 42 : isSub ? 32 : 27) * scale);
+      const lineGap = Math.round(fontSize * 1.46);
+      const indent = isBullet ? 52 : 0;
+
+      ctx.font = `${isHeading || isSub ? '700' : '400'} ${fontSize}px ${fontStack}`;
+      const lines = wrapCanvasText(ctx, block.text, maxW - indent);
+      y += lines.length * lineGap;
+      y += Math.round((isHeading ? 24 : isSub ? 16 : isBullet ? 10 : 20) * scale);
+    }
+    return y + 140;
+  };
+
+  let scale = 1.0;
+  while (scale > 0.64 && measureLayoutHeight(scale) > pageH) {
+    scale -= 0.06;
+  }
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, pageW, pageH);
+
+  const marginX = 148;
+  const maxW = pageW - marginX * 2;
+  let cursorY = 152;
+
+  for (const block of resolvedBlocks) {
+    if (cursorY > pageH - 110) break;
+
+    const isHeading = block.type === 'heading';
+    const isSub = block.type === 'subheading';
+    const isBullet = block.type === 'bullet';
+    const fontSize = Math.round((isHeading ? 42 : isSub ? 32 : 27) * scale);
+    const lineGap = Math.round(fontSize * 1.46);
+    const indent = isBullet ? 52 : 0;
+    const isRtl = /[\u0590-\u08FF]/.test(block.text);
+
+    ctx.font = `${isHeading || isSub ? '700' : '400'} ${fontSize}px ${fontStack}`;
+    ctx.fillStyle = isHeading ? inkColor : subInkColor;
+    ctx.textBaseline = 'top';
+
+    const cleanText = isBullet
+      ? block.text.replace(/^[•\-*]\s+/, '').trim()
+      : block.text;
+    const lines = wrapCanvasText(ctx, cleanText, maxW - indent);
+
+    const align: CanvasTextAlign = block.align ?? (isRtl ? 'right' : 'left');
+    ctx.textAlign = align;
+    ctx.direction = isRtl ? 'rtl' : 'ltr';
+
+    for (let li = 0; li < lines.length; li++) {
+      if (cursorY + lineGap > pageH - 96) break;
+      const line = lines[li];
+
+      if (isBullet && li === 0) {
+        ctx.textAlign = 'left';
+        ctx.fillText('•', isRtl ? pageW - marginX - 24 : marginX + 14, cursorY);
+        ctx.textAlign = align;
+      }
+
+      let drawX = marginX + indent;
+      if (align === 'center') {
+        drawX = pageW / 2;
+      } else if (align === 'right') {
+        drawX = pageW - marginX - (isBullet ? indent : 0);
+      }
+
+      ctx.fillText(line, drawX, cursorY);
+      cursorY += lineGap;
+    }
+
+    cursorY += Math.round((isHeading ? 24 : isSub ? 16 : isBullet ? 10 : 20) * scale);
+  }
+
+  return canvas.toDataURL('image/jpeg', 0.94);
 }
