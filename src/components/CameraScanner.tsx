@@ -790,10 +790,6 @@ export function CameraScanner({
     ? liveQuad.map((p) => `${(p.x * 1000).toFixed(1)},${(p.y * 1000).toFixed(1)}`).join(' ')
     : '';
 
-  const cutoutPath = liveQuad
-    ? `M 0 0 H 1000 V 1000 H 0 Z M ${(liveQuad[0].x * 1000).toFixed(1)} ${(liveQuad[0].y * 1000).toFixed(1)} L ${(liveQuad[1].x * 1000).toFixed(1)} ${(liveQuad[1].y * 1000).toFixed(1)} L ${(liveQuad[2].x * 1000).toFixed(1)} ${(liveQuad[2].y * 1000).toFixed(1)} L ${(liveQuad[3].x * 1000).toFixed(1)} ${(liveQuad[3].y * 1000).toFixed(1)} Z`
-    : '';
-
   return (
     <div className="fixed inset-0 z-50 bg-black flex flex-col select-none">
       {/* Top Bar */}
@@ -822,8 +818,8 @@ export function CameraScanner({
                   ? `1.77 × 2.17 in Pose Auto-Capture · ${resolvePromptPaletteFallback(passportPrompt, passportBg).label} BG`
                   : liveQuad
                     ? alignState === 'locked'
-                      ? 'Corners locked · Live BG Cutout'
-                      : 'Live BG Cutout active — hold steady...'
+                      ? 'Corners locked · Ready'
+                      : 'Corners detected — hold steady...'
                     : mode === 'nid'
                       ? 'Align NID inside frame (rotate phone any way)'
                       : 'Searching white paper / card corners...'}
@@ -908,15 +904,10 @@ export function CameraScanner({
           className={`w-full h-full object-cover ${cameraActive ? 'opacity-100' : 'opacity-0'}`}
         />
 
-        {/* Live Outer Background Cutout Mask + Perspective Polygon + Corner Handles */}
+        {/* Live Perspective Polygon + Corner Handles (no dark outer mask) */}
         {cameraActive && liveQuad && (
           <div className="pointer-events-none absolute inset-0">
             <svg viewBox="0 0 1000 1000" preserveAspectRatio="none" className="w-full h-full">
-              <path
-                d={cutoutPath}
-                fillRule="evenodd"
-                fill={mode === 'passport' ? 'rgba(2, 6, 23, 0.72)' : 'rgba(2, 6, 23, 0.78)'}
-              />
               <polygon
                 points={polyPoints}
                 fill={

@@ -103,6 +103,7 @@ service cloud.firestore {
         'textAlign',
         'frontImageData',
         'backImageData',
+        'pageCount',
         'printStatus',
         'expiresAtMs',
         'createdAt',
@@ -144,9 +145,53 @@ service cloud.firestore {
       && data.frontImageData.size() <= 350000
       && data.backImageData is string
       && data.backImageData.size() <= 350000
+      && (!('pageCount' in data) || (data.pageCount is int && data.pageCount >= 1 && data.pageCount <= 30))
       && data.printStatus in ['ready', 'printed']
       && data.expiresAtMs is int
       && data.expiresAtMs > 0
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: ScanDocumentPage
+    function isValidScanPage(data, userId, pageId) {
+      return data.keys().hasAll([
+        'id',
+        'ownerId',
+        'pageIndex',
+        'imageData',
+        'extractedText',
+        'language',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id',
+        'ownerId',
+        'pageIndex',
+        'imageData',
+        'extractedText',
+        'language',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.id is string
+      && data.id == pageId
+      && isValidId(data.id)
+      && data.ownerId is string
+      && data.ownerId == userId
+      && data.ownerId == request.auth.uid
+      && isValidId(data.ownerId)
+      && data.pageIndex is int
+      && data.pageIndex >= 0
+      && data.pageIndex <= 29
+      && data.imageData is string
+      && data.imageData.size() >= 1
+      && data.imageData.size() <= 350000
+      && data.extractedText is string
+      && data.extractedText.size() <= 25000
+      && data.language is string
+      && data.language.size() <= 60
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -207,7 +252,7 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            // Action 1: Edit document text, formatting, title, or print copies
+            // Action 1: Edit document pages, text, formatting, title, or print copies
             incoming().diff(existing()).affectedKeys().hasOnly([
               'title',
               'colorMode',
@@ -218,6 +263,8 @@ service cloud.firestore {
               'fontSize',
               'lineHeight',
               'textAlign',
+              'frontImageData',
+              'pageCount',
               'updatedAt'
             ]) ||
             // Action 2: Mark print job as printed (terminal state)
@@ -231,6 +278,43 @@ service cloud.firestore {
           );
 
         allow delete: if isValidId(userId) && isValidId(scanId) && isOwner(userId);
+
+        // Multi-page Document Pages Subcollection
+        match /pages/{pageId} {
+          allow get: if isValidId(userId) && isValidId(scanId) && isValidId(pageId) && isOwner(userId);
+          allow list: if isValidId(userId) && isValidId(scanId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+          allow create: if isValidId(userId)
+            && isValidId(scanId)
+            && isValidId(pageId)
+            && isOwner(userId)
+            && isValidScanPage(incoming(), userId, pageId)
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && exists(/databases/$(database)/documents/users/$(userId)/scans/$(scanId))
+            && get(/databases/$(database)/documents/users/$(userId)/scans/$(scanId)).data.ownerId == request.auth.uid
+            && get(/databases/$(database)/documents/users/$(userId)/scans/$(scanId)).data.printStatus != 'printed';
+
+          allow update: if isValidId(userId)
+            && isValidId(scanId)
+            && isValidId(pageId)
+            && isOwner(userId)
+            && isValidScanPage(incoming(), userId, pageId)
+            && incoming().id == existing().id
+            && incoming().ownerId == existing().ownerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && get(/databases/$(database)/documents/users/$(userId)/scans/$(scanId)).data.printStatus != 'printed'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'pageIndex',
+              'imageData',
+              'extractedText',
+              'language',
+              'updatedAt'
+            ]);
+
+          allow delete: if isValidId(userId) && isValidId(scanId) && isValidId(pageId) && isOwner(userId);
+        }
       }
     }
   }

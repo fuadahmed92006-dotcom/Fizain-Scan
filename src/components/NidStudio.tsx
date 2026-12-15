@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { Check, CloudUpload, Crop, Download, Loader2, LogIn, RotateCcw, RotateCw, Share2, SlidersHorizontal } from 'lucide-react';
+import {
+  Check,
+  CloudUpload,
+  Crop,
+  Download,
+  Loader2,
+  LogIn,
+  RotateCcw,
+  RotateCw,
+  Share2,
+  SlidersHorizontal,
+} from 'lucide-react';
 import type { BoundingBox, ColorMode, NidAnalyzeResponse, ScanJob } from '../types';
 import { CameraScanner, type LiveCaptureMeta } from './CameraScanner';
 import { CornerAdjustModal } from './CornerAdjustModal';
@@ -12,6 +23,13 @@ import {
 import type { QuadPoints } from '../lib/perspectiveScanner';
 import { generateNidA4Pdf } from '../lib/pdfGenerator';
 import { createScanJob, updateScanJobFields } from '../lib/firebase';
+import {
+  clearStudioDraft,
+  enqueuePendingSync,
+  loadStudioDraft,
+  saveStudioDraft,
+  TWO_HOURS_MS,
+} from '../lib/localDraftStore';
 
 interface NidStudioProps {
   user: User | null;
@@ -22,6 +40,7 @@ interface NidStudioProps {
   onClearEditing: () => void;
   onExitScanner?: () => void;
   onSaved: (jobId: string, pickupCode: string) => void;
+  onOfflineSaved?: (job: ScanJob) => void;
 }
 
 interface CapturedSide {
@@ -32,6 +51,21 @@ interface CapturedSide {
   rotation: number;
   uprightRotation: 0 | 90 | 180 | 270;
   aiOriented?: boolean;
+  loadedSynced?: boolean;
+}
+
+interface NidDraftPayload {
+  title: string;
+  titleEditedManually: boolean;
+  copies: number;
+  contrast: number;
+  brightness: number;
+  pageOrientation: 'portrait' | 'landscape';
+  front: CapturedSide | null;
+  back: CapturedSide | null;
+  activeCapture: 'front' | 'back' | null;
+  pickupCode: string;
+  savedId: string | null;
 }
 
 function makePickupCode(): string {
@@ -59,12 +93,15 @@ export function NidStudio({
   onClearEditing,
   onExitScanner,
   onSaved,
+  onOfflineSaved,
 }: NidStudioProps) {
+  const [draftHydrated, setDraftHydrated] = useState(Boolean(editingJob));
   const [title, setTitle] = useState('National ID Card');
   const [titleEditedManually, setTitleEditedManually] = useState(false);
   const [copies, setCopies] = useState(1);
   const [contrast, setContrast] = useState(1.2);
   const [brightness, setBrightness] = useState(6);
+  const [pageOrientation, setPageOrientation] = useState<'portrait' | 'landscape'>('portrait');
 
   const [front, setFront] = useState<CapturedSide | null>(null);
   const [back, setBack] = useState<CapturedSide | null>(null);
@@ -76,8 +113,10 @@ export function NidStudio({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pickupCode, setPickupCode] = useState<string>(() => makePickupCode());
   const [savedId, setSavedId] = useState<string | null>(null);
+
   const titleEditedRef = useRef(false);
   const savedIdRef = useRef<string | null>(null);
+  const draftExpiresAtRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     titleEditedRef.current = titleEditedManually;
@@ -86,6 +125,79 @@ export function NidStudio({
   useEffect(() => {
     savedIdRef.current = savedId;
   }, [savedId]);
+
+  // Restore draft across page refreshes (kept for 2 hours)
+  useEffect(() => {
+    if (editingJob) {
+      setDraftHydrated(true);
+      return;
+    }
+    let cancelled = false;
+    void loadStudioDraft<NidDraftPayload>('nid')
+      .then((res) => {
+        if (cancelled || !res) return;
+        const d = res.data;
+        draftExpiresAtRef.current = res.expiresAtMs;
+        if (d.front || d.back) {
+          setTitle(d.title || 'National ID Card');
+          setTitleEditedManually(Boolean(d.titleEditedManually));
+          setCopies(d.copies || 1);
+          setContrast(d.contrast ?? 1.2);
+          setBrightness(d.brightness ?? 6);
+          setPageOrientation(d.pageOrientation === 'landscape' ? 'landscape' : 'portrait');
+          setFront(d.front);
+          setBack(d.back);
+          setActiveCapture(d.activeCapture);
+          setPickupCode(d.pickupCode || makePickupCode());
+          setSavedId(d.savedId || null);
+          setStatusMessage('Restored your scanned NID (saved for 2 hours).');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDraftHydrated(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [editingJob]);
+
+  // Auto-persist NID draft to IndexedDB (2h TTL)
+  useEffect(() => {
+    if (!draftHydrated) return;
+    if (!front && !back) return;
+    const timer = window.setTimeout(() => {
+      const payload: NidDraftPayload = {
+        title,
+        titleEditedManually,
+        copies,
+        contrast,
+        brightness,
+        pageOrientation,
+        front,
+        back,
+        activeCapture,
+        pickupCode,
+        savedId,
+      };
+      void saveStudioDraft('nid', payload, draftExpiresAtRef.current).then((exp) => {
+        draftExpiresAtRef.current = exp;
+      });
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [
+    draftHydrated,
+    title,
+    titleEditedManually,
+    copies,
+    contrast,
+    brightness,
+    pageOrientation,
+    front,
+    back,
+    activeCapture,
+    pickupCode,
+    savedId,
+  ]);
 
   useEffect(() => {
     if (editingJob && editingJob.scanType === 'nid') {
@@ -100,6 +212,8 @@ export function NidStudio({
         box: { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
         rotation: 0,
         uprightRotation: 0,
+        aiOriented: true,
+        loadedSynced: true,
       });
       setBack({
         raw: editingJob.backImageData,
@@ -108,16 +222,26 @@ export function NidStudio({
         box: { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
         rotation: 0,
         uprightRotation: 0,
+        aiOriented: true,
+        loadedSynced: true,
       });
       setActiveCapture(null);
+      setDraftHydrated(true);
       setStatusMessage('Loaded synced NID sheet.');
     }
   }, [editingJob]);
 
+  const frontEnhanceKey = front
+    ? `${front.raw.slice(0, 48)}:${front.raw.length}:${front.uprightRotation}:${front.rotation}:${Boolean(front.aiOriented)}:${JSON.stringify(front.quad)}:${JSON.stringify(front.box)}:${Boolean(front.loadedSynced)}`
+    : '';
+  const backEnhanceKey = back
+    ? `${back.raw.slice(0, 48)}:${back.raw.length}:${back.uprightRotation}:${back.rotation}:${Boolean(back.aiOriented)}:${JSON.stringify(back.quad)}:${JSON.stringify(back.box)}:${Boolean(back.loadedSynced)}`
+    : '';
+
   useEffect(() => {
     let cancelled = false;
     async function refreshEnhancements() {
-      if (front) {
+      if (front && !front.loadedSynced) {
         const nextFront = await processAndEnhanceScan(front.raw, {
           quad: front.quad,
           boundingBox: front.box,
@@ -130,10 +254,10 @@ export function NidStudio({
           brightness,
         });
         if (!cancelled) {
-          setFront((prev) => (prev ? { ...prev, enhanced: nextFront } : prev));
+          setFront((prev) => (prev && prev.raw === front.raw ? { ...prev, enhanced: nextFront } : prev));
         }
       }
-      if (back) {
+      if (back && !back.loadedSynced) {
         const nextBack = await processAndEnhanceScan(back.raw, {
           quad: back.quad,
           boundingBox: back.box,
@@ -146,7 +270,7 @@ export function NidStudio({
           brightness,
         });
         if (!cancelled) {
-          setBack((prev) => (prev ? { ...prev, enhanced: nextBack } : prev));
+          setBack((prev) => (prev && prev.raw === back.raw ? { ...prev, enhanced: nextBack } : prev));
         }
       }
     }
@@ -156,23 +280,7 @@ export function NidStudio({
     return () => {
       cancelled = true;
     };
-  }, [
-    colorMode,
-    contrast,
-    brightness,
-    front?.raw,
-    front?.quad,
-    front?.box,
-    front?.rotation,
-    front?.uprightRotation,
-    front?.aiOriented,
-    back?.raw,
-    back?.quad,
-    back?.box,
-    back?.rotation,
-    back?.uprightRotation,
-    back?.aiOriented,
-  ]);
+  }, [colorMode, contrast, brightness, frontEnhanceKey, backEnhanceKey]);
 
   const getAuthToken = useCallback(async () => {
     if (!user) return null;
@@ -211,6 +319,7 @@ export function NidStudio({
         box: fullBox,
         rotation: 0,
         uprightRotation: 0,
+        loadedSynced: false,
       };
       if (side === 'front') {
         setFront(sideData);
@@ -219,7 +328,7 @@ export function NidStudio({
       } else {
         setBack(sideData);
         setActiveCapture(null);
-        setStatusMessage('Both sides straightened and placed at equal size on A4.');
+        setStatusMessage('Both sides straightened and aligned on A4.');
       }
 
       if (user) {
@@ -227,7 +336,7 @@ export function NidStudio({
           try {
             setStatusMessage(
               side === 'front'
-                ? 'Front captured · checking orientation...'
+                ? 'Front captured · verifying upright orientation...'
                 : 'Back captured · verifying upright orientation...'
             );
             const aiColorSource = quad
@@ -255,7 +364,12 @@ export function NidStudio({
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${token}`,
               },
-              body: JSON.stringify({ imageBase64: payloadImage, mimeType, side }),
+              body: JSON.stringify({
+                imageBase64: payloadImage,
+                mimeType,
+                side,
+                alreadyCropped: Boolean(quad),
+              }),
             });
             window.clearTimeout(timer);
 
@@ -277,38 +391,50 @@ export function NidStudio({
               }
 
               const rawOrient = data.orientationDegrees ?? 0;
-              const orient: 0 | 90 | 180 | 270 =
-                rawOrient === 90 || rawOrient === 180 || rawOrient === 270 ? rawOrient : 0;
-              if (!quad || orient !== 0) {
-                const nextBox = quad ? fullBox : data.boundingBox;
-                const nextRot = quad ? 0 : data.rotationDegrees;
-                const refined = await processAndEnhanceScan(rawDataUrl, {
-                  quad,
-                  boundingBox: nextBox,
-                  rotationDegrees: nextRot,
-                  uprightRotation: orient,
-                  disableAutoTurn: true,
-                  colorMode,
-                  scanType: 'nid',
-                  contrast,
-                  brightness,
-                });
-                const updated: CapturedSide = {
-                  raw: rawDataUrl,
+              const orient: 0 | 90 | 180 | 270 = quad
+                ? rawOrient === 180
+                  ? 180
+                  : 0
+                : rawOrient === 90 || rawOrient === 180 || rawOrient === 270
+                  ? rawOrient
+                  : 0;
+
+              const nextBox = quad ? fullBox : data.boundingBox;
+              const nextRot = quad ? 0 : data.rotationDegrees;
+              const refined = await processAndEnhanceScan(rawDataUrl, {
+                quad,
+                boundingBox: nextBox,
+                rotationDegrees: nextRot,
+                uprightRotation: orient,
+                disableAutoTurn: true,
+                colorMode,
+                scanType: 'nid',
+                contrast,
+                brightness,
+              });
+
+              const applyUpdate = (prev: CapturedSide | null): CapturedSide | null => {
+                if (!prev || prev.raw !== rawDataUrl) return prev;
+                // Preserve any manual rotation the user performed while AI was running
+                if (prev.aiOriented && prev.uprightRotation !== 0) return prev;
+                return {
+                  ...prev,
                   enhanced: refined,
-                  quad,
                   box: nextBox,
                   rotation: nextRot,
                   uprightRotation: orient,
                   aiOriented: true,
+                  loadedSynced: false,
                 };
-                if (side === 'front') setFront(updated);
-                else setBack(updated);
-              }
+              };
+
+              if (side === 'front') setFront(applyUpdate);
+              else setBack(applyUpdate);
+
               setStatusMessage(
                 side === 'front'
-                  ? 'Front aligned upright. Scan back side next.'
-                  : 'Front & back aligned upright on A4.'
+                  ? 'Front verified upright. Scan back side next.'
+                  : 'Front & back verified upright on A4.'
               );
             }
           } catch {
@@ -328,12 +454,18 @@ export function NidStudio({
     const enhanced = await processAndEnhanceScan(target.raw, {
       quad,
       uprightRotation: target.uprightRotation,
+      disableAutoTurn: Boolean(target.aiOriented),
       colorMode,
       scanType: 'nid',
       contrast,
       brightness,
     });
-    const updated: CapturedSide = { ...target, quad, enhanced };
+    const updated: CapturedSide = {
+      ...target,
+      quad,
+      enhanced,
+      loadedSynced: false,
+    };
     if (side === 'front') setFront(updated);
     else setBack(updated);
     setStatusMessage(`Straightened ${side} side.`);
@@ -343,9 +475,19 @@ export function NidStudio({
     const setter = side === 'front' ? setFront : setBack;
     setter((prev) => {
       if (!prev) return prev;
-      const nextRot = (((prev.uprightRotation + 90) % 360) as 0 | 90 | 180 | 270);
-      return { ...prev, uprightRotation: nextRot };
+      const nextRot = ((prev.uprightRotation + 90) % 360) as 0 | 90 | 180 | 270;
+      return {
+        ...prev,
+        uprightRotation: nextRot,
+        aiOriented: true,
+        loadedSynced: false,
+      };
     });
+  };
+
+  const handleClearLoadedSyncFlag = () => {
+    setFront((prev) => (prev?.loadedSynced ? { ...prev, loadedSynced: false } : prev));
+    setBack((prev) => (prev?.loadedSynced ? { ...prev, loadedSynced: false } : prev));
   };
 
   const handleSaveToCloud = async () => {
@@ -357,22 +499,51 @@ export function NidStudio({
     setSaving(true);
     setErrorMessage(null);
     try {
-      if (savedId) {
-        await updateScanJobFields(user.uid, savedId, {
-          title,
-          colorMode,
-          copies,
-        });
-        setStatusMessage('Updated synced NID sheet on your Google account.');
-        onSaved(savedId, pickupCode);
-      } else {
-        const id = `nid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        const expiresAtMs = Date.now() + 2 * 60 * 60 * 1000;
-        const [syncFront, syncBack] = await Promise.all([
-          compressForCloudSync(front.enhanced),
-          compressForCloudSync(back.enhanced),
-        ]);
-        await createScanJob({
+      const [syncFront, syncBack] = await Promise.all([
+        compressForCloudSync(front.enhanced),
+        compressForCloudSync(back.enhanced),
+      ]);
+      const id = savedId || `nid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const expiresAtMs = Date.now() + TWO_HOURS_MS;
+
+      try {
+        if (savedId) {
+          await updateScanJobFields(user.uid, savedId, {
+            title,
+            colorMode,
+            copies,
+            frontImageData: syncFront,
+          });
+          setStatusMessage('Updated synced NID sheet on your Google account.');
+          onSaved(savedId, pickupCode);
+        } else {
+          await createScanJob({
+            id,
+            ownerId: user.uid,
+            title,
+            scanType: 'nid',
+            colorMode,
+            pickupCode,
+            copies,
+            paperSize: 'A4',
+            language: 'ID Card',
+            extractedText: '',
+            exportMode: 'image',
+            fontSize: 12,
+            lineHeight: 1.4,
+            textAlign: 'left',
+            frontImageData: syncFront,
+            backImageData: syncBack,
+            pageCount: 1,
+            printStatus: 'ready',
+            expiresAtMs,
+          });
+          setSavedId(id);
+          setStatusMessage('Saved to your Google account. Synced across devices for 2 hours.');
+          onSaved(id, pickupCode);
+        }
+      } catch (err) {
+        const offlineJob: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
           id,
           ownerId: user.uid,
           title,
@@ -389,12 +560,17 @@ export function NidStudio({
           textAlign: 'left',
           frontImageData: syncFront,
           backImageData: syncBack,
+          pageCount: 1,
           printStatus: 'ready',
           expiresAtMs,
-        });
+        };
+        await enqueuePendingSync(user.uid, offlineJob);
         setSavedId(id);
-        setStatusMessage('Saved to your Google account. Synced across devices for 2 hours.');
-        onSaved(id, pickupCode);
+        onOfflineSaved?.(offlineJob as ScanJob);
+        setStatusMessage('Network unavailable — kept saved locally for 2 hours and will sync when online.');
+        if (err instanceof Error && err.message.includes('PERMISSION_DENIED')) {
+          setErrorMessage(err.message);
+        }
       }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Could not save NID scan.');
@@ -414,6 +590,7 @@ export function NidStudio({
         backImageData: back.enhanced,
         colorMode,
         pickupCode,
+        pageOrientation,
       });
       const url = URL.createObjectURL(pdf.blob);
       const anchor = document.createElement('a');
@@ -442,6 +619,7 @@ export function NidStudio({
         backImageData: back.enhanced,
         colorMode,
         pickupCode,
+        pageOrientation,
       });
       const file = new File([pdf.blob], pdf.filename, { type: 'application/pdf' });
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -478,12 +656,23 @@ export function NidStudio({
     setActiveCapture('front');
     setTitle('National ID Card');
     setTitleEditedManually(false);
+    setPageOrientation('portrait');
     setSavedId(null);
     setPickupCode(makePickupCode());
     setStatusMessage(null);
     setErrorMessage(null);
+    draftExpiresAtRef.current = undefined;
+    void clearStudioDraft('nid');
     onClearEditing();
   };
+
+  if (!draftHydrated) {
+    return (
+      <div className="min-h-[300px] flex items-center justify-center">
+        <Loader2 className="w-5 h-5 animate-spin text-slate-400" />
+      </div>
+    );
+  }
 
   const adjustSideObj = adjustingSide === 'front' ? front : adjustingSide === 'back' ? back : null;
 
@@ -515,13 +704,24 @@ export function NidStudio({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  A4 Vertical Preview
+                  A4 Middle-Aligned Preview
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Equal card sizes · {colorMode === 'bw' ? 'Black & White' : 'Full Color'}
+                  {pageOrientation === 'portrait' ? 'Portrait A4' : 'Landscape A4'} ·{' '}
+                  {colorMode === 'bw' ? 'Black & White' : 'Full Color'}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPageOrientation((prev) => (prev === 'portrait' ? 'landscape' : 'portrait'))
+                  }
+                  className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  <span>Rotate Page</span>
+                </button>
                 {front && (
                   <>
                     <button
@@ -580,16 +780,32 @@ export function NidStudio({
             </div>
 
             <div className="bg-slate-100 dark:bg-slate-950 rounded-xl p-4 sm:p-6 flex justify-center">
-              <div className="w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 flex flex-col items-center justify-start pt-[23.8%] gap-[4.7%]">
+              <div
+                className={
+                  pageOrientation === 'landscape'
+                    ? 'w-full max-w-[520px] aspect-[297/210] bg-white rounded-md shadow-sm border border-slate-200 flex flex-row items-center justify-center gap-[4.7%]'
+                    : 'w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 flex flex-col items-center justify-center gap-[4%]'
+                }
+              >
                 {front ? (
                   <img
                     src={front.enhanced}
                     alt="NID Front"
                     referrerPolicy="no-referrer"
-                    className="w-[42.9%] aspect-[1.586/1] object-fill bg-white"
+                    className={
+                      pageOrientation === 'landscape'
+                        ? 'w-[29%] aspect-[1.586/1] object-fill bg-white'
+                        : 'w-[41%] aspect-[1.586/1] object-fill bg-white'
+                    }
                   />
                 ) : (
-                  <div className="w-[42.9%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1">
+                  <div
+                    className={
+                      pageOrientation === 'landscape'
+                        ? 'w-[29%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1'
+                        : 'w-[41%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1'
+                    }
+                  >
                     Front pending
                   </div>
                 )}
@@ -599,10 +815,20 @@ export function NidStudio({
                     src={back.enhanced}
                     alt="NID Back"
                     referrerPolicy="no-referrer"
-                    className="w-[42.9%] aspect-[1.586/1] object-fill bg-white"
+                    className={
+                      pageOrientation === 'landscape'
+                        ? 'w-[29%] aspect-[1.586/1] object-fill bg-white'
+                        : 'w-[41%] aspect-[1.586/1] object-fill bg-white'
+                    }
                   />
                 ) : (
-                  <div className="w-[42.9%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1">
+                  <div
+                    className={
+                      pageOrientation === 'landscape'
+                        ? 'w-[29%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1'
+                        : 'w-[41%] aspect-[1.586/1] border border-dashed border-slate-300 flex items-center justify-center text-[10px] text-slate-400 text-center px-1'
+                    }
+                  >
                     Back pending
                   </div>
                 )}
@@ -707,7 +933,10 @@ export function NidStudio({
           <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
             <button
               type="button"
-              onClick={() => onColorModeChange('color')}
+              onClick={() => {
+                handleClearLoadedSyncFlag();
+                onColorModeChange('color');
+              }}
               className={`min-h-[40px] px-3 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
                 colorMode === 'color'
                   ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
@@ -718,7 +947,10 @@ export function NidStudio({
             </button>
             <button
               type="button"
-              onClick={() => onColorModeChange('bw')}
+              onClick={() => {
+                handleClearLoadedSyncFlag();
+                onColorModeChange('bw');
+              }}
               className={`min-h-[40px] px-3 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
                 colorMode === 'bw'
                   ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
@@ -747,7 +979,10 @@ export function NidStudio({
               max={1.7}
               step={0.04}
               value={contrast}
-              onChange={(e) => setContrast(Number(e.target.value))}
+              onChange={(e) => {
+                handleClearLoadedSyncFlag();
+                setContrast(Number(e.target.value));
+              }}
               className="w-full accent-blue-600 cursor-pointer"
             />
           </div>
@@ -763,7 +998,10 @@ export function NidStudio({
               max={40}
               step={2}
               value={brightness}
-              onChange={(e) => setBrightness(Number(e.target.value))}
+              onChange={(e) => {
+                handleClearLoadedSyncFlag();
+                setBrightness(Number(e.target.value));
+              }}
               className="w-full accent-blue-600 cursor-pointer"
             />
           </div>

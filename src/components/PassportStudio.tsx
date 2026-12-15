@@ -31,6 +31,13 @@ import {
 import type { QuadPoints } from '../lib/perspectiveScanner';
 import { generatePassportA4Pdf } from '../lib/pdfGenerator';
 import { createScanJob, updateScanJobFields } from '../lib/firebase';
+import {
+  clearStudioDraft,
+  enqueuePendingSync,
+  loadStudioDraft,
+  saveStudioDraft,
+  TWO_HOURS_MS,
+} from '../lib/localDraftStore';
 
 interface PassportStudioProps {
   user: User | null;
@@ -39,6 +46,7 @@ interface PassportStudioProps {
   onClearEditing: () => void;
   onExitScanner?: () => void;
   onSaved: (jobId: string, pickupCode: string) => void;
+  onOfflineSaved?: (job: ScanJob) => void;
 }
 
 function makePickupCode(): string {
@@ -59,6 +67,27 @@ function parsePassportBgFromJob(job: ScanJob): PassportBgColor {
 
 const COPY_PRESETS = [4, 8, 12, 16, 20];
 
+interface PassportDraftPayload {
+  bgColor: PassportBgColor;
+  bgPrompt: string;
+  bgChosen: boolean;
+  rawImage: string | null;
+  quad: QuadPoints | null;
+  analysis: PassportAnalyzeResponse | null;
+  singlePhoto: string | null;
+  a4SheetImage: string | null;
+  title: string;
+  copies: number;
+  colorMode: ColorMode;
+  zoom: number;
+  offsetY: number;
+  detailStrength: number;
+  retouchStrength: number;
+  brightnessOffset: number;
+  pickupCode: string;
+  savedId: string | null;
+}
+
 export function PassportStudio({
   user,
   onRequestLogin,
@@ -66,7 +95,9 @@ export function PassportStudio({
   onClearEditing,
   onExitScanner,
   onSaved,
+  onOfflineSaved,
 }: PassportStudioProps) {
+  const [draftHydrated, setDraftHydrated] = useState(Boolean(editingJob));
   const [bgColor, setBgColor] = useState<PassportBgColor>('skyblue');
   const [bgPrompt, setBgPrompt] = useState('');
   const [bgChosen, setBgChosen] = useState(false);
@@ -95,6 +126,99 @@ export function PassportStudio({
   const [pickupCode, setPickupCode] = useState<string>(() => makePickupCode());
   const [savedId, setSavedId] = useState<string | null>(null);
   const isLoadedPhotoRef = useRef(false);
+  const draftExpiresAtRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    if (editingJob) {
+      setDraftHydrated(true);
+      return;
+    }
+    let cancelled = false;
+    void loadStudioDraft<PassportDraftPayload>('passport')
+      .then((res) => {
+        if (cancelled || !res) return;
+        const d = res.data;
+        draftExpiresAtRef.current = res.expiresAtMs;
+        if (d.rawImage || d.singlePhoto) {
+          isLoadedPhotoRef.current = false;
+          setBgColor(d.bgColor || 'skyblue');
+          setBgPrompt(d.bgPrompt || '');
+          setBgChosen(Boolean(d.bgChosen));
+          setRawImage(d.rawImage);
+          setQuad(d.quad);
+          setAnalysis(d.analysis);
+          setSinglePhoto(d.singlePhoto);
+          setA4SheetImage(d.a4SheetImage);
+          setTitle(d.title || 'Passport Photo');
+          setCopies(d.copies || 8);
+          setColorMode(d.colorMode || 'color');
+          setZoom(d.zoom ?? 1.0);
+          setOffsetY(d.offsetY ?? 0);
+          setDetailStrength(d.detailStrength ?? 0.36);
+          setRetouchStrength(d.retouchStrength ?? 0.55);
+          setBrightnessOffset(d.brightnessOffset ?? 0);
+          setPickupCode(d.pickupCode || makePickupCode());
+          setSavedId(d.savedId || null);
+          setStatusMessage('Restored your passport photo (saved for 2 hours).');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDraftHydrated(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [editingJob]);
+
+  useEffect(() => {
+    if (!draftHydrated || (!rawImage && !singlePhoto)) return;
+    const timer = window.setTimeout(() => {
+      const payload: PassportDraftPayload = {
+        bgColor,
+        bgPrompt,
+        bgChosen,
+        rawImage,
+        quad,
+        analysis,
+        singlePhoto,
+        a4SheetImage,
+        title,
+        copies,
+        colorMode,
+        zoom,
+        offsetY,
+        detailStrength,
+        retouchStrength,
+        brightnessOffset,
+        pickupCode,
+        savedId,
+      };
+      void saveStudioDraft('passport', payload, draftExpiresAtRef.current).then((exp) => {
+        draftExpiresAtRef.current = exp;
+      });
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [
+    draftHydrated,
+    bgColor,
+    bgPrompt,
+    bgChosen,
+    rawImage,
+    quad,
+    analysis,
+    singlePhoto,
+    a4SheetImage,
+    title,
+    copies,
+    colorMode,
+    zoom,
+    offsetY,
+    detailStrength,
+    retouchStrength,
+    brightnessOffset,
+    pickupCode,
+    savedId,
+  ]);
 
   useEffect(() => {
     if (editingJob && editingJob.language.startsWith('Passport')) {
@@ -266,26 +390,55 @@ export function PassportStudio({
     setErrorMessage(null);
     try {
       const passportLanguage = `Passport · ${bgColor}`;
-      if (savedId) {
-        await updateScanJobFields(user.uid, savedId, {
-          title,
-          colorMode,
-          copies,
-          language: passportLanguage,
-          extractedText: '',
-          exportMode: 'image',
-          fontSize: 12,
-          lineHeight: 1.5,
-          textAlign: 'left',
-        });
-        setStatusMessage('Updated synced passport sheet on your Google account.');
-        onSaved(savedId, pickupCode);
-      } else {
-        const id = `pass_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        const expiresAtMs = Date.now() + 2 * 60 * 60 * 1000;
-        const syncSheet = await compressForCloudSync(a4SheetImage, 310_000);
-        const syncSingle = await compressForCloudSync(singlePhoto, 260_000);
-        await createScanJob({
+      const id = savedId || `pass_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const expiresAtMs = Date.now() + TWO_HOURS_MS;
+      const syncSheet = await compressForCloudSync(a4SheetImage, 310_000);
+      const syncSingle = await compressForCloudSync(singlePhoto, 260_000);
+
+      try {
+        if (savedId) {
+          await updateScanJobFields(user.uid, savedId, {
+            title,
+            colorMode,
+            copies,
+            language: passportLanguage,
+            extractedText: '',
+            exportMode: 'image',
+            fontSize: 12,
+            lineHeight: 1.5,
+            textAlign: 'left',
+            frontImageData: syncSheet,
+          });
+          setStatusMessage('Updated synced passport sheet on your Google account.');
+          onSaved(savedId, pickupCode);
+        } else {
+          await createScanJob({
+            id,
+            ownerId: user.uid,
+            title,
+            scanType: 'document',
+            colorMode,
+            pickupCode,
+            copies,
+            paperSize: 'A4',
+            language: passportLanguage,
+            extractedText: '',
+            exportMode: 'image',
+            fontSize: 12,
+            lineHeight: 1.5,
+            textAlign: 'left',
+            frontImageData: syncSheet,
+            backImageData: syncSingle,
+            pageCount: 1,
+            printStatus: 'ready',
+            expiresAtMs,
+          });
+          setSavedId(id);
+          setStatusMessage('Saved to your Google account. Synced across devices for 2 hours.');
+          onSaved(id, pickupCode);
+        }
+      } catch (err) {
+        const offlineJob: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
           id,
           ownerId: user.uid,
           title,
@@ -302,12 +455,17 @@ export function PassportStudio({
           textAlign: 'left',
           frontImageData: syncSheet,
           backImageData: syncSingle,
+          pageCount: 1,
           printStatus: 'ready',
           expiresAtMs,
-        });
+        };
+        await enqueuePendingSync(user.uid, offlineJob);
         setSavedId(id);
-        setStatusMessage('Saved to your Google account. Synced across devices for 2 hours.');
-        onSaved(id, pickupCode);
+        onOfflineSaved?.(offlineJob as ScanJob);
+        setStatusMessage('Network unavailable — kept saved locally for 2 hours and will sync when online.');
+        if (err instanceof Error && err.message.includes('PERMISSION_DENIED')) {
+          setErrorMessage(err.message);
+        }
       }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Could not save passport sheet.');
@@ -390,8 +548,18 @@ export function PassportStudio({
     setSavedId(null);
     setStatusMessage(null);
     setErrorMessage(null);
+    draftExpiresAtRef.current = undefined;
+    void clearStudioDraft('passport');
     onClearEditing();
   };
+
+  if (!draftHydrated) {
+    return (
+      <div className="min-h-[300px] flex items-center justify-center">
+        <Loader2 className="w-5 h-5 animate-spin text-slate-400" />
+      </div>
+    );
+  }
 
   // Step 1: Choose Background Color (Sky Blue, Blue, White)
   if (!bgChosen && !rawImage) {

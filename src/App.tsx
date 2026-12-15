@@ -1,15 +1,24 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import { Camera, CreditCard, FileText, LogOut, Moon, RefreshCw, Sun, User, X } from 'lucide-react';
 import type { ColorMode, ScanJob, WorkspaceMode } from './types';
 import {
   auth,
+  createScanJob,
   ensureUserProfile,
+  saveScanDocumentPages,
   signInWithGoogle,
   signOutUser,
   subscribeUserScans,
   updateUserPreferences,
 } from './lib/firebase';
+import {
+  getPendingSyncEntries,
+  loadCachedScansLocally,
+  loadWorkspaceState,
+  removePendingSyncEntry,
+  saveWorkspaceState,
+} from './lib/localDraftStore';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { NidStudio } from './components/NidStudio';
 import { DocumentStudio } from './components/DocumentStudio';
@@ -29,16 +38,70 @@ function FizainScanWorkspace() {
     }
   });
 
-  const [cameraOpen, setCameraOpen] = useState(false);
-  const [colorMode, setColorMode] = useState<ColorMode>('bw');
-  const [colorSelected, setColorSelected] = useState(false);
-  const [scanType, setScanType] = useState<WorkspaceMode | null>(null);
+  const initialWorkspaceRef = useRef(loadWorkspaceState());
+  const [cameraOpen, setCameraOpen] = useState<boolean>(() => Boolean(initialWorkspaceRef.current?.cameraOpen));
+  const [colorMode, setColorMode] = useState<ColorMode>(() => initialWorkspaceRef.current?.colorMode ?? 'bw');
+  const [colorSelected, setColorSelected] = useState<boolean>(
+    () => Boolean(initialWorkspaceRef.current?.colorSelected)
+  );
+  const [scanType, setScanType] = useState<WorkspaceMode | null>(
+    () => initialWorkspaceRef.current?.scanType ?? null
+  );
 
   const [scans, setScans] = useState<ScanJob[]>([]);
   const [scansLoading, setScansLoading] = useState(false);
   const [editingJob, setEditingJob] = useState<ScanJob | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+
+  const mergeWithLocalFallback = useCallback(async (uid: string, cloudItems: ScanJob[]) => {
+    const now = Date.now();
+    const pending = await getPendingSyncEntries(uid);
+    const byId = new Map<string, ScanJob>();
+    for (const item of cloudItems) {
+      if (item.expiresAtMs > now) byId.set(item.id, item);
+    }
+    for (const entry of pending) {
+      if (entry.expiresAtMs > now && !byId.has(entry.job.id)) {
+        byId.set(entry.job.id, entry.job as ScanJob);
+      }
+    }
+    const merged = Array.from(byId.values()).sort((a, b) => b.expiresAtMs - a.expiresAtMs);
+    setScans(merged);
+  }, []);
+
+  const flushPendingSync = useCallback(async (uid: string) => {
+    if (!navigator.onLine) return;
+    const pending = await getPendingSyncEntries(uid);
+    if (pending.length === 0) return;
+
+    let syncedCount = 0;
+    for (const entry of pending) {
+      try {
+        await createScanJob(entry.job);
+        if (entry.pages && entry.pages.length > 1) {
+          await saveScanDocumentPages(uid, entry.job.id, entry.pages);
+        }
+        await removePendingSyncEntry(uid, entry.job.id);
+        syncedCount += 1;
+      } catch {
+        // Keep pending entry in 2h local store until network recovers
+      }
+    }
+    if (syncedCount > 0) {
+      setNotice(`Synced ${syncedCount} locally saved ${syncedCount === 1 ? 'scan' : 'scans'} back to your Google account.`);
+    }
+  }, []);
+
+  useEffect(() => {
+    saveWorkspaceState({
+      cameraOpen,
+      colorMode,
+      colorSelected,
+      scanType,
+      editingJobId: editingJob?.id ?? null,
+    });
+  }, [cameraOpen, colorMode, colorSelected, scanType, editingJob?.id]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -59,10 +122,12 @@ function FizainScanWorkspace() {
             defaultColorMode: colorMode,
             darkMode,
           });
-          setColorMode(profile.defaultColorMode);
+          if (!initialWorkspaceRef.current?.colorSelected) {
+            setColorMode(profile.defaultColorMode);
+          }
           setDarkMode(profile.darkMode);
-        } catch (err) {
-          setAuthError(err instanceof Error ? err.message : 'Profile sync error');
+        } catch {
+          // Offline / network error during profile sync — keep local preferences & scans intact
         }
       } else {
         setScans([]);
@@ -73,20 +138,56 @@ function FizainScanWorkspace() {
 
   useEffect(() => {
     if (!authReady || !user) return;
+    let active = true;
     setScansLoading(true);
+
+    // Immediately show locally cached / pending 2h scans while Firestore connects or if offline
+    void Promise.all([loadCachedScansLocally(user.uid), getPendingSyncEntries(user.uid)]).then(
+      ([cached, pending]) => {
+        if (!active) return;
+        const now = Date.now();
+        const combined = [...cached, ...pending.map((p) => p.job as ScanJob)].filter(
+          (item) => item.expiresAtMs > now
+        );
+        if (combined.length > 0) {
+          void mergeWithLocalFallback(user.uid, combined);
+          setScansLoading(false);
+        }
+      }
+    );
+
+    void flushPendingSync(user.uid);
+    const onOnline = () => {
+      void flushPendingSync(user.uid);
+    };
+    window.addEventListener('online', onOnline);
+
     const unsub = subscribeUserScans(
       user.uid,
       (items) => {
-        setScans(items);
+        if (!active) return;
+        void mergeWithLocalFallback(user.uid, items);
         setScansLoading(false);
       },
       (err) => {
+        if (!active) return;
         setScansLoading(false);
-        setAuthError(err.message);
+        void loadCachedScansLocally(user.uid).then((cached) => {
+          if (!active) return;
+          void mergeWithLocalFallback(user.uid, cached);
+        });
+        setNotice('Network error — keeping your scans saved locally for 2 hours.');
+        if (err.message.includes('PERMISSION_DENIED')) {
+          setAuthError(err.message);
+        }
       }
     );
-    return () => unsub();
-  }, [authReady, user]);
+    return () => {
+      active = false;
+      window.removeEventListener('online', onOnline);
+      unsub();
+    };
+  }, [authReady, user, flushPendingSync, mergeWithLocalFallback]);
 
   const handleToggleDarkMode = () => {
     const next = !darkMode;
@@ -498,6 +599,9 @@ function FizainScanWorkspace() {
                     onSaved={(_id, code) =>
                       setNotice(`NID saved to your Google account (Ref ${code}) · Synced across devices for 2 hours.`)
                     }
+                    onOfflineSaved={(job) => {
+                      if (user) void mergeWithLocalFallback(user.uid, scans.concat(job));
+                    }}
                   />
                 ) : scanType === 'passport' ? (
                   <PassportStudio
@@ -509,6 +613,9 @@ function FizainScanWorkspace() {
                     onSaved={(_id, code) =>
                       setNotice(`Passport sheet saved to your Google account (Ref ${code}) · Synced across devices for 2 hours.`)
                     }
+                    onOfflineSaved={(job) => {
+                      if (user) void mergeWithLocalFallback(user.uid, scans.concat(job));
+                    }}
                   />
                 ) : (
                   <DocumentStudio
@@ -522,6 +629,9 @@ function FizainScanWorkspace() {
                     onSaved={(_id, code) =>
                       setNotice(`Document saved to your Google account (Ref ${code}) · Synced across devices for 2 hours.`)
                     }
+                    onOfflineSaved={(job) => {
+                      if (user) void mergeWithLocalFallback(user.uid, scans.concat(job));
+                    }}
                   />
                 )}
               </div>

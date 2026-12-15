@@ -4,9 +4,12 @@ import {
   AlignCenter,
   AlignJustify,
   AlignLeft,
+  ChevronLeft,
+  ChevronRight,
   CloudUpload,
   Crop,
   Download,
+  FilePlus2,
   FileText,
   Loader2,
   LogIn,
@@ -15,6 +18,7 @@ import {
   Share2,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import type {
   BoundingBox,
@@ -35,8 +39,15 @@ import {
 } from '../lib/imageProcessor';
 import type { QuadPoints } from '../lib/perspectiveScanner';
 import { generateDocumentA4Pdf } from '../lib/pdfGenerator';
-import { createScanJob, updateScanJobFields } from '../lib/firebase';
+import { createScanJob, getScanDocumentPages, saveScanDocumentPages, updateScanJobFields } from '../lib/firebase';
 import { extractNameFromText } from '../lib/nameExtractor';
+import {
+  clearStudioDraft,
+  enqueuePendingSync,
+  loadStudioDraft,
+  saveStudioDraft,
+  TWO_HOURS_MS,
+} from '../lib/localDraftStore';
 
 interface DocumentStudioProps {
   user: User | null;
@@ -47,7 +58,28 @@ interface DocumentStudioProps {
   onClearEditing: () => void;
   onExitScanner?: () => void;
   onSaved: (jobId: string, pickupCode: string) => void;
+  onOfflineSaved?: (job: ScanJob) => void;
 }
+
+interface DocumentPageState {
+  id: string;
+  rawImage: string;
+  enhancedImage: string | null;
+  layoutBlocks: DocumentBlock[];
+  regeneratedImage: string | null;
+  pageSourceMode: 'regenerated' | 'photo';
+  quad: QuadPoints | null;
+  boundingBox: BoundingBox;
+  uprightRotation: 0 | 90 | 180 | 270;
+  extractedText: string;
+  language: string;
+  contrast: number;
+  brightness: number;
+  extracting: boolean;
+  loadedSynced?: boolean;
+}
+
+type CameraTarget = { kind: 'append' } | { kind: 'retake'; pageId: string };
 
 function makePickupCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -58,12 +90,30 @@ function makePickupCode(): string {
   return code;
 }
 
+function makePageId(): string {
+  return `pg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
 const FULL_QUAD: QuadPoints = [
   { x: 0.04, y: 0.04 },
   { x: 0.96, y: 0.04 },
   { x: 0.96, y: 0.96 },
   { x: 0.04, y: 0.96 },
 ];
+
+interface DocumentDraftPayload {
+  pages: DocumentPageState[];
+  activePageIndex: number;
+  title: string;
+  titleEditedManually: boolean;
+  exportMode: ExportMode;
+  fontSize: number;
+  lineHeight: number;
+  textAlign: TextAlignMode;
+  copies: number;
+  pickupCode: string;
+  savedId: string | null;
+}
 
 export function DocumentStudio({
   user,
@@ -74,40 +124,34 @@ export function DocumentStudio({
   onClearEditing,
   onExitScanner,
   onSaved,
+  onOfflineSaved,
 }: DocumentStudioProps) {
-  const [rawImage, setRawImage] = useState<string | null>(null);
-  const [enhancedImage, setEnhancedImage] = useState<string | null>(null);
-  const [layoutBlocks, setLayoutBlocks] = useState<DocumentBlock[]>([]);
-  const [regeneratedImage, setRegeneratedImage] = useState<string | null>(null);
-  const [pageSourceMode, setPageSourceMode] = useState<'regenerated' | 'photo'>('regenerated');
-  const [quad, setQuad] = useState<QuadPoints | null>(null);
-  const [boundingBox, setBoundingBox] = useState<BoundingBox>({ ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 });
-  const [uprightRotation, setUprightRotation] = useState<0 | 90 | 180 | 270>(0);
-  const [adjustingCorners, setAdjustingCorners] = useState(false);
+  const [draftHydrated, setDraftHydrated] = useState(Boolean(editingJob));
+  const [pages, setPages] = useState<DocumentPageState[]>([]);
+  const [activePageIndex, setActivePageIndex] = useState(0);
+  const [cameraTarget, setCameraTarget] = useState<CameraTarget | null>(null);
+  const [adjustingPageId, setAdjustingPageId] = useState<string | null>(null);
 
   const [title, setTitle] = useState('Scanned Document');
   const [titleEditedManually, setTitleEditedManually] = useState(false);
-  const [language, setLanguage] = useState('Auto-detected');
-  const [extractedText, setExtractedText] = useState('');
   const [exportMode, setExportMode] = useState<ExportMode>('image');
   const [fontSize, setFontSize] = useState(12);
   const [lineHeight, setLineHeight] = useState(1.5);
   const [textAlign, setTextAlign] = useState<TextAlignMode>('left');
   const [copies, setCopies] = useState(1);
 
-  const [contrast, setContrast] = useState(1.45);
-  const [brightness, setBrightness] = useState(14);
   const [previewTab, setPreviewTab] = useState<'scan' | 'text'>('scan');
-
-  const [extractingText, setExtractingText] = useState(false);
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pickupCode, setPickupCode] = useState<string>(() => makePickupCode());
   const [savedId, setSavedId] = useState<string | null>(null);
+
   const titleEditedRef = useRef(false);
   const savedIdRef = useRef<string | null>(null);
+  const colorModeRef = useRef<ColorMode>(colorMode);
+  const draftExpiresAtRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     titleEditedRef.current = titleEditedManually;
@@ -118,58 +162,229 @@ export function DocumentStudio({
   }, [savedId]);
 
   useEffect(() => {
-    if (editingJob && editingJob.scanType === 'document') {
-      setRawImage(editingJob.frontImageData);
-      setEnhancedImage(editingJob.frontImageData);
-      setLayoutBlocks([]);
-      setRegeneratedImage(null);
-      setPageSourceMode('photo');
-      setQuad(null);
-      setBoundingBox({ ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 });
-      setUprightRotation(0);
-      setTitle(editingJob.title);
-      setLanguage(editingJob.language);
-      setExtractedText(editingJob.extractedText);
-      setExportMode(editingJob.exportMode);
-      setFontSize(editingJob.fontSize);
-      setLineHeight(editingJob.lineHeight);
-      setTextAlign(editingJob.textAlign);
-      setCopies(editingJob.copies);
-      setPickupCode(editingJob.pickupCode);
-      setSavedId(editingJob.id);
-      setStatusMessage('Loaded synced document.');
-    }
-  }, [editingJob]);
+    colorModeRef.current = colorMode;
+  }, [colorMode]);
 
   useEffect(() => {
-    let cancelled = false;
-    async function refreshImage() {
-      if (!rawImage) return;
-      const next = await processAndEnhanceScan(rawImage, {
-        quad,
-        boundingBox,
-        uprightRotation,
-        colorMode,
-        scanType: 'document',
-        contrast,
-        brightness,
-      });
-      if (!cancelled) {
-        setEnhancedImage(next);
-      }
+    if (editingJob) {
+      setDraftHydrated(true);
+      return;
     }
-    void refreshImage();
+    let cancelled = false;
+    void loadStudioDraft<DocumentDraftPayload>('document')
+      .then((res) => {
+        if (cancelled || !res) return;
+        const d = res.data;
+        draftExpiresAtRef.current = res.expiresAtMs;
+        if (Array.isArray(d.pages) && d.pages.length > 0) {
+          setPages(d.pages.map((p) => ({ ...p, extracting: false })));
+          setActivePageIndex(Math.max(0, Math.min(d.pages.length - 1, d.activePageIndex || 0)));
+          setTitle(d.title || 'Scanned Document');
+          setTitleEditedManually(Boolean(d.titleEditedManually));
+          setExportMode(d.exportMode || 'image');
+          setFontSize(d.fontSize || 12);
+          setLineHeight(d.lineHeight || 1.5);
+          setTextAlign(d.textAlign || 'left');
+          setCopies(d.copies || 1);
+          setPickupCode(d.pickupCode || makePickupCode());
+          setSavedId(d.savedId || null);
+          setStatusMessage(`Restored ${d.pages.length}-page scan (saved for 2 hours).`);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDraftHydrated(true);
+      });
     return () => {
       cancelled = true;
     };
-  }, [rawImage, quad, boundingBox, uprightRotation, colorMode, contrast, brightness]);
+  }, [editingJob]);
 
   useEffect(() => {
-    if (layoutBlocks.length > 0) {
-      const regen = renderStructuredDocumentImage(layoutBlocks, colorMode);
-      if (regen) setRegeneratedImage(regen);
+    if (!draftHydrated || pages.length === 0) return;
+    const timer = window.setTimeout(() => {
+      const payload: DocumentDraftPayload = {
+        pages,
+        activePageIndex,
+        title,
+        titleEditedManually,
+        exportMode,
+        fontSize,
+        lineHeight,
+        textAlign,
+        copies,
+        pickupCode,
+        savedId,
+      };
+      void saveStudioDraft('document', payload, draftExpiresAtRef.current).then((exp) => {
+        draftExpiresAtRef.current = exp;
+      });
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [
+    draftHydrated,
+    pages,
+    activePageIndex,
+    title,
+    titleEditedManually,
+    exportMode,
+    fontSize,
+    lineHeight,
+    textAlign,
+    copies,
+    pickupCode,
+    savedId,
+  ]);
+
+  const activePage = pages[activePageIndex] ?? pages[0] ?? null;
+
+  useEffect(() => {
+    if (activePageIndex >= pages.length && pages.length > 0) {
+      setActivePageIndex(pages.length - 1);
     }
-  }, [colorMode, layoutBlocks]);
+  }, [activePageIndex, pages.length]);
+
+  useEffect(() => {
+    if (!editingJob || editingJob.scanType !== 'document' || editingJob.language.startsWith('Passport')) {
+      return;
+    }
+
+    let cancelled = false;
+    setTitle(editingJob.title);
+    setExportMode(editingJob.exportMode);
+    setFontSize(editingJob.fontSize);
+    setLineHeight(editingJob.lineHeight);
+    setTextAlign(editingJob.textAlign);
+    setCopies(editingJob.copies);
+    setPickupCode(editingJob.pickupCode);
+    setSavedId(editingJob.id);
+    setCameraTarget(null);
+    setActivePageIndex(0);
+
+    const fallbackSinglePage: DocumentPageState = {
+      id: makePageId(),
+      rawImage: editingJob.frontImageData,
+      enhancedImage: editingJob.frontImageData,
+      layoutBlocks: [],
+      regeneratedImage: null,
+      pageSourceMode: 'photo',
+      quad: null,
+      boundingBox: { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
+      uprightRotation: 0,
+      extractedText: editingJob.extractedText,
+      language: editingJob.language,
+      contrast: 1.45,
+      brightness: 14,
+      extracting: false,
+      loadedSynced: true,
+    };
+
+    if ((editingJob.pageCount ?? 1) > 1 && user) {
+      setPages([fallbackSinglePage]);
+      setStatusMessage(`Loading ${editingJob.pageCount} synced pages...`);
+      void getScanDocumentPages(user.uid, editingJob.id)
+        .then((syncedPages) => {
+          if (cancelled) return;
+          if (syncedPages.length > 0) {
+            setPages(
+              syncedPages.map((sp) => ({
+                id: sp.id || makePageId(),
+                rawImage: sp.imageData,
+                enhancedImage: sp.imageData,
+                layoutBlocks: [],
+                regeneratedImage: null,
+                pageSourceMode: 'photo',
+                quad: null,
+                boundingBox: { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
+                uprightRotation: 0,
+                extractedText: sp.extractedText,
+                language: sp.language || editingJob.language,
+                contrast: 1.45,
+                brightness: 14,
+                extracting: false,
+                loadedSynced: true,
+              }))
+            );
+            setStatusMessage(`Loaded ${syncedPages.length} synced pages.`);
+          } else {
+            setStatusMessage('Loaded synced document.');
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setStatusMessage('Loaded synced document.');
+        });
+    } else {
+      setPages([fallbackSinglePage]);
+      setStatusMessage('Loaded synced document.');
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [editingJob, user]);
+
+  // Re-render all pages cleanly whenever global colorMode switches
+  const prevColorModeRef = useRef<ColorMode>(colorMode);
+  useEffect(() => {
+    if (prevColorModeRef.current === colorMode) return;
+    prevColorModeRef.current = colorMode;
+    if (pages.length === 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      const updated = await Promise.all(
+        pages.map(async (p) => {
+          const nextEnhanced = await processAndEnhanceScan(p.rawImage, {
+            quad: p.quad,
+            boundingBox: p.boundingBox,
+            uprightRotation: p.uprightRotation,
+            colorMode,
+            scanType: 'document',
+            contrast: p.contrast,
+            brightness: p.brightness,
+          });
+          let nextRegen = p.regeneratedImage;
+          if (p.layoutBlocks.length > 0 || p.regeneratedImage) {
+            const blocks = p.extractedText.trim() && p.layoutBlocks.length === 0 ? [] : p.layoutBlocks;
+            nextRegen =
+              renderStructuredDocumentImage(blocks, colorMode, p.extractedText) ?? p.regeneratedImage;
+          }
+          return {
+            ...p,
+            enhancedImage: nextEnhanced,
+            regeneratedImage: nextRegen,
+            loadedSynced: false,
+          };
+        })
+      );
+      if (!cancelled) {
+        setPages(updated);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [colorMode, pages]);
+
+  const updatePageById = useCallback((pageId: string, updater: (prev: DocumentPageState) => DocumentPageState) => {
+    setPages((prev) => prev.map((p) => (p.id === pageId ? updater(p) : p)));
+  }, []);
+
+  const reprocessPageImage = useCallback(
+    async (page: DocumentPageState) => {
+      const next = await processAndEnhanceScan(page.rawImage, {
+        quad: page.quad,
+        boundingBox: page.boundingBox,
+        uprightRotation: page.uprightRotation,
+        colorMode: colorModeRef.current,
+        scanType: 'document',
+        contrast: page.contrast,
+        brightness: page.brightness,
+      });
+      updatePageById(page.id, (curr) => ({ ...curr, enhancedImage: next, loadedSynced: false }));
+    },
+    [updatePageById]
+  );
 
   const getAuthToken = useCallback(async () => {
     if (!user) return null;
@@ -181,47 +396,72 @@ export function DocumentStudio({
     detectedQuad: QuadPoints | null,
     liveMeta?: LiveCaptureMeta
   ) => {
-    setRawImage(dataUrl);
-    setLayoutBlocks([]);
-    setRegeneratedImage(null);
-    setPageSourceMode('regenerated');
-    setUprightRotation(0);
-    setErrorMessage(null);
+    const retakeTargetId = cameraTarget?.kind === 'retake' ? cameraTarget.pageId : null;
+    const pageId = retakeTargetId ?? makePageId();
     const fullBox: BoundingBox = { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 };
-    setBoundingBox(fullBox);
 
-    if (liveMeta?.liveText?.trim()) {
-      setExtractedText(liveMeta.liveText.trim());
-    }
+    const immediateText = liveMeta?.liveText?.trim() || '';
     const immediateName =
-      liveMeta?.detectedName?.trim() ||
-      (liveMeta?.liveText ? extractNameFromText(liveMeta.liveText) : null);
+      liveMeta?.detectedName?.trim() || (immediateText ? extractNameFromText(immediateText) : null);
     if (immediateName && !titleEditedRef.current) {
       setTitle(immediateName);
     }
 
+    const basePage: DocumentPageState = {
+      id: pageId,
+      rawImage: dataUrl,
+      enhancedImage: null,
+      layoutBlocks: [],
+      regeneratedImage: null,
+      pageSourceMode: 'regenerated',
+      quad: detectedQuad,
+      boundingBox: fullBox,
+      uprightRotation: 0,
+      extractedText: immediateText,
+      language: 'Auto-detected',
+      contrast: 1.45,
+      brightness: 14,
+      extracting: Boolean(user),
+    };
+
+    setCameraTarget(null);
+    setErrorMessage(null);
+    setPreviewTab('scan');
+
+    if (retakeTargetId) {
+      setPages((prev) => prev.map((p) => (p.id === retakeTargetId ? basePage : p)));
+    } else {
+      setPages((prev) => {
+        const next = [...prev, basePage];
+        setActivePageIndex(next.length - 1);
+        return next;
+      });
+    }
+
     try {
       const resolvedQuad = detectedQuad ?? (await detectQuadFromImageUrl(dataUrl));
-      setQuad(resolvedQuad);
-
       const enhanced = await processAndEnhanceScan(dataUrl, {
         quad: resolvedQuad,
         boundingBox: fullBox,
         uprightRotation: 0,
-        colorMode,
+        colorMode: colorModeRef.current,
         scanType: 'document',
-        contrast,
-        brightness,
+        contrast: 1.45,
+        brightness: 14,
       });
-      setEnhancedImage(enhanced);
+
+      updatePageById(pageId, (curr) => ({
+        ...curr,
+        quad: resolvedQuad,
+        enhancedImage: enhanced,
+      }));
       setStatusMessage(
         resolvedQuad
           ? 'Straightened & paper background cleaned.'
-          : 'Document enhanced. Tap Crop Corners if you want to adjust edges.'
+          : 'Document enhanced. Tap Adjust Corners if you want to refine edges.'
       );
 
       if (user) {
-        setExtractingText(true);
         void (async () => {
           try {
             const payloadImage = await compressForCloudSync(enhanced, 1_400_000);
@@ -245,17 +485,27 @@ export function DocumentStudio({
             const contentType = res.headers.get('content-type') || '';
             if (res.ok && contentType.includes('application/json')) {
               const data = (await res.json()) as DocumentExtractResponse;
-              if (!resolvedQuad && data.boundingBox) {
-                setBoundingBox(data.boundingBox);
-              }
-              if (
+              const nextBox = !resolvedQuad && data.boundingBox ? data.boundingBox : fullBox;
+              const nextOrient: 0 | 90 | 180 | 270 =
                 data.orientationDegrees === 90 ||
                 data.orientationDegrees === 180 ||
                 data.orientationDegrees === 270
-              ) {
-                setUprightRotation(data.orientationDegrees);
+                  ? data.orientationDegrees
+                  : 0;
+
+              let finalEnhanced = enhanced;
+              if ((!resolvedQuad && data.boundingBox) || nextOrient !== 0) {
+                finalEnhanced = await processAndEnhanceScan(dataUrl, {
+                  quad: resolvedQuad,
+                  boundingBox: nextBox,
+                  uprightRotation: nextOrient,
+                  colorMode: colorModeRef.current,
+                  scanType: 'document',
+                  contrast: 1.45,
+                  brightness: 14,
+                });
               }
-              setLanguage(data.detectedLanguage || 'Auto-detected');
+
               const extractedName =
                 data.detectedName?.trim() ||
                 extractNameFromText(data.extractedText || '') ||
@@ -266,68 +516,158 @@ export function DocumentStudio({
                   void updateScanJobFields(user.uid, savedIdRef.current, { title: extractedName }).catch(() => {});
                 }
               }
-              if (data.extractedText) {
-                setExtractedText(data.extractedText);
-              }
+
               const nextBlocks = Array.isArray(data.blocks) ? data.blocks : [];
-              if (nextBlocks.length > 0 || data.extractedText?.trim()) {
-                setLayoutBlocks(nextBlocks);
-                const regen = renderStructuredDocumentImage(nextBlocks, colorMode, data.extractedText);
-                if (regen) {
-                  setRegeneratedImage(regen);
-                  setPageSourceMode('regenerated');
-                  setStatusMessage(`Ready · Pure-white A4 page regenerated free (${data.detectedLanguage}).`);
-                }
+              const nextText = data.extractedText || immediateText;
+              const regen =
+                nextBlocks.length > 0 || nextText.trim()
+                  ? renderStructuredDocumentImage(nextBlocks, colorModeRef.current, nextText)
+                  : null;
+
+              updatePageById(pageId, (curr) => ({
+                ...curr,
+                boundingBox: nextBox,
+                uprightRotation: nextOrient,
+                enhancedImage: finalEnhanced,
+                language: data.detectedLanguage || curr.language,
+                extractedText: nextText,
+                layoutBlocks: nextBlocks,
+                regeneratedImage: regen ?? curr.regeneratedImage,
+                pageSourceMode: regen ? 'regenerated' : curr.pageSourceMode,
+                extracting: false,
+              }));
+
+              if (regen) {
+                setStatusMessage(`Ready · Pure-white A4 page regenerated free (${data.detectedLanguage}).`);
               } else if (data.extractedText) {
                 setStatusMessage(`Ready · Text extracted verbatim (${data.detectedLanguage}).`);
               }
+            } else {
+              updatePageById(pageId, (curr) => ({ ...curr, extracting: false }));
             }
           } catch {
-            // Keep instant local enhanced image
-          } finally {
-            setExtractingText(false);
+            updatePageById(pageId, (curr) => ({ ...curr, extracting: false }));
           }
         })();
       }
     } catch (err) {
+      updatePageById(pageId, (curr) => ({ ...curr, extracting: false }));
       setErrorMessage(err instanceof Error ? err.message : 'Failed to process document.');
     }
   };
 
-  const handleApplyCornerAdjust = async (nextQuad: QuadPoints) => {
-    setAdjustingCorners(false);
-    setQuad(nextQuad);
-    if (!rawImage) return;
-    const enhanced = await processAndEnhanceScan(rawImage, {
+  const handleApplyCornerAdjust = async (pageId: string, nextQuad: QuadPoints) => {
+    setAdjustingPageId(null);
+    const target = pages.find((p) => p.id === pageId);
+    if (!target) return;
+    const enhanced = await processAndEnhanceScan(target.rawImage, {
       quad: nextQuad,
-      uprightRotation,
+      uprightRotation: target.uprightRotation,
       colorMode,
       scanType: 'document',
-      contrast,
-      brightness,
+      contrast: target.contrast,
+      brightness: target.brightness,
     });
-    setEnhancedImage(enhanced);
+    updatePageById(pageId, (curr) => ({
+      ...curr,
+      quad: nextQuad,
+      enhancedImage: enhanced,
+      pageSourceMode: 'photo',
+      loadedSynced: false,
+    }));
     setStatusMessage('Straightened & cleaned paper background.');
   };
 
-  const activeSheetImage =
-    pageSourceMode === 'regenerated' && regeneratedImage ? regeneratedImage : enhancedImage;
+  const getPageSheetImage = (page: DocumentPageState | null): string | null => {
+    if (!page) return null;
+    return page.pageSourceMode === 'regenerated' && page.regeneratedImage
+      ? page.regeneratedImage
+      : page.enhancedImage;
+  };
+
+  const activeSheetImage = getPageSheetImage(activePage);
+
+  const handleRotateActivePage = async () => {
+    if (!activePage) return;
+    const nextRot = ((activePage.uprightRotation + 90) % 360) as 0 | 90 | 180 | 270;
+    const updatedPage: DocumentPageState = {
+      ...activePage,
+      uprightRotation: nextRot,
+      pageSourceMode: 'photo',
+    };
+    updatePageById(activePage.id, () => updatedPage);
+    setPreviewTab('scan');
+    await reprocessPageImage(updatedPage);
+  };
+
+  const handleContrastChange = (nextContrast: number) => {
+    if (!activePage) return;
+    const updatedPage: DocumentPageState = {
+      ...activePage,
+      contrast: nextContrast,
+      pageSourceMode: 'photo',
+    };
+    updatePageById(activePage.id, () => updatedPage);
+    void reprocessPageImage(updatedPage);
+  };
+
+  const handleBrightnessChange = (nextBrightness: number) => {
+    if (!activePage) return;
+    const updatedPage: DocumentPageState = {
+      ...activePage,
+      brightness: nextBrightness,
+      pageSourceMode: 'photo',
+    };
+    updatePageById(activePage.id, () => updatedPage);
+    void reprocessPageImage(updatedPage);
+  };
+
+  const handleMovePage = (direction: -1 | 1) => {
+    const nextIdx = activePageIndex + direction;
+    if (nextIdx < 0 || nextIdx >= pages.length) return;
+    setPages((prev) => {
+      const copy = [...prev];
+      const [item] = copy.splice(activePageIndex, 1);
+      copy.splice(nextIdx, 0, item);
+      return copy;
+    });
+    setActivePageIndex(nextIdx);
+  };
+
+  const handleDeleteActivePage = () => {
+    if (pages.length <= 1 || !activePage) return;
+    setPages((prev) => prev.filter((p) => p.id !== activePage.id));
+    setActivePageIndex((prev) => Math.max(0, Math.min(prev, pages.length - 2)));
+    setStatusMessage('Page removed from document.');
+  };
 
   const handleRegeneratePage = () => {
-    if (!extractedText.trim() && layoutBlocks.length === 0) return;
-    const blocksToUse = extractedText.trim() ? [] : layoutBlocks;
-    const regen = renderStructuredDocumentImage(blocksToUse, colorMode, extractedText);
+    if (!activePage) return;
+    if (!activePage.extractedText.trim() && activePage.layoutBlocks.length === 0) return;
+    const blocksToUse = activePage.extractedText.trim() ? [] : activePage.layoutBlocks;
+    const regen = renderStructuredDocumentImage(blocksToUse, colorMode, activePage.extractedText);
     if (regen) {
-      setLayoutBlocks(blocksToUse);
-      setRegeneratedImage(regen);
-      setPageSourceMode('regenerated');
+      updatePageById(activePage.id, (curr) => ({
+        ...curr,
+        layoutBlocks: blocksToUse,
+        regeneratedImage: regen,
+        pageSourceMode: 'regenerated',
+      }));
       setPreviewTab('scan');
-      setStatusMessage('Regenerated pure-white A4 page from document text.');
+      setStatusMessage(`Regenerated pure-white A4 Page ${activePageIndex + 1} from text.`);
     }
   };
 
+  const getPdfPageInputs = () =>
+    pages
+      .map((p) => ({
+        imageData: getPageSheetImage(p) || '',
+        extractedText: p.extractedText,
+      }))
+      .filter((p) => Boolean(p.imageData) || Boolean(p.extractedText.trim()));
+
   const handleSaveToCloud = async () => {
-    if (!activeSheetImage) return;
+    if (pages.length === 0 || !activeSheetImage) return;
     if (!user) {
       await onRequestLogin();
       return;
@@ -335,25 +675,80 @@ export function DocumentStudio({
     setSaving(true);
     setErrorMessage(null);
     try {
-      if (savedId) {
-        await updateScanJobFields(user.uid, savedId, {
-          title,
-          colorMode,
-          copies,
-          language,
-          extractedText,
-          exportMode,
-          fontSize,
-          lineHeight,
-          textAlign,
-        });
-        setStatusMessage('Updated synced document on your Google account.');
-        onSaved(savedId, pickupCode);
-      } else {
-        const id = `doc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        const expiresAtMs = Date.now() + 2 * 60 * 60 * 1000;
-        const syncImg = await compressForCloudSync(activeSheetImage);
-        await createScanJob({
+      const compressedPages = await Promise.all(
+        pages.map(async (p) => {
+          const img = getPageSheetImage(p) || p.rawImage;
+          const compressed = await compressForCloudSync(img);
+          return {
+            imageData: compressed,
+            extractedText: p.extractedText,
+            language: p.language,
+          };
+        })
+      );
+
+      const firstPage = compressedPages[0];
+      const combinedTextSnippet = compressedPages
+        .map((p) => p.extractedText.trim())
+        .filter(Boolean)
+        .join('\n\n---\n\n')
+        .slice(0, 25000);
+      const id = savedId || `doc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const expiresAtMs = Date.now() + TWO_HOURS_MS;
+
+      try {
+        if (savedId) {
+          await updateScanJobFields(user.uid, savedId, {
+            title,
+            colorMode,
+            copies,
+            language: activePage?.language || firstPage.language,
+            extractedText: pages.length === 1 ? firstPage.extractedText : combinedTextSnippet,
+            exportMode,
+            fontSize,
+            lineHeight,
+            textAlign,
+            frontImageData: firstPage.imageData,
+            pageCount: compressedPages.length,
+          });
+          await saveScanDocumentPages(user.uid, savedId, compressedPages);
+          setStatusMessage(
+            `Updated synced ${compressedPages.length === 1 ? 'document' : `${compressedPages.length}-page document`} on your Google account.`
+          );
+          onSaved(savedId, pickupCode);
+        } else {
+          await createScanJob({
+            id,
+            ownerId: user.uid,
+            title,
+            scanType: 'document',
+            colorMode,
+            pickupCode,
+            copies,
+            paperSize: 'A4',
+            language: firstPage.language,
+            extractedText: pages.length === 1 ? firstPage.extractedText : combinedTextSnippet,
+            exportMode,
+            fontSize,
+            lineHeight,
+            textAlign,
+            frontImageData: firstPage.imageData,
+            backImageData: '',
+            pageCount: compressedPages.length,
+            printStatus: 'ready',
+            expiresAtMs,
+          });
+          if (compressedPages.length > 1) {
+            await saveScanDocumentPages(user.uid, id, compressedPages);
+          }
+          setSavedId(id);
+          setStatusMessage(
+            `Saved ${compressedPages.length === 1 ? 'document' : `${compressedPages.length}-page document`} to your Google account. Synced for 2 hours.`
+          );
+          onSaved(id, pickupCode);
+        }
+      } catch (err) {
+        const offlineJob: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
           id,
           ownerId: user.uid,
           title,
@@ -362,20 +757,25 @@ export function DocumentStudio({
           pickupCode,
           copies,
           paperSize: 'A4',
-          language,
-          extractedText,
+          language: activePage?.language || firstPage.language,
+          extractedText: pages.length === 1 ? firstPage.extractedText : combinedTextSnippet,
           exportMode,
           fontSize,
           lineHeight,
           textAlign,
-          frontImageData: syncImg,
+          frontImageData: firstPage.imageData,
           backImageData: '',
+          pageCount: compressedPages.length,
           printStatus: 'ready',
           expiresAtMs,
-        });
+        };
+        await enqueuePendingSync(user.uid, offlineJob, compressedPages);
         setSavedId(id);
-        setStatusMessage('Saved to your Google account. Synced across devices for 2 hours.');
-        onSaved(id, pickupCode);
+        onOfflineSaved?.(offlineJob as ScanJob);
+        setStatusMessage('Network unavailable — kept saved locally for 2 hours and will sync when online.');
+        if (err instanceof Error && err.message.includes('PERMISSION_DENIED')) {
+          setErrorMessage(err.message);
+        }
       }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Could not save document.');
@@ -385,17 +785,15 @@ export function DocumentStudio({
   };
 
   const handleDownloadPdf = async () => {
-    if (!activeSheetImage) return;
+    const pdfInputs = getPdfPageInputs();
+    if (pdfInputs.length === 0) return;
     setExporting(true);
     setErrorMessage(null);
     try {
-      const effectiveMode: ExportMode =
-        exportMode !== 'image' && !extractedText.trim() ? 'image' : exportMode;
       const pdf = await generateDocumentA4Pdf({
         title,
-        imageData: activeSheetImage,
-        extractedText,
-        exportMode: effectiveMode,
+        pages: pdfInputs,
+        exportMode,
         fontSize,
         lineHeight,
         textAlign,
@@ -410,7 +808,9 @@ export function DocumentStudio({
       anchor.click();
       anchor.remove();
       URL.revokeObjectURL(url);
-      setStatusMessage(`Exported ${pdf.filename} (${pdf.pageCount} A4 ${pdf.pageCount === 1 ? 'page' : 'pages'}).`);
+      setStatusMessage(
+        `Exported ${pdf.filename} (${pdf.pageCount} A4 ${pdf.pageCount === 1 ? 'page' : 'pages'}).`
+      );
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to generate A4 PDF.');
     } finally {
@@ -419,17 +819,15 @@ export function DocumentStudio({
   };
 
   const handleSharePdf = async () => {
-    if (!activeSheetImage) return;
+    const pdfInputs = getPdfPageInputs();
+    if (pdfInputs.length === 0) return;
     setExporting(true);
     setErrorMessage(null);
     try {
-      const effectiveMode: ExportMode =
-        exportMode !== 'image' && !extractedText.trim() ? 'image' : exportMode;
       const pdf = await generateDocumentA4Pdf({
         title,
-        imageData: activeSheetImage,
-        extractedText,
-        exportMode: effectiveMode,
+        pages: pdfInputs,
+        exportMode,
         fontSize,
         lineHeight,
         textAlign,
@@ -440,13 +838,13 @@ export function DocumentStudio({
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
         await navigator.share({
           title: `${title} (A4 PDF)`,
-          text: `Print Reference: ${pickupCode} · ${copies} ${copies === 1 ? 'copy' : 'copies'}`,
+          text: `Print Reference: ${pickupCode} · ${copies} ${copies === 1 ? 'copy' : 'copies'} · ${pdf.pageCount} ${pdf.pageCount === 1 ? 'page' : 'pages'}`,
           files: [file],
         });
         setStatusMessage('Shared A4 PDF.');
       } else if (navigator.clipboard) {
         await navigator.clipboard.writeText(
-          `${title} — A4 PDF · Print Ref: ${pickupCode} · ${copies} ${copies === 1 ? 'copy' : 'copies'}`
+          `${title} — A4 PDF (${pdf.pageCount} pages) · Print Ref: ${pickupCode} · ${copies} ${copies === 1 ? 'copy' : 'copies'}`
         );
         const url = URL.createObjectURL(pdf.blob);
         const anchor = document.createElement('a');
@@ -466,44 +864,59 @@ export function DocumentStudio({
   };
 
   const handleReset = () => {
-    setRawImage(null);
-    setEnhancedImage(null);
-    setLayoutBlocks([]);
-    setRegeneratedImage(null);
-    setPageSourceMode('regenerated');
-    setQuad(null);
-    setUprightRotation(0);
-    setExtractedText('');
+    setPages([]);
+    setActivePageIndex(0);
+    setCameraTarget(null);
     setTitle('Scanned Document');
     setTitleEditedManually(false);
-    setLanguage('Auto-detected');
     setSavedId(null);
     setPickupCode(makePickupCode());
     setStatusMessage(null);
     setErrorMessage(null);
+    draftExpiresAtRef.current = undefined;
+    void clearStudioDraft('document');
     onClearEditing();
   };
 
-  if (!rawImage) {
+  if (!draftHydrated) {
+    return (
+      <div className="min-h-[300px] flex items-center justify-center">
+        <Loader2 className="w-5 h-5 animate-spin text-slate-400" />
+      </div>
+    );
+  }
+
+  if (pages.length === 0 || cameraTarget !== null) {
+    const retakeIndex =
+      cameraTarget?.kind === 'retake' ? pages.findIndex((p) => p.id === cameraTarget.pageId) : -1;
+    const scannerLabel =
+      pages.length === 0
+        ? 'Scan Page 1'
+        : cameraTarget?.kind === 'retake' && retakeIndex >= 0
+          ? `Retake Page ${retakeIndex + 1}`
+          : `Add Page ${pages.length + 1}`;
+
     return (
       <CameraScanner
         mode="document"
-        label="Scan A4 Document"
+        label={scannerLabel}
         getAuthToken={user ? getAuthToken : undefined}
         onCapture={(url, detectedQuad, liveMeta) => void handleCaptureDocument(url, detectedQuad, liveMeta)}
-        onCancel={onExitScanner}
+        onCancel={pages.length > 0 ? () => setCameraTarget(null) : onExitScanner}
       />
     );
   }
 
+  const adjustPage = adjustingPageId ? pages.find((p) => p.id === adjustingPageId) ?? null : null;
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-      {adjustingCorners && (
+      {adjustPage && (
         <CornerAdjustModal
-          rawImageUrl={rawImage}
-          initialQuad={quad ?? FULL_QUAD}
-          onApply={(nextQ) => void handleApplyCornerAdjust(nextQ)}
-          onClose={() => setAdjustingCorners(false)}
+          rawImageUrl={adjustPage.rawImage}
+          initialQuad={adjustPage.quad ?? FULL_QUAD}
+          onApply={(nextQ) => void handleApplyCornerAdjust(adjustPage.id, nextQ)}
+          onClose={() => setAdjustingPageId(null)}
         />
       )}
 
@@ -511,7 +924,7 @@ export function DocumentStudio({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              A4 Page Preview
+              A4 Page {activePageIndex + 1} of {pages.length}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {colorMode === 'bw' ? 'Black & White' : 'Full Color'} · Pure White Paper
@@ -521,71 +934,127 @@ export function DocumentStudio({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setAdjustingCorners(true)}
-              className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
+              disabled={pages.length >= 30}
+              onClick={() => setCameraTarget({ kind: 'append' })}
+              className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-40"
             >
-              <Crop className="w-3.5 h-3.5" />
-              <span>Adjust Corners</span>
+              <FilePlus2 className="w-3.5 h-3.5" />
+              <span>Add Page</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setUprightRotation((prev) => ((prev + 90) % 360) as 0 | 90 | 180 | 270);
-                setPageSourceMode('photo');
-                setPreviewTab('scan');
-              }}
-              className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
-            >
-              <RotateCw className="w-3.5 h-3.5" />
-              <span>Rotate 90°</span>
-            </button>
-
-            <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
-              {regeneratedImage && (
+            {activePage && (
+              <>
                 <button
                   type="button"
-                  onClick={() => {
-                    setPageSourceMode('regenerated');
-                    setPreviewTab('scan');
-                  }}
-                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap inline-flex items-center gap-1 cursor-pointer ${
-                    previewTab === 'scan' && pageSourceMode === 'regenerated'
-                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400'
-                  }`}
+                  onClick={() => setAdjustingPageId(activePage.id)}
+                  className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
                 >
-                  <Sparkles className="w-3 h-3 text-blue-600" />
-                  <span>AI Regenerated</span>
+                  <Crop className="w-3.5 h-3.5" />
+                  <span>Adjust Corners</span>
                 </button>
-              )}
+
+                <button
+                  type="button"
+                  onClick={() => void handleRotateActivePage()}
+                  className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  <span>Rotate 90°</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setCameraTarget({ kind: 'retake', pageId: activePage.id })}
+                  className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+                >
+                  Retake
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
+            {activePage?.regeneratedImage && (
               <button
                 type="button"
                 onClick={() => {
-                  setPageSourceMode('photo');
+                  updatePageById(activePage.id, (curr) => ({ ...curr, pageSourceMode: 'regenerated' }));
                   setPreviewTab('scan');
                 }}
-                className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                  previewTab === 'scan' && (!regeneratedImage || pageSourceMode === 'photo')
+                className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap inline-flex items-center gap-1 cursor-pointer ${
+                  previewTab === 'scan' && activePage.pageSourceMode === 'regenerated'
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
                     : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
-                Cleaned Photo
+                <Sparkles className="w-3 h-3 text-blue-600" />
+                <span>AI Regenerated</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                if (activePage) {
+                  updatePageById(activePage.id, (curr) => ({ ...curr, pageSourceMode: 'photo' }));
+                }
+                setPreviewTab('scan');
+              }}
+              className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                previewTab === 'scan' && (!activePage?.regeneratedImage || activePage.pageSourceMode === 'photo')
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              Cleaned Photo
+            </button>
+            <button
+              type="button"
+              onClick={() => setPreviewTab('text')}
+              className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                previewTab === 'text'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              Typeset Text
+            </button>
+          </div>
+
+          {pages.length > 1 && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={activePageIndex === 0}
+                onClick={() => handleMovePage(-1)}
+                title="Move page earlier"
+                aria-label="Move page earlier"
+                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
               </button>
               <button
                 type="button"
-                onClick={() => setPreviewTab('text')}
-                className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                  previewTab === 'text'
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
+                disabled={activePageIndex >= pages.length - 1}
+                onClick={() => handleMovePage(1)}
+                title="Move page later"
+                aria-label="Move page later"
+                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 cursor-pointer"
               >
-                Typeset Text
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleDeleteActivePage}
+                title="Remove this page"
+                aria-label="Remove this page"
+                className="p-1.5 rounded-lg border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
               </button>
             </div>
-          </div>
+          )}
         </div>
 
         <div className="bg-slate-100 dark:bg-slate-950 rounded-xl p-4 sm:p-5 flex justify-center">
@@ -594,7 +1063,7 @@ export function DocumentStudio({
               {activeSheetImage ? (
                 <img
                   src={activeSheetImage}
-                  alt="Enhanced scanned document"
+                  alt={`Enhanced scanned document page ${activePageIndex + 1}`}
                   referrerPolicy="no-referrer"
                   className="w-full h-full object-contain"
                 />
@@ -612,47 +1081,103 @@ export function DocumentStudio({
                 textAlign,
               }}
             >
-              {extractedText || (extractingText ? 'Reading text...' : 'Type or paste text in the editor.')}
+              {activePage?.extractedText ||
+                (activePage?.extracting ? 'Reading text...' : 'Type or paste text in the editor.')}
             </div>
           )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-200 dark:border-slate-800">
-          <div className="space-y-1">
-            <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">
-              <span className="inline-flex items-center gap-1.5">
-                <SlidersHorizontal className="w-3.5 h-3.5" />
-                Text Contrast
-              </span>
-              <span className="font-mono tabular-nums">{Math.round(contrast * 100)}%</span>
-            </div>
-            <input
-              type="range"
-              min={0.95}
-              max={1.85}
-              step={0.05}
-              value={contrast}
-              onChange={(e) => setContrast(Number(e.target.value))}
-              className="w-full accent-blue-600 cursor-pointer"
-            />
-          </div>
+        {/* Multi-page Thumbnail Strip (Google Drive Scan style) */}
+        <div className="flex items-center gap-2.5 overflow-x-auto pb-1">
+          {pages.map((pg, idx) => {
+            const thumbSrc = getPageSheetImage(pg);
+            const isSelected = idx === activePageIndex;
+            return (
+              <button
+                key={pg.id}
+                type="button"
+                onClick={() => setActivePageIndex(idx)}
+                className={`relative shrink-0 w-14 aspect-[210/297] rounded-lg border-2 overflow-hidden bg-white transition-all cursor-pointer ${
+                  isSelected
+                    ? 'border-blue-600 ring-2 ring-blue-600/25'
+                    : 'border-slate-200 dark:border-slate-700 hover:border-slate-400'
+                }`}
+              >
+                {thumbSrc ? (
+                  <img
+                    src={thumbSrc}
+                    alt={`Page ${idx + 1}`}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center bg-slate-100">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400" />
+                  </div>
+                )}
+                <span
+                  className={`absolute bottom-1 right-1 px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded ${
+                    isSelected ? 'bg-blue-600 text-white' : 'bg-slate-900/75 text-white'
+                  }`}
+                >
+                  {idx + 1}
+                </span>
+              </button>
+            );
+          })}
 
-          <div className="space-y-1">
-            <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">
-              <span>Paper Brightness</span>
-              <span className="font-mono tabular-nums">{brightness > 0 ? `+${brightness}` : brightness}</span>
-            </div>
-            <input
-              type="range"
-              min={-20}
-              max={45}
-              step={2}
-              value={brightness}
-              onChange={(e) => setBrightness(Number(e.target.value))}
-              className="w-full accent-blue-600 cursor-pointer"
-            />
-          </div>
+          {pages.length < 30 && (
+            <button
+              type="button"
+              onClick={() => setCameraTarget({ kind: 'append' })}
+              className="shrink-0 w-14 aspect-[210/297] rounded-lg border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer"
+            >
+              <FilePlus2 className="w-4 h-4" />
+              <span className="text-[10px] font-semibold">Add</span>
+            </button>
+          )}
         </div>
+
+        {activePage && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <div className="space-y-1">
+              <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  Text Contrast (Page {activePageIndex + 1})
+                </span>
+                <span className="font-mono tabular-nums">{Math.round(activePage.contrast * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0.95}
+                max={1.85}
+                step={0.05}
+                value={activePage.contrast}
+                onChange={(e) => handleContrastChange(Number(e.target.value))}
+                className="w-full accent-blue-600 cursor-pointer"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">
+                <span>Paper Brightness</span>
+                <span className="font-mono tabular-nums">
+                  {activePage.brightness > 0 ? `+${activePage.brightness}` : activePage.brightness}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={-20}
+                max={45}
+                step={2}
+                value={activePage.brightness}
+                onChange={(e) => handleBrightnessChange(Number(e.target.value))}
+                className="w-full accent-blue-600 cursor-pointer"
+              />
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="lg:col-span-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
@@ -662,7 +1187,9 @@ export function DocumentStudio({
               Text & Formatting Before Export
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {extractingText ? 'Reading text in background...' : `${language} · Ready to export`}
+              {activePage?.extracting
+                ? `Reading Page ${activePageIndex + 1} text...`
+                : `${activePage?.language || 'Auto-detected'} · ${pages.length} ${pages.length === 1 ? 'page' : 'pages'} ready`}
             </p>
           </div>
 
@@ -741,10 +1268,10 @@ export function DocumentStudio({
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
             <label htmlFor="doc-text-editor" className="font-medium">
-              Extracted Text (Editable · Any Language)
+              Page {activePageIndex + 1} Text (Editable · Any Language)
             </label>
             <div className="flex items-center gap-2.5">
-              {extractedText.trim().length > 0 && (
+              {activePage && activePage.extractedText.trim().length > 0 && (
                 <button
                   type="button"
                   onClick={handleRegeneratePage}
@@ -755,7 +1282,7 @@ export function DocumentStudio({
                 </button>
               )}
               <span className="font-mono tabular-nums text-slate-400">
-                {extractedText.length.toLocaleString()} chars
+                {(activePage?.extractedText.length ?? 0).toLocaleString()} chars
               </span>
             </div>
           </div>
@@ -764,10 +1291,11 @@ export function DocumentStudio({
             dir="auto"
             rows={8}
             maxLength={25000}
-            value={extractedText}
+            value={activePage?.extractedText ?? ''}
             onChange={(e) => {
+              if (!activePage) return;
               const nextText = e.target.value;
-              setExtractedText(nextText);
+              updatePageById(activePage.id, (curr) => ({ ...curr, extractedText: nextText }));
               if (!titleEditedManually && title === 'Scanned Document') {
                 const foundName = extractNameFromText(nextText);
                 if (foundName) setTitle(foundName);
@@ -909,17 +1437,17 @@ export function DocumentStudio({
           <div className="grid grid-cols-2 gap-2.5">
             <button
               type="button"
-              disabled={!activeSheetImage || exporting}
+              disabled={pages.length === 0 || exporting}
               onClick={() => void handleDownloadPdf()}
               className="min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 transition-opacity inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Download className="w-4 h-4" />
-              <span>Export A4 PDF</span>
+              <span>Export A4 PDF{pages.length > 1 ? ` (${pages.length}p)` : ''}</span>
             </button>
 
             <button
               type="button"
-              disabled={!activeSheetImage || exporting}
+              disabled={pages.length === 0 || exporting}
               onClick={() => void handleSharePdf()}
               className="min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >

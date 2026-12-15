@@ -1,12 +1,12 @@
 # Security Specification: PressDesk Photostat & Scan Sync
 
 ## 1. Data Invariants
-1. **Strict Ownership**: A `UserProfile` at `/users/{userId}` and any `ScanJob` at `/users/{userId}/scans/{scanId}` can only be read, created, updated, or deleted by the authenticated, email-verified user whose `request.auth.uid == userId`.
-2. **Identity Integrity**: On creation, `uid` (for profiles) and `ownerId` (for scans) must strictly equal `request.auth.uid`. On update, `uid`, `ownerId`, `id`, and `createdAt` are immutable.
-3. **Parent Gate & Existence**: Creating a `ScanJob` under `/users/{userId}/scans/{scanId}` requires the parent `/users/{userId}` document to exist.
+1. **Strict Ownership**: A `UserProfile` at `/users/{userId}`, any `ScanJob` at `/users/{userId}/scans/{scanId}`, and any `ScanDocumentPage` at `/users/{userId}/scans/{scanId}/pages/{pageId}` can only be read, created, updated, or deleted by the authenticated, email-verified user whose `request.auth.uid == userId`.
+2. **Identity Integrity**: On creation, `uid` (for profiles) and `ownerId` (for scans and pages) must strictly equal `request.auth.uid`. On update, `uid`, `ownerId`, `id`, and `createdAt` are immutable.
+3. **Parent Gate & Existence**: Creating a `ScanJob` under `/users/{userId}/scans/{scanId}` requires `/users/{userId}` to exist. Creating or updating a `ScanDocumentPage` under `/users/{userId}/scans/{scanId}/pages/{pageId}` requires the parent `ScanJob` to exist and belong to `request.auth.uid`.
 4. **Temporal & Expiry Integrity**: `createdAt` and `updatedAt` must equal `request.time`. `expiresAtMs` must be bounded within 2 hours (7,260,000 ms including clock skew) of `request.time.toMillis()`, and immutable after creation.
-5. **Volumetric & Type Safety**: Every string field has strict `.size()` caps, IDs match `^[a-zA-Z0-9_-]+$`, `frontImageData` and `backImageData` are bounded below 350,000 chars each, and `keys().hasOnly(...)` / `affectedKeys().hasOnly(...)` reject all unknown shadow fields.
-6. **Terminal State Protection**: Once a `ScanJob` has `printStatus == 'printed'`, it cannot be mutated except by deletion.
+5. **Volumetric & Type Safety**: Every string field has strict `.size()` caps, IDs match `^[a-zA-Z0-9_-]+$`, `frontImageData`, `backImageData`, and page `imageData` are bounded below 350,000 chars each, `pageCount` is bounded `[1..30]` (`pageIndex` `[0..29]`), and `keys().hasOnly(...)` / `affectedKeys().hasOnly(...)` reject all unknown shadow fields.
+6. **Terminal State Protection**: Once a `ScanJob` has `printStatus == 'printed'`, neither the job nor its child pages can be mutated except by deletion.
 
 ## 2. The "Dirty Dozen" Payloads (Expected: PERMISSION_DENIED)
 1. **Unauthenticated Read/Write**: Reading or writing `/users/{uid}/scans/{scanId}` with `auth == null`.

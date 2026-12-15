@@ -119,7 +119,9 @@ async function startServer() {
       return;
     }
 
-    const side = (req.body as Record<string, unknown>).side === 'back' ? 'back' : 'front';
+    const reqRecord = req.body as Record<string, unknown>;
+    const side = reqRecord.side === 'back' ? 'back' : 'front';
+    const alreadyCropped = Boolean(reqRecord.alreadyCropped);
 
     try {
       const ai = getGeminiClient();
@@ -135,14 +137,17 @@ async function startServer() {
             },
             {
               text:
-                `Locate the ${side} side of the physical ID / NID card in this photograph (the user may have rotated their phone or camera to any orientation: 0°, 90°, 180°, or 270°). ` +
-                `Return normalized bounding box coordinates from 0 to 1000 (ymin, xmin, ymax, xmax) tightly wrapping the card edges without cutting off any text, photo, barcode, or MRZ. ` +
+                `Locate and verify the orientation of the ${side} side of this physical ID / NID card. ` +
+                (alreadyCropped
+                  ? 'This image is ALREADY tightly cropped horizontally to the card rectangle. Determine ONLY whether it is right-side-up (0) or upside-down (180)! Never output 90 or 270. '
+                  : 'The user may have rotated their phone or camera to any angle (0°, 90°, 180°, or 270°). Return normalized bounding box coordinates from 0 to 1000 (ymin, xmin, ymax, xmax) tightly wrapping the card edges without cutting off any text, photo, barcode, or MRZ. ') +
                 `${
                   side === 'front'
-                    ? 'Inspect the cardholder portrait photo (head MUST be at the top, shoulders at the bottom), government header/emblem (at the top), and text lines reading left-to-right.'
-                    : 'Inspect the back-side address/instructions/signature/blood-group text lines (MUST read upright left-to-right, NOT upside-down) and barcode/QR/MRZ (typically at the bottom).'
+                    ? 'Inspect the cardholder portrait photo (head/hair MUST be at the TOP and chin/shoulders below), national header/emblem (at the TOP), and text lines (MUST read upright left-to-right, NOT upside-down).'
+                    : 'Inspect the back-side address/instructions/signature/blood-group text lines (MUST read upright left-to-right, NOT upside-down) and barcode/QR/MRZ (usually at the bottom).'
                 } ` +
-                `Determine orientationDegrees: the EXACT clockwise rotation (0, 90, 180, or 270) needed to turn THIS image upright right-side-up (0 = already upright, 90 = rotated 90° CCW so turn 90° CW, 180 = upside-down, 270 = rotated 90° CW so turn 270° CW). Double-check 0 vs 180 carefully by reading the text direction. ` +
+                `First write layoutObservation describing where the text top/bottom, header, portrait head (or barcode) currently appear in THIS image and whether the text is right-side-up or upside-down. ` +
+                `Then set orientationDegrees: the exact clockwise degrees (${alreadyCropped ? '0 or 180 ONLY' : '0, 90, 180, or 270'}) needed to rotate THIS image upright so it is NOT upside-down (0 = already upright, 180 = upside-down). ` +
                 `Also return fine rotationDegrees (-15 to 15), a brief 1-sentence clarity note, and ` +
                 `if a Name field (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. in any language — NOT father/mother/guardian name) is visible, extract that person's exact name into detectedName (or empty string if none).`,
             },
@@ -154,16 +159,17 @@ async function startServer() {
           responseSchema: {
             type: Type.OBJECT,
             properties: {
+              layoutObservation: { type: Type.STRING, description: 'Observation of where portrait head, card header, barcode, and text baselines sit right now' },
               ymin: { type: Type.INTEGER, description: 'Top edge 0-1000' },
               xmin: { type: Type.INTEGER, description: 'Left edge 0-1000' },
               ymax: { type: Type.INTEGER, description: 'Bottom edge 0-1000' },
               xmax: { type: Type.INTEGER, description: 'Right edge 0-1000' },
-              orientationDegrees: { type: Type.INTEGER, description: '0, 90, 180, or 270 clockwise degrees to read upright horizontally' },
+              orientationDegrees: { type: Type.INTEGER, description: 'Clockwise rotation needed (0, 90, 180, or 270) so text and face are upright' },
               rotationDegrees: { type: Type.NUMBER, description: 'Small fine rotation angle -15 to 15' },
               qualityNote: { type: Type.STRING, description: 'Short clarity assessment' },
               detectedName: { type: Type.STRING, description: 'Cardholder name found in Name field in any language, or empty string' },
             },
-            required: ['ymin', 'xmin', 'ymax', 'xmax', 'orientationDegrees', 'rotationDegrees', 'qualityNote', 'detectedName'],
+            required: ['layoutObservation', 'ymin', 'xmin', 'ymax', 'xmax', 'orientationDegrees', 'rotationDegrees', 'qualityNote', 'detectedName'],
           },
         },
       });
@@ -184,7 +190,15 @@ async function startServer() {
       const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 940)));
       const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 940)));
       const rawOrient = Number(parsed.orientationDegrees ?? 0);
-      const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+      const orientationDegrees = (
+        alreadyCropped
+          ? rawOrient === 180
+            ? 180
+            : 0
+          : [0, 90, 180, 270].includes(rawOrient)
+            ? rawOrient
+            : 0
+      ) as 0 | 90 | 180 | 270;
       const detectedName = typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '';
 
       res.json({

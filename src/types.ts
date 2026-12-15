@@ -40,8 +40,20 @@ export interface ScanJob {
   textAlign: TextAlignMode;
   frontImageData: string;
   backImageData: string;
+  pageCount?: number;
   printStatus: PrintStatus;
   expiresAtMs: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ScanDocumentPage {
+  id: string;
+  ownerId: string;
+  pageIndex: number;
+  imageData: string;
+  extractedText: string;
+  language: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

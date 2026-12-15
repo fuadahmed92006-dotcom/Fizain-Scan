@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Download, Edit3, Loader2, Printer, Share2, Trash2 } from 'lucide-react';
 import type { ScanJob } from '../types';
-import { deleteScanJob, markScanAsPrinted } from '../lib/firebase';
+import { deleteScanJob, getScanDocumentPages, markScanAsPrinted } from '../lib/firebase';
 import { generateDocumentA4Pdf, generateNidA4Pdf, generatePassportA4Pdf } from '../lib/pdfGenerator';
 
 interface SyncQueuePanelProps {
@@ -62,6 +62,24 @@ export function SyncQueuePanel({
         passportImageData: job.backImageData,
         copies: job.copies || 8,
       });
+    }
+    if ((job.pageCount ?? 1) > 1) {
+      const syncedPages = await getScanDocumentPages(uid, job.id);
+      if (syncedPages.length > 0) {
+        return generateDocumentA4Pdf({
+          title: job.title,
+          pages: syncedPages.map((p) => ({
+            imageData: p.imageData,
+            extractedText: p.extractedText,
+          })),
+          exportMode: job.exportMode,
+          fontSize: job.fontSize,
+          lineHeight: job.lineHeight,
+          textAlign: job.textAlign,
+          colorMode: job.colorMode,
+          pickupCode: job.pickupCode,
+        });
+      }
     }
     return generateDocumentA4Pdf({
       title: job.title,
@@ -248,7 +266,9 @@ export function SyncQueuePanel({
                         ? 'NID Front & Back'
                         : job.language.startsWith('Passport')
                           ? 'Passport Photo (1.77×2.17 in)'
-                          : 'A4 Document'}
+                          : (job.pageCount ?? 1) > 1
+                            ? `A4 Document · ${job.pageCount} pages`
+                            : 'A4 Document'}
                     </span>
                     <span aria-hidden="true">·</span>
                     <span>{job.colorMode === 'bw' ? 'Black & White' : 'Color'}</span>

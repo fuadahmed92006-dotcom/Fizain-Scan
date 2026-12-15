@@ -5,23 +5,51 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   getDocFromServer,
   getFirestore,
+  initializeFirestore,
   limit,
   onSnapshot,
   orderBy,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
+  writeBatch,
+  type Firestore,
   type Unsubscribe,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import type { ColorMode, ScanJob, UserProfile } from '../types';
+import type { ColorMode, ScanDocumentPage, ScanJob, UserProfile } from '../types';
+import {
+  cacheScanPagesLocally,
+  cacheScansLocally,
+  loadCachedScanPagesLocally,
+  removeCachedScanLocally,
+  removePendingSyncEntry,
+} from './localDraftStore';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+function createPersistentDb(): Firestore {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+}
+export const db = createPersistentDb();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -165,6 +193,7 @@ export function subscribeUserScans(
         }
         active.push(data);
       }
+      void cacheScansLocally(uid, active);
       onData(active);
     },
     (error) => {
@@ -196,6 +225,7 @@ export async function createScanJob(job: Omit<ScanJob, 'createdAt' | 'updatedAt'
     textAlign: job.textAlign,
     frontImageData: job.frontImageData.slice(0, 350000),
     backImageData: (job.backImageData || '').slice(0, 350000),
+    pageCount: Math.max(1, Math.min(30, Math.round(job.pageCount ?? 1))),
     printStatus: 'ready' as const,
     expiresAtMs: Math.round(job.expiresAtMs),
     createdAt: serverTimestamp(),
@@ -215,7 +245,17 @@ export async function updateScanJobFields(
   patch: Partial<
     Pick<
       ScanJob,
-      'title' | 'colorMode' | 'copies' | 'language' | 'extractedText' | 'exportMode' | 'fontSize' | 'lineHeight' | 'textAlign'
+      | 'title'
+      | 'colorMode'
+      | 'copies'
+      | 'language'
+      | 'extractedText'
+      | 'exportMode'
+      | 'fontSize'
+      | 'lineHeight'
+      | 'textAlign'
+      | 'frontImageData'
+      | 'pageCount'
     >
   >
 ): Promise<void> {
@@ -232,11 +272,82 @@ export async function updateScanJobFields(
   if (typeof patch.fontSize === 'number') cleanPatch.fontSize = Math.max(8, Math.min(24, patch.fontSize));
   if (typeof patch.lineHeight === 'number') cleanPatch.lineHeight = Math.max(1.0, Math.min(2.5, patch.lineHeight));
   if (patch.textAlign) cleanPatch.textAlign = patch.textAlign;
+  if (typeof patch.frontImageData === 'string') cleanPatch.frontImageData = patch.frontImageData.slice(0, 350000);
+  if (typeof patch.pageCount === 'number') {
+    cleanPatch.pageCount = Math.max(1, Math.min(30, Math.round(patch.pageCount)));
+  }
 
   try {
     await updateDoc(doc(db, `users/${uid}/scans`, scanId), cleanPatch);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function getScanDocumentPages(uid: string, scanId: string): Promise<ScanDocumentPage[]> {
+  const path = `users/${uid}/scans/${scanId}/pages`;
+  try {
+    const q = query(collection(db, path), where('ownerId', '==', uid), limit(30));
+    const snap = await getDocs(q);
+    const items = snap.docs.map((d) => d.data() as ScanDocumentPage);
+    items.sort((a, b) => a.pageIndex - b.pageIndex);
+    if (items.length > 0) {
+      void cacheScanPagesLocally(uid, scanId, items);
+    }
+    return items;
+  } catch (error) {
+    const cached = await loadCachedScanPagesLocally(uid, scanId);
+    if (cached && cached.length > 0) {
+      return cached;
+    }
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveScanDocumentPages(
+  uid: string,
+  scanId: string,
+  pages: Array<{
+    imageData: string;
+    extractedText: string;
+    language: string;
+  }>
+): Promise<void> {
+  const path = `users/${uid}/scans/${scanId}/pages`;
+  try {
+    const existingSnap = await getDocs(query(collection(db, path), where('ownerId', '==', uid), limit(50)));
+    if (!existingSnap.empty) {
+      const deleteBatch = writeBatch(db);
+      for (const existingDoc of existingSnap.docs) {
+        deleteBatch.delete(existingDoc.ref);
+      }
+      await deleteBatch.commit();
+    }
+
+    if (pages.length <= 1) {
+      return;
+    }
+
+    const bounded = pages.slice(0, 30);
+    const writeB = writeBatch(db);
+    for (let i = 0; i < bounded.length; i++) {
+      const p = bounded[i];
+      const pageId = `page_${i + 1}_${Date.now().toString(36)}`;
+      const ref = doc(db, path, pageId);
+      writeB.set(ref, {
+        id: pageId,
+        ownerId: uid,
+        pageIndex: i,
+        imageData: p.imageData.slice(0, 350000),
+        extractedText: (p.extractedText || '').slice(0, 25000),
+        language: (p.language || 'Auto-detected').slice(0, 60),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await writeB.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
@@ -254,7 +365,18 @@ export async function markScanAsPrinted(uid: string, scanId: string): Promise<vo
 
 export async function deleteScanJob(uid: string, scanId: string): Promise<void> {
   const path = `users/${uid}/scans/${scanId}`;
+  const pagesPath = `${path}/pages`;
+  await removeCachedScanLocally(uid, scanId);
+  await removePendingSyncEntry(uid, scanId);
   try {
+    const pagesSnap = await getDocs(query(collection(db, pagesPath), where('ownerId', '==', uid), limit(50)));
+    if (!pagesSnap.empty) {
+      const batch = writeBatch(db);
+      for (const pDoc of pagesSnap.docs) {
+        batch.delete(pDoc.ref);
+      }
+      await batch.commit();
+    }
     await deleteDoc(doc(db, `users/${uid}/scans`, scanId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);

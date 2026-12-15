@@ -50,6 +50,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   }
 
   const side = body.side === 'back' ? 'back' : 'front';
+  const alreadyCropped = Boolean(body.alreadyCropped);
 
   const geminiRes = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${encodeURIComponent(apiKey)}`,
@@ -63,11 +64,15 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  `Locate the ${side} side of the physical ID / NID card in this photograph (user may rotate phone to any side: 0°, 90°, 180°, 270°). ${
+                  `Locate and verify the orientation of the ${side} side of this physical ID / NID card. ` +
+                  (alreadyCropped
+                    ? 'This image is ALREADY cropped horizontally to the card. Determine ONLY whether it is right-side-up (0) or upside-down (180). Never output 90 or 270. '
+                    : 'The user may rotate phone to 0°, 90°, 180°, or 270°. ') +
+                  `${
                     side === 'front'
-                      ? 'Inspect the cardholder portrait photo (head at top), national emblem/header, and text direction.'
-                      : 'Inspect the back-side text lines (must read upright left-to-right, not upside-down), signature, and barcode/QR (usually at bottom).'
-                  } Determine orientationDegrees: exact clockwise rotation (0, 90, 180, or 270) needed to turn THIS image upright right-side-up (0 = already upright, 90 = turn 90° CW, 180 = upside-down, 270 = turn 270° CW). Double-check 0 vs 180 carefully. Return JSON with normalized coordinates 0-1000: ymin, xmin, ymax, xmax, orientationDegrees, rotationDegrees (-15 to 15), qualityNote, and detectedName (person name found in any Name/নাম/الاسم/नाम/Nombre/Nom field in any language, excluding father/mother/guardian names, or empty string if none).`,
+                      ? 'Inspect the cardholder portrait photo (head/hair MUST be at top, chin below), header/emblem (at top), and text direction.'
+                      : 'Inspect the back-side text lines (must read upright left-to-right, NOT upside-down), signature, and barcode/QR.'
+                  } First observe layoutObservation (where top header/portrait head and text orientation are right now), then set orientationDegrees (${alreadyCropped ? '0 or 180 ONLY' : '0, 90, 180, or 270'}) to turn THIS image upright. Return JSON: layoutObservation, ymin, xmin, ymax, xmax, orientationDegrees, rotationDegrees (-15 to 15), qualityNote, detectedName.`,
               },
             ],
           },
@@ -95,7 +100,15 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 940)));
   const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 940)));
   const rawOrient = Number(parsed.orientationDegrees ?? 0);
-  const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+  const orientationDegrees = (
+    alreadyCropped
+      ? rawOrient === 180
+        ? 180
+        : 0
+      : [0, 90, 180, 270].includes(rawOrient)
+        ? rawOrient
+        : 0
+  ) as 0 | 90 | 180 | 270;
   const detectedName = typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '';
 
   return jsonResponse({

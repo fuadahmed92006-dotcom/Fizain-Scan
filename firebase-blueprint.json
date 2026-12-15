@@ -141,6 +141,10 @@
           "maxLength": 350000,
           "description": "Compressed enhanced JPEG data URL for NID back side or empty string."
         },
+        "pageCount": {
+          "type": "integer",
+          "description": "Total scanned pages in this job (1 to 30)."
+        },
         "printStatus": {
           "type": "string",
           "enum": ["ready", "printed"],
@@ -183,6 +187,67 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ScanDocumentPage": {
+      "title": "ScanDocumentPage",
+      "description": "Individual page image and extracted text belonging to a multi-page ScanJob.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Page identifier."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "pageIndex": {
+          "type": "integer",
+          "description": "Zero-based page order index (0 to 29)."
+        },
+        "imageData": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 350000,
+          "description": "Compressed enhanced JPEG data URL for this page."
+        },
+        "extractedText": {
+          "type": "string",
+          "maxLength": 25000,
+          "description": "Verbatim extracted and user-edited text for this page."
+        },
+        "language": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Detected language of this page."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "pageIndex",
+        "imageData",
+        "extractedText",
+        "language",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -197,6 +262,12 @@
         "$ref": "#/entities/ScanJob"
       },
       "description": "User's cross-device synced NID and Document A4 scans with 2-hour expiration."
+    },
+    "/users/{userId}/scans/{scanId}/pages/{pageId}": {
+      "schema": {
+        "$ref": "#/entities/ScanDocumentPage"
+      },
+      "description": "Individual pages of a multi-page scanned A4 document."
     }
   }
 }

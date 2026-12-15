@@ -120,4 +120,21 @@ export const DIRTY_DOZEN_TESTS: SecurityTestCase[] = [
     payload: { printStatus: 'ready', title: 'Tampered' },
     expected: 'PERMISSION_DENIED',
   },
+  {
+    name: '13. Cross-user multi-page document page read',
+    path: '/users/userB/scans/scan_1/pages/page_1',
+    operation: 'get',
+    authUid: 'userA',
+    emailVerified: true,
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '14. Page index out of bounds (>= 30)',
+    path: '/users/userA/scans/scan_1/pages/page_31',
+    operation: 'create',
+    authUid: 'userA',
+    emailVerified: true,
+    payload: { id: 'page_31', ownerId: 'userA', pageIndex: 30, imageData: 'data:image/jpeg;base64,a' },
+    expected: 'PERMISSION_DENIED',
+  },
 ];

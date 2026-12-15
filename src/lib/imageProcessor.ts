@@ -381,7 +381,7 @@ export async function processAndEnhanceScan(
     const autoTurn90 =
       options.scanType === 'nid' &&
       cropH > cropW * 1.12 &&
-      (!options.disableAutoTurn || extraRot === 0 || extraRot === 180)
+      !options.disableAutoTurn
         ? 90
         : 0;
     const totalDeg = (options.rotationDegrees ?? 0) + autoTurn90 + extraRot;

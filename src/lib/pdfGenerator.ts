@@ -9,6 +9,7 @@ export interface NidPdfOptions {
   backImageData: string;
   colorMode: ColorMode;
   pickupCode: string;
+  pageOrientation?: 'portrait' | 'landscape';
 }
 
 export interface PassportPdfOptions {
@@ -17,10 +18,17 @@ export interface PassportPdfOptions {
   copies: number;
 }
 
-export interface DocumentPdfOptions {
-  title: string;
+export interface DocumentPdfPageInput {
   imageData: string;
   extractedText: string;
+  exportMode?: ExportMode;
+}
+
+export interface DocumentPdfOptions {
+  title: string;
+  imageData?: string;
+  extractedText?: string;
+  pages?: DocumentPdfPageInput[];
   exportMode: ExportMode;
   fontSize: number;
   lineHeight: number;
@@ -51,26 +59,37 @@ function sanitizeFilename(name: string): string {
  * on pure white A4 paper with zero extra labels or text.
  */
 export async function generateNidA4Pdf(opts: NidPdfOptions): Promise<GeneratedPdfResult> {
-  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-  const pageW = 210;
-  const pageH = 297;
+  const orientation = opts.pageOrientation === 'landscape' ? 'landscape' : 'portrait';
+  const doc = new jsPDF({ orientation, unit: 'mm', format: 'a4' });
+  const pageW = orientation === 'landscape' ? 297 : 210;
+  const pageH = orientation === 'landscape' ? 210 : 297;
 
   doc.setFillColor(255, 255, 255);
   doc.rect(0, 0, pageW, pageH, 'F');
 
-  // Balanced, crisp equal size for both Front and Back (90mm x 56.75mm, exact 1.586:1 ISO ID-1)
-  // Stacked vertically (Front then Back) with generous margins on A4 paper.
-  const cardW = 90;
-  const cardH = 56.75;
-  const gapMm = 14;
-  const totalH = cardH * 2 + gapMm;
+  // Exact standard ISO ID-1 NID size (86mm x 54.22mm, 1.586:1), centered in the middle of A4
+  const cardW = 86;
+  const cardH = 54.22;
 
-  const cardX = (pageW - cardW) / 2;
-  const frontY = (pageH - totalH) / 2 - 14;
-  const backY = frontY + cardH + gapMm;
+  if (orientation === 'landscape') {
+    const gapMm = 14;
+    const totalW = cardW * 2 + gapMm;
+    const frontX = (pageW - totalW) / 2;
+    const backX = frontX + cardW + gapMm;
+    const cardY = (pageH - cardH) / 2;
 
-  doc.addImage(opts.frontImageData, 'JPEG', cardX, frontY, cardW, cardH);
-  doc.addImage(opts.backImageData, 'JPEG', cardX, backY, cardW, cardH);
+    doc.addImage(opts.frontImageData, 'JPEG', frontX, cardY, cardW, cardH);
+    doc.addImage(opts.backImageData, 'JPEG', backX, cardY, cardW, cardH);
+  } else {
+    const gapMm = 12;
+    const totalH = cardH * 2 + gapMm;
+    const cardX = (pageW - cardW) / 2;
+    const frontY = (pageH - totalH) / 2;
+    const backY = frontY + cardH + gapMm;
+
+    doc.addImage(opts.frontImageData, 'JPEG', cardX, frontY, cardW, cardH);
+    doc.addImage(opts.backImageData, 'JPEG', cardX, backY, cardW, cardH);
+  }
 
   const blob = doc.output('blob');
   const dataUri = doc.output('datauristring');
@@ -205,13 +224,14 @@ export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<G
   const pageH = 297;
   let pageCount = 0;
 
-  const addScannedPage = async () => {
+  const addScannedPage = async (imgData: string) => {
+    if (!imgData) return;
     if (pageCount > 0) doc.addPage('a4', 'portrait');
     pageCount += 1;
     doc.setFillColor(255, 255, 255);
     doc.rect(0, 0, pageW, pageH, 'F');
 
-    const img = await loadImageElement(opts.imageData);
+    const img = await loadImageElement(imgData);
     const ratio = (img.naturalWidth || 1000) / (img.naturalHeight || 1414);
     const maxW = pageW - 14;
     const maxH = pageH - 14;
@@ -223,12 +243,12 @@ export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<G
     }
     const x = (pageW - drawW) / 2;
     const y = (pageH - drawH) / 2;
-    doc.addImage(opts.imageData, 'JPEG', x, y, drawW, drawH);
+    doc.addImage(imgData, 'JPEG', x, y, drawW, drawH);
   };
 
-  const addTextPages = () => {
+  const addTextPages = (text: string) => {
     const renderedPages = renderMultilingualTextToA4Canvases(
-      opts.extractedText,
+      text,
       opts.fontSize,
       opts.lineHeight,
       opts.textAlign
@@ -240,13 +260,32 @@ export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<G
     }
   };
 
-  if (opts.exportMode === 'image') {
-    await addScannedPage();
-  } else if (opts.exportMode === 'text') {
-    addTextPages();
-  } else {
-    await addScannedPage();
-    addTextPages();
+  const pageInputs: DocumentPdfPageInput[] =
+    opts.pages && opts.pages.length > 0
+      ? opts.pages
+      : [
+          {
+            imageData: opts.imageData || '',
+            extractedText: opts.extractedText || '',
+            exportMode: opts.exportMode,
+          },
+        ];
+
+  for (const page of pageInputs) {
+    const requestedMode = page.exportMode ?? opts.exportMode;
+    const effectiveMode: ExportMode =
+      requestedMode !== 'image' && !page.extractedText.trim() && page.imageData ? 'image' : requestedMode;
+
+    if (effectiveMode === 'image') {
+      await addScannedPage(page.imageData);
+    } else if (effectiveMode === 'text') {
+      addTextPages(page.extractedText);
+    } else {
+      await addScannedPage(page.imageData);
+      if (page.extractedText.trim()) {
+        addTextPages(page.extractedText);
+      }
+    }
   }
 
   const blob = doc.output('blob');
