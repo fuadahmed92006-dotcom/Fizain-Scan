@@ -66,8 +66,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                   mode === 'passport'
                     ? 'Analyze this live camera frame looking for a person portrait or passport-style photo. Return JSON with: objectType (e.g. "Portrait Centered", "Head & Shoulders", "No Face Detected"), isDocument (boolean), liveText (empty string), detectedName (empty string), corners (4 objects {x, y} in 0..1000 framing a tight 1.77:2.17 portrait around head & upper shoulders, or []).'
                     : `Analyze this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in any orientation' : 'looking for a document or white sheet'}). ` +
-                      `Return JSON with: objectType (recognized object label), isDocument (boolean), liveText (verbatim visible text in original language), ` +
-                      `detectedName (name from any Name field or empty string), corners (array of 4 objects {x, y} in 0..1000 tracing [Top-Left, Top-Right, Bottom-Right, Bottom-Left] outer edges even if skewed/tilted, or empty array [] if none).`,
+                      `Return JSON with: objectType (recognized object label or "No Document"), isDocument (true ONLY if an actual physical card or paper sheet is clearly visible), liveText (verbatim visible text in original language), ` +
+                      `detectedName (name from any Name field or empty string), corners (array of 4 objects {x, y} in 0..1000 tracing tight inner paper/card edges [Top-Left, Top-Right, Bottom-Right, Bottom-Left] EXCLUDING any clear plastic pouch/sleeve or desk shadow, or [] if none).`,
               },
             ],
           },

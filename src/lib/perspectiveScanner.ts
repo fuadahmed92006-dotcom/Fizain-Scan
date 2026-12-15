@@ -202,9 +202,49 @@ function morphClose(mask: Uint8Array, w: number, h: number, passes = 2): Uint8Ar
   return curr;
 }
 
+function fillInteriorHoles(mask: Uint8Array, w: number, h: number): Uint8Array {
+  const n = w * h;
+  const outside = new Uint8Array(n);
+  const q = new Int32Array(n);
+  let head = 0;
+  let tail = 0;
+
+  const tryPush = (idx: number) => {
+    if (!mask[idx] && !outside[idx]) {
+      outside[idx] = 1;
+      q[tail++] = idx;
+    }
+  };
+
+  for (let x = 0; x < w; x++) {
+    tryPush(x);
+    tryPush((h - 1) * w + x);
+  }
+  for (let y = 1; y < h - 1; y++) {
+    tryPush(y * w);
+    tryPush(y * w + (w - 1));
+  }
+
+  while (head < tail) {
+    const curr = q[head++];
+    const cx = curr % w;
+    const cy = (curr - cx) / w;
+    if (cx > 0) tryPush(curr - 1);
+    if (cx < w - 1) tryPush(curr + 1);
+    if (cy > 0) tryPush(curr - w);
+    if (cy < h - 1) tryPush(curr + w);
+  }
+
+  const filled = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    filled[i] = outside[i] ? 0 : 1;
+  }
+  return filled;
+}
+
 function extractQuadFromBinaryMask(mask: Uint8Array, w: number, h: number): QuadPoints | null {
   const n = w * h;
-  const closed = morphClose(mask, w, h, 2);
+  const closed = fillInteriorHoles(morphClose(mask, w, h, 2), w, h);
 
   const visited = new Uint8Array(n);
   const queue = new Int32Array(n);
@@ -562,13 +602,11 @@ export function warpPerspectiveToCanvas(
       const w11 = wx * wy;
 
       const outIdx = (y * outW + x) * 4;
-      dst[outIdx] = Math.round(srcData[i00] * w00 + srcData[i10] * w10 + srcData[i01] * w01 + srcData[i11] * w11);
-      dst[outIdx + 1] = Math.round(
-        srcData[i00 + 1] * w00 + srcData[i10 + 1] * w10 + srcData[i01 + 1] * w01 + srcData[i11 + 1] * w11
-      );
-      dst[outIdx + 2] = Math.round(
-        srcData[i00 + 2] * w00 + srcData[i10 + 2] * w10 + srcData[i01 + 2] * w01 + srcData[i11 + 2] * w11
-      );
+      dst[outIdx] = (srcData[i00] * w00 + srcData[i10] * w10 + srcData[i01] * w01 + srcData[i11] * w11 + 0.5) | 0;
+      dst[outIdx + 1] =
+        (srcData[i00 + 1] * w00 + srcData[i10 + 1] * w10 + srcData[i01 + 1] * w01 + srcData[i11 + 1] * w11 + 0.5) | 0;
+      dst[outIdx + 2] =
+        (srcData[i00 + 2] * w00 + srcData[i10 + 2] * w10 + srcData[i01 + 2] * w01 + srcData[i11 + 2] * w11 + 0.5) | 0;
       dst[outIdx + 3] = 255;
     }
   }

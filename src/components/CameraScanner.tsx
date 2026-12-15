@@ -312,15 +312,22 @@ export function CameraScanner({
       setCapturing(true);
 
       try {
-        const track = streamRef.current?.getVideoTracks()[0];
+        const vW = video.videoWidth || 1080;
+        const vH = video.videoHeight || 1920;
+        const videoIsLandscape = vW >= vH;
         let capturedUrl: string | null = null;
-        let photoW = video.videoWidth || 1080;
-        let photoH = video.videoHeight || 1920;
+        let photoW = vW;
+        let photoH = vH;
+
+        // If the live video stream is already HD/4K (>=1280px), grab the frame directly (~20ms)
+        // so shutter capture is immediate and guaranteed to share exact orientation with liveQuad.
+        const streamIsHighRes = Math.max(vW, vH) >= 1280;
 
         const ImageCaptureCtor = (window as unknown as { ImageCapture?: new (t: MediaStreamTrack) => ImageCaptureLike })
           .ImageCapture;
+        const track = streamRef.current?.getVideoTracks()[0];
 
-        if (track && ImageCaptureCtor) {
+        if (!streamIsHighRes && track && ImageCaptureCtor) {
           try {
             const ic = new ImageCaptureCtor(track);
             let photoSettings: { imageWidth?: number; imageHeight?: number } | undefined;
@@ -333,22 +340,28 @@ export function CameraScanner({
                 };
               }
             }
-            const blob = await ic.takePhoto(photoSettings);
-            const url = await blobToDataUrl(blob);
-            const decoded = await loadImageElement(url);
-            photoW = decoded.naturalWidth || photoW;
-            photoH = decoded.naturalHeight || photoH;
-            capturedUrl = url;
+            const blob = await Promise.race<Blob | null>([
+              ic.takePhoto(photoSettings),
+              new Promise<null>((r) => window.setTimeout(() => r(null), 1200)),
+            ]);
+            if (blob) {
+              const url = await blobToDataUrl(blob);
+              const decoded = await loadImageElement(url);
+              const dw = decoded.naturalWidth || photoW;
+              const dh = decoded.naturalHeight || photoH;
+              // Reject takePhoto blobs whose orientation disagrees with the live video stream
+              if ((dw >= dh) === videoIsLandscape) {
+                photoW = dw;
+                photoH = dh;
+                capturedUrl = url;
+              }
+            }
           } catch {
             capturedUrl = null;
           }
         }
 
         if (!capturedUrl) {
-          const vW = video.videoWidth || 1080;
-          const vH = video.videoHeight || 1920;
-          photoW = vW;
-          photoH = vH;
           const canvas = document.createElement('canvas');
           canvas.width = vW;
           canvas.height = vH;
@@ -356,6 +369,8 @@ export function CameraScanner({
           if (!ctx) return;
           ctx.drawImage(video, 0, 0, vW, vH);
           capturedUrl = canvas.toDataURL('image/jpeg', 0.96);
+          photoW = vW;
+          photoH = vH;
         }
 
         const effectiveViewportQuad =
@@ -383,7 +398,7 @@ export function CameraScanner({
     ]
   );
 
-  // 1) Dynamic-aspect local white-corner detector + Gemini corner fusion (~10 fps)
+  // 1) Dynamic-aspect fast white-corner detector + Gemini corner fusion (~18 fps)
   // For Passport mode, keeps exact 1.77 × 2.17 in live perspective studio frame
   useEffect(() => {
     if (!cameraActive || disabled) return;
@@ -395,7 +410,7 @@ export function CameraScanner({
         setAlignState('aligning');
       };
       updatePassportFrame();
-      const timer = window.setInterval(updatePassportFrame, 250);
+      const timer = window.setInterval(updatePassportFrame, 120);
       return () => window.clearInterval(timer);
     }
 
@@ -409,9 +424,9 @@ export function CameraScanner({
       if (!video || !video.videoWidth || !video.videoHeight) return;
 
       const { sx, sy, sw, sh, cw, ch } = getVisibleSourceRegion(video.videoWidth, video.videoHeight);
-      const maxProbe = 220;
-      const pw = cw >= ch ? maxProbe : Math.max(120, Math.round((cw / ch) * maxProbe));
-      const ph = ch >= cw ? maxProbe : Math.max(120, Math.round((ch / cw) * maxProbe));
+      const maxProbe = 200;
+      const pw = cw >= ch ? maxProbe : Math.max(112, Math.round((cw / ch) * maxProbe));
+      const ph = ch >= cw ? maxProbe : Math.max(112, Math.round((ch / cw) * maxProbe));
       if (probeCanvas.width !== pw || probeCanvas.height !== ph) {
         probeCanvas.width = pw;
         probeCanvas.height = ph;
@@ -422,14 +437,14 @@ export function CameraScanner({
 
       const localQuad = detectDocumentQuad(rgba, pw, ph);
       const freshAi =
-        aiCornersRef.current && Date.now() - aiCornersRef.current.at < 4500
+        aiCornersRef.current && Date.now() - aiCornersRef.current.at < 3500
           ? aiCornersRef.current.quad
           : null;
 
       let detected: QuadPoints | null = null;
       if (localQuad && freshAi) {
-        // Blend fast local white corners with Gemini semantic corners
-        detected = lerpQuad(localQuad, freshAi, 0.25);
+        const diverge = maxCornerMove(localQuad, freshAi);
+        detected = lerpQuad(localQuad, freshAi, diverge > 0.16 ? 0.45 : 0.25);
       } else {
         detected = localQuad ?? freshAi;
       }
@@ -437,7 +452,7 @@ export function CameraScanner({
       if (detected) {
         missedFramesRef.current = 0;
         const smoothed = smoothQuadRef.current
-          ? lerpQuad(smoothQuadRef.current, detected, 0.44)
+          ? lerpQuad(smoothQuadRef.current, detected, 0.62)
           : detected;
         smoothQuadRef.current = smoothed;
         setLiveQuad(smoothed);
@@ -447,12 +462,13 @@ export function CameraScanner({
           const move = prevStable ? maxCornerMove(prevStable, smoothed) : 1;
           lastStableQuadRef.current = smoothed;
 
-          if (move < 0.025) {
+          const requiredTicks = localQuad && freshAi ? 2 : 3;
+          if (move < 0.036) {
             stableTicksRef.current += 1;
-            if (stableTicksRef.current >= 7) {
+            if (stableTicksRef.current >= requiredTicks) {
               setAlignState('locked');
               void captureHighResPhoto(smoothed);
-            } else if (stableTicksRef.current >= 2) {
+            } else {
               setAlignState('aligning');
             }
           } else {
@@ -464,8 +480,7 @@ export function CameraScanner({
         }
       } else {
         missedFramesRef.current += 1;
-        // Keep polygon steady across brief 5-frame motion/focus dips instead of flickering
-        if (missedFramesRef.current > 5) {
+        if (missedFramesRef.current > 4) {
           smoothQuadRef.current = null;
           lastStableQuadRef.current = null;
           stableTicksRef.current = 0;
@@ -473,7 +488,7 @@ export function CameraScanner({
           setAlignState('searching');
         }
       }
-    }, 95);
+    }, 55);
 
     return () => window.clearInterval(timer);
   }, [
@@ -486,7 +501,7 @@ export function CameraScanner({
     mode,
   ]);
 
-  // 2) Continuous sequential Gemini Live Scan loop (recognizes objects, white corners & live texts)
+  // 2) Fast sequential Gemini Live Scan loop (recognizes objects, tight paper/card corners & live texts)
   useEffect(() => {
     if (!cameraActive || disabled || !getAuthToken) {
       setGeminiState(getAuthToken ? 'scanning' : 'off');
@@ -499,13 +514,12 @@ export function CameraScanner({
     if (!vCtx) return;
 
     const runSequentialVision = async () => {
-      // Wait briefly for first video frame
-      await new Promise((r) => window.setTimeout(r, 400));
+      await new Promise((r) => window.setTimeout(r, 180));
 
       while (!cancelled && !capturedLockRef.current) {
         const video = videoRef.current;
         if (!video || !video.videoWidth || !video.videoHeight) {
-          await new Promise((r) => window.setTimeout(r, 350));
+          await new Promise((r) => window.setTimeout(r, 200));
           continue;
         }
 
@@ -517,19 +531,19 @@ export function CameraScanner({
 
         try {
           const { sx, sy, sw, sh, cw, ch } = getVisibleSourceRegion(video.videoWidth, video.videoHeight);
-          const maxVis = 768;
-          const vwOut = cw >= ch ? maxVis : Math.max(360, Math.round((cw / ch) * maxVis));
-          const vhOut = ch >= cw ? maxVis : Math.max(360, Math.round((ch / cw) * maxVis));
+          const maxVis = 512;
+          const vwOut = cw >= ch ? maxVis : Math.max(288, Math.round((cw / ch) * maxVis));
+          const vhOut = ch >= cw ? maxVis : Math.max(288, Math.round((ch / cw) * maxVis));
           if (visionCanvas.width !== vwOut || visionCanvas.height !== vhOut) {
             visionCanvas.width = vwOut;
             visionCanvas.height = vhOut;
           }
 
           vCtx.drawImage(video, sx, sy, sw, sh, 0, 0, vwOut, vhOut);
-          const frameDataUrl = visionCanvas.toDataURL('image/jpeg', 0.74);
+          const frameDataUrl = visionCanvas.toDataURL('image/jpeg', 0.66);
 
           const controller = new AbortController();
-          const timeout = window.setTimeout(() => controller.abort(), 5500);
+          const timeout = window.setTimeout(() => controller.abort(), 4200);
           const res = await fetch('/api/scan/live-vision', {
             method: 'POST',
             signal: controller.signal,
@@ -556,11 +570,13 @@ export function CameraScanner({
             if (data.liveText?.trim()) {
               setLiveSeenText(data.liveText.trim());
               liveMetaRef.current.liveText = data.liveText.trim();
+            } else if (!data.isDocument) {
+              setLiveSeenText('');
             }
             if (data.detectedName?.trim()) {
               liveMetaRef.current.detectedName = data.detectedName.trim();
             }
-            if (Array.isArray(data.corners) && data.corners.length === 4 && data.isDocument) {
+            if (data.isDocument && Array.isArray(data.corners) && data.corners.length === 4) {
               const quad = orderQuadPoints(
                 data.corners.map((pt) => ({
                   x: Math.max(0.01, Math.min(0.99, pt.x / 1000)),
@@ -570,6 +586,8 @@ export function CameraScanner({
               if (quadArea(quad) >= 0.04) {
                 aiCornersRef.current = { quad, at: Date.now() };
               }
+            } else {
+              aiCornersRef.current = null;
             }
           } else if (!cancelled && (res.status === 404 || res.status === 503)) {
             setGeminiState('unavailable');
@@ -580,7 +598,7 @@ export function CameraScanner({
         }
 
         if (!cancelled) {
-          await new Promise((r) => window.setTimeout(r, 320));
+          await new Promise((r) => window.setTimeout(r, 150));
         }
       }
     };

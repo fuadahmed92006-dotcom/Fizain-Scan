@@ -66,6 +66,7 @@ export interface DocumentExtractResponse {
   detectedName?: string;
   extractedText: string;
   boundingBox: BoundingBox;
+  orientationDegrees?: 0 | 90 | 180 | 270;
   blocks?: DocumentBlock[];
 }
 

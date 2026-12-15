@@ -251,7 +251,12 @@ export function NidStudio({
                 }
               }
 
-              const orient = data.orientationDegrees ?? 0;
+              const rawOrient = data.orientationDegrees ?? 0;
+              const orient: 0 | 90 | 180 | 270 = quad
+                ? rawOrient === 180
+                  ? 180
+                  : 0
+                : rawOrient;
               if (!quad || orient !== 0) {
                 const nextBox = quad ? fullBox : data.boundingBox;
                 const nextRot = quad ? 0 : data.rotationDegrees;

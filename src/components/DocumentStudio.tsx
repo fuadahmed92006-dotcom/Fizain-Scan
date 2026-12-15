@@ -11,6 +11,7 @@ import {
   Loader2,
   LogIn,
   RotateCcw,
+  RotateCw,
   Share2,
   SlidersHorizontal,
   Sparkles,
@@ -81,6 +82,7 @@ export function DocumentStudio({
   const [pageSourceMode, setPageSourceMode] = useState<'regenerated' | 'photo'>('regenerated');
   const [quad, setQuad] = useState<QuadPoints | null>(null);
   const [boundingBox, setBoundingBox] = useState<BoundingBox>({ ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 });
+  const [uprightRotation, setUprightRotation] = useState<0 | 90 | 180 | 270>(0);
   const [adjustingCorners, setAdjustingCorners] = useState(false);
 
   const [title, setTitle] = useState('Scanned Document');
@@ -124,6 +126,7 @@ export function DocumentStudio({
       setPageSourceMode('photo');
       setQuad(null);
       setBoundingBox({ ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 });
+      setUprightRotation(0);
       setTitle(editingJob.title);
       setLanguage(editingJob.language);
       setExtractedText(editingJob.extractedText);
@@ -145,6 +148,7 @@ export function DocumentStudio({
       const next = await processAndEnhanceScan(rawImage, {
         quad,
         boundingBox,
+        uprightRotation,
         colorMode,
         scanType: 'document',
         contrast,
@@ -158,7 +162,7 @@ export function DocumentStudio({
     return () => {
       cancelled = true;
     };
-  }, [rawImage, quad, boundingBox, colorMode, contrast, brightness]);
+  }, [rawImage, quad, boundingBox, uprightRotation, colorMode, contrast, brightness]);
 
   useEffect(() => {
     if (layoutBlocks.length > 0) {
@@ -181,6 +185,7 @@ export function DocumentStudio({
     setLayoutBlocks([]);
     setRegeneratedImage(null);
     setPageSourceMode('regenerated');
+    setUprightRotation(0);
     setErrorMessage(null);
     const fullBox: BoundingBox = { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 };
     setBoundingBox(fullBox);
@@ -202,6 +207,7 @@ export function DocumentStudio({
       const enhanced = await processAndEnhanceScan(dataUrl, {
         quad: resolvedQuad,
         boundingBox: fullBox,
+        uprightRotation: 0,
         colorMode,
         scanType: 'document',
         contrast,
@@ -241,6 +247,13 @@ export function DocumentStudio({
               const data = (await res.json()) as DocumentExtractResponse;
               if (!resolvedQuad && data.boundingBox) {
                 setBoundingBox(data.boundingBox);
+              }
+              if (
+                data.orientationDegrees === 90 ||
+                data.orientationDegrees === 180 ||
+                data.orientationDegrees === 270
+              ) {
+                setUprightRotation(data.orientationDegrees);
               }
               setLanguage(data.detectedLanguage || 'Auto-detected');
               const extractedName =
@@ -287,6 +300,7 @@ export function DocumentStudio({
     if (!rawImage) return;
     const enhanced = await processAndEnhanceScan(rawImage, {
       quad: nextQuad,
+      uprightRotation,
       colorMode,
       scanType: 'document',
       contrast,
@@ -458,6 +472,7 @@ export function DocumentStudio({
     setRegeneratedImage(null);
     setPageSourceMode('regenerated');
     setQuad(null);
+    setUprightRotation(0);
     setExtractedText('');
     setTitle('Scanned Document');
     setTitleEditedManually(false);
@@ -503,7 +518,7 @@ export function DocumentStudio({
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => setAdjustingCorners(true)}
@@ -511,6 +526,19 @@ export function DocumentStudio({
             >
               <Crop className="w-3.5 h-3.5" />
               <span>Adjust Corners</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setUprightRotation((prev) => ((prev + 90) % 360) as 0 | 90 | 180 | 270);
+                setPageSourceMode('photo');
+                setPreviewTab('scan');
+              }}
+              className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+              <span>Rotate 90°</span>
             </button>
 
             <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">

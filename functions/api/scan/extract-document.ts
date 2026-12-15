@@ -68,7 +68,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
               { inlineData: { mimeType, data: cleanBase64 } },
               {
                 text:
-                  'Transcribe EVERY visible word, number, heading, and line verbatim in its original language(s) without altering text. If there is a Name field in ANY language (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. — excluding Father/Mother/Guardian fields), put that person name in detectedName (empty string if none). Return JSON with fields: detectedLanguage, detectedName, suggestedTitle (use detectedName if present, else short 3-6 word title), extractedText, blocks (array of {type: "heading"|"subheading"|"paragraph"|"bullet", text, align: "left"|"center"|"right"}), ymin, xmin, ymax, xmax (0-1000).',
+                  'Transcribe EVERY visible word, number, heading, and line verbatim in its original language(s) without altering text. If there is a Name field in ANY language (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. — excluding Father/Mother/Guardian fields), put that person name in detectedName (empty string if none). Return JSON with fields: detectedLanguage, detectedName, suggestedTitle (use detectedName if present, else short 3-6 word title), orientationDegrees (0, 90, 180, or 270 clockwise rotation to read upright), extractedText, blocks (array of {type: "heading"|"subheading"|"paragraph"|"bullet", text, align: "left"|"center"|"right"}), ymin, xmin, ymax, xmax (0-1000).',
               },
             ],
           },
@@ -112,10 +112,14 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       align: b.align === 'center' || b.align === 'right' ? b.align : ('left' as const),
     }));
 
+  const rawOrient = Number(parsed.orientationDegrees ?? 0);
+  const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+
   return jsonResponse({
     detectedLanguage: typeof parsed.detectedLanguage === 'string' && parsed.detectedLanguage ? parsed.detectedLanguage : 'Auto-detected',
     detectedName,
     suggestedTitle: (detectedName || rawTitle || 'Scanned Document').slice(0, 100),
+    orientationDegrees,
     extractedText: typeof parsed.extractedText === 'string' ? parsed.extractedText : '',
     boundingBox: { ymin, xmin, ymax, xmax },
     blocks,

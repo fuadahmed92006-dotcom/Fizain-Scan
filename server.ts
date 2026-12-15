@@ -218,6 +218,7 @@ async function startServer() {
               text:
                 'Transcribe EVERY visible word, number, heading, date, and line from this document image verbatim in its original language(s). ' +
                 'CRITICAL RULES: Do NOT translate, paraphrase, summarize, fix spelling, or alter any text. Preserve line breaks and paragraph structure faithfully. ' +
+                'Return orientationDegrees (0, 90, 180, or 270 clockwise rotation needed so the document reads upright right-side-up). ' +
                 'If the document contains a Name field in ANY language (e.g. Name:, Full Name:, Applicant Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, Nama:, 姓名:, etc. — ignoring Father/Mother/Guardian fields), put that person\'s exact name in detectedName (empty string if none). ' +
                 'Also return blocks (ordered array of {type: "heading" | "subheading" | "paragraph" | "bullet", text, align: "left" | "center" | "right"}) reproducing the document layout verbatim so it can be rendered onto a crisp white A4 page. ' +
                 'Detect the paper page bounding box (0 to 1000), identify the primary language name, and provide suggestedTitle (use detectedName if present, otherwise a short 3-6 word document title).',
@@ -235,6 +236,7 @@ async function startServer() {
               detectedLanguage: { type: Type.STRING, description: 'Detected language(s) e.g. English, Bengali, Arabic' },
               detectedName: { type: Type.STRING, description: 'Person name from any Name field in any language, or empty string' },
               suggestedTitle: { type: Type.STRING, description: 'detectedName if present, else short 3-6 word title' },
+              orientationDegrees: { type: Type.INTEGER, description: '0, 90, 180, or 270 clockwise rotation needed to read upright' },
               extractedText: { type: Type.STRING, description: 'Exact verbatim text preserving line breaks' },
               blocks: {
                 type: Type.ARRAY,
@@ -254,7 +256,7 @@ async function startServer() {
               ymax: { type: Type.INTEGER, description: 'Document bottom edge 0-1000' },
               xmax: { type: Type.INTEGER, description: 'Document right edge 0-1000' },
             },
-            required: ['detectedLanguage', 'detectedName', 'suggestedTitle', 'extractedText', 'blocks', 'ymin', 'xmin', 'ymax', 'xmax'],
+            required: ['detectedLanguage', 'detectedName', 'suggestedTitle', 'orientationDegrees', 'extractedText', 'blocks', 'ymin', 'xmin', 'ymax', 'xmax'],
           },
         },
       });
@@ -263,6 +265,7 @@ async function startServer() {
         detectedLanguage?: string;
         detectedName?: string;
         suggestedTitle?: string;
+        orientationDegrees?: number;
         extractedText?: string;
         blocks?: Array<{ type?: string; text?: string; align?: string }>;
         ymin?: number;
@@ -293,10 +296,14 @@ async function startServer() {
             }))
         : [];
 
+      const rawOrient = Number(parsed.orientationDegrees ?? 0);
+      const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+
       res.json({
         detectedLanguage: typeof parsed.detectedLanguage === 'string' && parsed.detectedLanguage ? parsed.detectedLanguage : 'Auto-detected',
         detectedName,
         suggestedTitle: (detectedName || rawTitle || 'Scanned Document').slice(0, 100),
+        orientationDegrees,
         extractedText: typeof parsed.extractedText === 'string' ? parsed.extractedText : '',
         boundingBox: { ymin, xmin, ymax, xmax },
         blocks,
@@ -338,9 +345,9 @@ async function startServer() {
                     '3) Return 4 corners [Top-Left, Top-Right, Bottom-Right, Bottom-Left] in 0..1000 framing a tight 1.77:2.17 portrait crop around their head and upper shoulders (or empty array [] if no person). ' +
                     '4) Return empty string for liveText and detectedName.'
                   : `Analyze this live camera frame (${mode === 'nid' ? 'looking for an ID / NID card in any orientation' : 'looking for a document or white paper sheet'}). ` +
-                    `1) Recognize the primary object in view (e.g. "National ID Card", "Printed Document", "Handwritten Paper", "Receipt", "Book Page", or background object). ` +
-                    `2) Set isDocument=true if any ID card, plastic card, or paper document is visible. ` +
-                    `3) ALWAYS return its 4 outer corner coordinates in corners as [Top-Left, Top-Right, Bottom-Right, Bottom-Left] using 0..1000 (x=0 left to 1000 right, y=0 top to 1000 bottom) tracing the exact visible edges even if skewed/rotated/angled! Return empty array [] ONLY if no card/sheet is in frame. ` +
+                    `1) Recognize the exact primary object in view (e.g. "National ID Card", "Printed Document", "Handwritten Paper", "Receipt", "Book Page", or "No Document"). ` +
+                    `2) Set isDocument=true ONLY if an actual physical ID card, printed sheet, receipt, or paper page is clearly visible (false for empty desk, hand, keyboard, wall). ` +
+                    `3) Return its 4 tight inner paper/card corners in corners as [Top-Left, Top-Right, Bottom-Right, Bottom-Left] using 0..1000. IMPORTANT: exclude any clear plastic lamination pouch, sleeve flap, or desk shadow around the card! Return empty array [] if no card/sheet is visible. ` +
                     `4) Read visible live text verbatim in original language(s) into liveText, and detectedName if a Name field is visible.`,
             },
           ],

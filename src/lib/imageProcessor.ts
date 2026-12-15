@@ -166,8 +166,80 @@ export async function detectQuadFromImageUrl(sourceDataUrl: string): Promise<Qua
 }
 
 /**
+ * Flood-fills inward from the 4 edges (up to ~4% depth) to wipe out any laminated
+ * plastic pouch borders, rounded corner desk slivers, or scanner rim artifacts to #ffffff.
+ */
+function stripOuterPlasticRim(data: Uint8ClampedArray, w: number, h: number): void {
+  const maxDepth = Math.max(12, Math.round(Math.min(w, h) * 0.042));
+  const visited = new Uint8Array(w * h);
+  const queue = new Int32Array(w * h);
+  let head = 0;
+  let tail = 0;
+
+  const isRimNoise = (idx: number): boolean => {
+    const p = idx * 4;
+    const r = data[p];
+    const g = data[p + 1];
+    const b = data[p + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+    const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+    const sat = maxC - minC;
+    // Clear anything touching the outer edge that isn't clean white paper surface
+    return lum < 212 || sat > 32;
+  };
+
+  const trySeed = (idx: number) => {
+    if (!visited[idx] && isRimNoise(idx)) {
+      visited[idx] = 1;
+      queue[tail++] = idx;
+    }
+  };
+
+  for (let x = 0; x < w; x++) {
+    trySeed(x);
+    trySeed((h - 1) * w + x);
+  }
+  for (let y = 1; y < h - 1; y++) {
+    trySeed(y * w);
+    trySeed(y * w + (w - 1));
+  }
+
+  while (head < tail) {
+    const curr = queue[head++];
+    const x = curr % w;
+    const y = (curr - x) / w;
+    const p = curr * 4;
+    data[p] = 255;
+    data[p + 1] = 255;
+    data[p + 2] = 255;
+
+    const minEdgeDist = Math.min(x, w - 1 - x, y, h - 1 - y);
+    if (minEdgeDist >= maxDepth) continue;
+
+    if (x > 0) trySeed(curr - 1);
+    if (x < w - 1) trySeed(curr + 1);
+    if (y > 0) trySeed(curr - w);
+    if (y < h - 1) trySeed(curr + w);
+  }
+
+  // Clean outer 3px frame margin unconditionally so no hairline edge artifact survives
+  const edgePad = 3;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (x < edgePad || x >= w - edgePad || y < edgePad || y >= h - edgePad) {
+        const p = (y * w + x) * 4;
+        data[p] = 255;
+        data[p + 1] = 255;
+        data[p + 2] = 255;
+      }
+    }
+  }
+}
+
+/**
  * High-resolution perspective straightening + complete paper background removal + sharpening.
- * Produces full-detail A4 / NID images matching Google Docs Scanner output.
+ * Preserves natural aspect ratio across horizontal/vertical camera orientations without stretching.
  */
 export async function processAndEnhanceScan(
   sourceDataUrl: string,
@@ -177,15 +249,14 @@ export async function processAndEnhanceScan(
   const srcW = img.naturalWidth || img.width;
   const srcH = img.naturalHeight || img.height;
 
-  // High-detail output dimensions (200 DPI A4 for documents, 1600px ID-1 for NID)
   let outW: number;
   let outH: number;
   if (options.scanType === 'nid') {
-    outW = 1600;
-    outH = 1009; // Exact 1.586:1 ISO ID-1
+    outW = 1400;
+    outH = 883; // Exact 1.586:1 ISO ID-1
   } else {
-    outW = 1654; // 200 DPI A4 width
-    outH = 2339; // 200 DPI A4 height
+    outW = 1400;
+    outH = 1980;
   }
 
   let outCanvas: HTMLCanvasElement;
@@ -194,8 +265,8 @@ export async function processAndEnhanceScan(
 
   if (options.quad) {
     let warpQuad = options.quad;
-    // If an NID card was captured rotated 90° vertically (filling tall camera frame for max detail),
-    // automatically rotate the quad corners 90° so it warps un-stretched into horizontal 1600x1009.
+    // If an NID card was captured rotated 90° vertically (filling tall frame),
+    // rotate quad corners 90° so it warps un-stretched into horizontal 1400x883.
     if (options.scanType === 'nid') {
       const sz = quadPixelSize(warpQuad, srcW, srcH);
       if (sz.height > sz.width * 1.1) {
@@ -214,6 +285,20 @@ export async function processAndEnhanceScan(
       const [tl, tr, br, bl] = warpQuad;
       warpQuad = [tr, br, bl, tl];
     }
+
+    // Preserve true document aspect ratio so horizontal camera scans NEVER stretch into portrait
+    if (options.scanType === 'document') {
+      const sz = quadPixelSize(warpQuad, srcW, srcH);
+      const natRatio = Math.max(0.42, Math.min(2.4, sz.width / Math.max(1, sz.height)));
+      if (natRatio >= 1.0) {
+        outW = 1860;
+        outH = Math.round(outW / natRatio);
+      } else {
+        outH = 1860;
+        outW = Math.round(outH * natRatio);
+      }
+    }
+
     // Projective homography warp strips 100% of outer background & straightens skewed pages
     outCanvas = warpPerspectiveToCanvas(img, warpQuad, outW, outH);
   } else {
@@ -224,13 +309,16 @@ export async function processAndEnhanceScan(
     const cropH = Math.max(64, Math.min(srcH - cropY, Math.round(((box.ymax - box.ymin) / 1000) * srcH)));
 
     if (options.scanType === 'document') {
-      const ratio = cropW / cropH;
-      if (ratio > 1.05) {
-        outW = 2200;
+      const swapped = extraRot === 90 || extraRot === 270;
+      const effW = swapped ? cropH : cropW;
+      const effH = swapped ? cropW : cropH;
+      const ratio = effW / effH;
+      if (ratio >= 1.0) {
+        outW = 1860;
         outH = Math.round(outW / ratio);
       } else {
-        outH = 2339;
-        outW = Math.min(1800, Math.round(outH * ratio));
+        outH = 1860;
+        outW = Math.round(outH * ratio);
       }
     }
 
@@ -320,17 +408,12 @@ export async function processAndEnhanceScan(
     }
   }
 
-  applySharpen(data, outW, outH, options.scanType === 'nid' ? 0.45 : 0.36);
+  applySharpen(data, outW, outH, options.scanType === 'nid' ? 0.42 : 0.34);
+  stripOuterPlasticRim(data, outW, outH);
   ctx.putImageData(imageData, 0, 0);
 
-  if (options.scanType === 'nid') {
-    ctx.strokeStyle = '#334155';
-    ctx.lineWidth = 2;
-    ctx.strokeRect(1, 1, outW - 2, outH - 2);
-  }
-
   // Keep full high-detail JPEG for crystal-clear A4 PDF export
-  return outCanvas.toDataURL('image/jpeg', 0.94);
+  return outCanvas.toDataURL('image/jpeg', 0.93);
 }
 
 /**
