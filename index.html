@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Fizain Scan</title>
+    <meta
+      name="description"
+      content="Fizain Scan — Scan NID cards and plain paper documents on your camera into enhanced A4 PDFs, synced across devices for 2 hours."
+    />
+    <meta property="og:title" content="Fizain Scan" />
+    <meta
+      property="og:description"
+      content="Fizain Scan — Scan NID cards and plain paper documents on your camera into enhanced A4 PDFs, synced across devices for 2 hours."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 antialiased selection:bg-blue-600/20 selection:text-blue-700 dark:selection:text-blue-300">
+    <div id="root"></div>
+    <script>
+      (function () {
+        var RETRY_KEY = 'fizain_boot_retry';
+        var handled = false;
+        function showFallback() {
+          if (handled || window.__FIZAIN_BOOTED__) return;
+          var root = document.getElementById('root');
+          if (!root || root.childElementCount > 0) return;
+          handled = true;
+          try {
+            if (!window.sessionStorage.getItem(RETRY_KEY)) {
+              window.sessionStorage.setItem(RETRY_KEY, '1');
+              window.location.reload();
+              return;
+            }
+            window.sessionStorage.removeItem(RETRY_KEY);
+          } catch (e) {}
+          var wrap = document.createElement('div');
+          wrap.className = 'min-h-screen flex flex-col items-center justify-center gap-3 p-6 text-center';
+          var title = document.createElement('h1');
+          title.className = 'text-lg font-semibold';
+          title.textContent = 'Fizain Scan could not finish loading';
+          var desc = document.createElement('p');
+          desc.className = 'text-sm text-slate-500 max-w-sm';
+          desc.textContent = 'The app updated or a connection was interrupted. Reload to continue.';
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'px-4 py-2 text-sm font-medium rounded-lg bg-slate-900 text-white cursor-pointer';
+          btn.textContent = 'Reload App';
+          btn.addEventListener('click', function () {
+            window.location.reload();
+          });
+          wrap.appendChild(title);
+          wrap.appendChild(desc);
+          wrap.appendChild(btn);
+          root.appendChild(wrap);
+        }
+        window.addEventListener('vite:preloadError', showFallback);
+        window.addEventListener('error', function (ev) {
+          if (ev && ev.target && ev.target.tagName === 'SCRIPT') {
+            showFallback();
+          }
+        }, true);
+        window.setTimeout(showFallback, 8000);
+      })();
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

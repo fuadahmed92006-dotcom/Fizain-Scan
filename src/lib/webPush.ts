@@ -19,12 +19,17 @@ export interface ScanPushPayload {
 }
 
 export function isWebPushSupported(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    'Notification' in window &&
-    'serviceWorker' in navigator &&
-    'PushManager' in window
-  );
+  try {
+    return (
+      typeof window !== 'undefined' &&
+      'Notification' in window &&
+      typeof navigator !== 'undefined' &&
+      'serviceWorker' in navigator &&
+      'PushManager' in window
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function getCachedPushToken(): string | null {
