@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import { ArrowLeft, Bell, BellOff, Camera, CreditCard, FileText, Loader2, LogOut, Moon, RefreshCw, Sun, X } from 'lucide-react';
-import type { ColorMode, DocumentBlock, ExportMode, ScanJob, TextAlignMode, WorkspaceMode } from './types';
+import type { ColorMode, ExportMode, ScanJob, TextAlignMode, WorkspaceMode } from './types';
 import {
   disableDevicePushNotifications,
   enableDevicePushNotifications,
@@ -61,9 +61,6 @@ interface StoredNidDraft {
 interface StoredDocumentPage {
   rawImage?: string;
   enhancedImage?: string | null;
-  layoutBlocks?: DocumentBlock[];
-  regeneratedImage?: string | null;
-  pageSourceMode?: 'regenerated' | 'photo';
   extractedText?: string;
   language?: string;
 }
@@ -227,10 +224,7 @@ function FizainScanWorkspace() {
         const draftPages = d.pages ?? [];
         const compressedPages = await Promise.all(
           draftPages.map(async (p) => {
-            const src =
-              p.pageSourceMode === 'regenerated' && p.regeneratedImage
-                ? p.regeneratedImage
-                : p.enhancedImage || p.rawImage || '';
+            const src = p.enhancedImage || p.rawImage || '';
             const img = src ? await compressForCloudSync(src, 310_000) : '';
             return {
               imageData: img,
@@ -514,7 +508,7 @@ function FizainScanWorkspace() {
     try {
       const token = await requestDriveAccessToken();
       if (token) {
-        setNotice('Google Drive connected for Triple-AI OCR & PDF export.');
+        setNotice('Google Drive connected for OCR & PDF export.');
       }
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Could not connect Google Drive.');

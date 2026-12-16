@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { Check, X } from 'lucide-react';
-import type { Point2D, QuadPoints } from '../lib/perspectiveScanner';
+import { orderQuadPoints, type Point2D, type QuadPoints } from '../lib/perspectiveScanner';
 
 interface CornerAdjustModalProps {
   rawImageUrl: string;
@@ -11,10 +11,10 @@ interface CornerAdjustModalProps {
 }
 
 const DEFAULT_QUAD: QuadPoints = [
-  { x: 0.08, y: 0.08 },
-  { x: 0.92, y: 0.08 },
-  { x: 0.92, y: 0.92 },
-  { x: 0.08, y: 0.92 },
+  { x: 0.06, y: 0.06 },
+  { x: 0.94, y: 0.06 },
+  { x: 0.94, y: 0.94 },
+  { x: 0.06, y: 0.94 },
 ];
 
 export function CornerAdjustModal({
@@ -22,7 +22,7 @@ export function CornerAdjustModal({
   initialQuad,
   onApply,
   onClose,
-  applyLabel = 'Apply Perspective',
+  applyLabel = 'Apply Crop',
 }: CornerAdjustModalProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [quad, setQuad] = useState<QuadPoints>(initialQuad || DEFAULT_QUAD);
@@ -32,8 +32,8 @@ export function CornerAdjustModal({
     const el = stageRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    const nx = Math.max(0.01, Math.min(0.99, (clientX - rect.left) / rect.width));
-    const ny = Math.max(0.01, Math.min(0.99, (clientY - rect.top) / rect.height));
+    const nx = Math.max(0.008, Math.min(0.992, (clientX - rect.left) / rect.width));
+    const ny = Math.max(0.008, Math.min(0.992, (clientY - rect.top) / rect.height));
     setQuad((prev) => {
       const next = [...prev] as QuadPoints;
       next[index] = { x: nx, y: ny };
@@ -50,33 +50,19 @@ export function CornerAdjustModal({
     setDraggingIndex(null);
   };
 
-  const polyPoints = quad
+  const ordered = orderQuadPoints(quad);
+  const polyPoints = ordered
     .map((p: Point2D) => `${(p.x * 100).toFixed(2)},${(p.y * 100).toFixed(2)}`)
     .join(' ');
-
-  const lerpPt = (a: Point2D, b: Point2D, t: number): Point2D => ({
-    x: a.x + (b.x - a.x) * t,
-    y: a.y + (b.y - a.y) * t,
-  });
-
-  // Subtle internal grid lines to help align text baselines & page borders accurately
-  const gridLines: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
-  for (const t of [0.333, 0.667]) {
-    const topP = lerpPt(quad[0], quad[1], t);
-    const botP = lerpPt(quad[3], quad[2], t);
-    gridLines.push({ x1: topP.x * 100, y1: topP.y * 100, x2: botP.x * 100, y2: botP.y * 100 });
-    const lftP = lerpPt(quad[0], quad[3], t);
-    const rgtP = lerpPt(quad[1], quad[2], t);
-    gridLines.push({ x1: lftP.x * 100, y1: lftP.y * 100, x2: rgtP.x * 100, y2: rgtP.y * 100 });
-  }
+  const cutoutPath = `M 0 0 H 100 V 100 H 0 Z M ${(ordered[0].x * 100).toFixed(2)} ${(ordered[0].y * 100).toFixed(2)} L ${(ordered[1].x * 100).toFixed(2)} ${(ordered[1].y * 100).toFixed(2)} L ${(ordered[2].x * 100).toFixed(2)} ${(ordered[2].y * 100).toFixed(2)} L ${(ordered[3].x * 100).toFixed(2)} ${(ordered[3].y * 100).toFixed(2)} Z`;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/92 flex flex-col select-none">
+    <div className="fixed inset-0 z-50 bg-black/95 flex flex-col select-none">
       <div className="flex items-center justify-between px-4 py-3 border-b border-white/10 text-white">
         <div>
-          <p className="text-sm font-semibold">Set Perspective Corners</p>
+          <p className="text-sm font-semibold">Crop Paper Edges</p>
           <p className="text-[11px] text-slate-300">
-            Drag the 4 corner handles tightly onto the document edges.
+            Drag the 4 corners onto the outer edges of the paper.
           </p>
         </div>
         <button
@@ -107,26 +93,14 @@ export function CornerAdjustModal({
             preserveAspectRatio="none"
             className="absolute inset-0 w-full h-full pointer-events-none"
           >
+            <path d={cutoutPath} fill="rgba(0, 0, 0, 0.56)" fillRule="evenodd" />
             <polygon
               points={polyPoints}
-              fill="rgba(16, 185, 129, 0.14)"
-              stroke="#10b981"
-              strokeWidth="0.7"
+              fill="none"
+              stroke="#60a5fa"
+              strokeWidth="2"
               vectorEffect="non-scaling-stroke"
             />
-            {gridLines.map((gl, idx) => (
-              <line
-                key={idx}
-                x1={gl.x1}
-                y1={gl.y1}
-                x2={gl.x2}
-                y2={gl.y2}
-                stroke="rgba(16, 185, 129, 0.45)"
-                strokeWidth="0.4"
-                strokeDasharray="1.5 1.5"
-                vectorEffect="non-scaling-stroke"
-              />
-            ))}
           </svg>
           {quad.map((pt, idx) => (
             <button
@@ -142,7 +116,7 @@ export function CornerAdjustModal({
                 top: `${pt.y * 100}%`,
               }}
               className={`absolute -translate-x-1/2 -translate-y-1/2 w-9 h-9 rounded-full border-2 border-white shadow-md cursor-grab active:cursor-grabbing flex items-center justify-center transition-transform ${
-                draggingIndex === idx ? 'scale-125 bg-emerald-500' : 'bg-blue-600/90'
+                draggingIndex === idx ? 'scale-125 bg-blue-500' : 'bg-blue-600/90'
               }`}
             >
               <span className="w-2.5 h-2.5 rounded-full bg-white" />
@@ -157,11 +131,11 @@ export function CornerAdjustModal({
           onClick={() => setQuad(DEFAULT_QUAD)}
           className="min-h-[44px] px-4 py-2 text-xs font-medium rounded-xl border border-white/20 text-white hover:bg-white/10 cursor-pointer"
         >
-          Reset Corners
+          Reset
         </button>
         <button
           type="button"
-          onClick={() => onApply(quad)}
+          onClick={() => onApply(orderQuadPoints(quad))}
           className="min-h-[44px] px-6 py-2 text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 inline-flex items-center gap-2 cursor-pointer"
         >
           <Check className="w-4 h-4" />

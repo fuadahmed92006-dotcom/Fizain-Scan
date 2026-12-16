@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Camera, Crop, Eye, EyeOff, RefreshCw, Upload, X } from 'lucide-react';
+import { ArrowLeft, Camera, Crop, RefreshCw, Upload, X } from 'lucide-react';
 import type { LiveVisionResponse, PassportBgColor, WorkspaceMode } from '../types';
 import {
   detectQuadFromImageUrl,
@@ -8,15 +8,12 @@ import {
   refineQuadOnImageUrl,
 } from '../lib/imageProcessor';
 import { CornerAdjustModal } from './CornerAdjustModal';
-import { getDriveAccessToken } from '../lib/firebase';
 import {
   computeSharpnessScore,
   detectDocumentQuad,
-  evaluatePerspectiveMeshLines,
   evaluatePerspectiveQuad,
   orderQuadPoints,
   quadArea,
-  type Point2D,
   type QuadPoints,
 } from '../lib/perspectiveScanner';
 
@@ -47,10 +44,7 @@ interface AiLiveStatus {
   isDocument: boolean;
   angleOk: boolean;
   placementOk: boolean;
-  meshVerified: boolean;
-  textAnchoredA4: boolean;
-  poseReady: boolean;
-  hasAvoidedPlastic: boolean;
+  hasPlasticSleeve: boolean;
   guidance: string;
   at: number;
 }
@@ -106,8 +100,8 @@ export function CameraScanner({
   const targetQuadRef = useRef<QuadPoints | null>(null);
   const prevProbeLumaRef = useRef<Uint8Array | null>(null);
   const outlierTicksRef = useRef(0);
-  const clearTicksRef = useRef(0);
-  const quadFirstSeenAtRef = useRef<number | null>(null);
+  const steadyTicksRef = useRef(0);
+  const prevLockedQuadRef = useRef<QuadPoints | null>(null);
   const missedFramesRef = useRef(0);
   const capturedLockRef = useRef(false);
   const aiCornersRef = useRef<{ quad: QuadPoints; at: number } | null>(null);
@@ -123,18 +117,11 @@ export function CameraScanner({
   const [starting, setStarting] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [autoCapture, setAutoCapture] = useState(true);
-  const [showLiveText, setShowLiveText] = useState(true);
   const [liveQuad, setLiveQuad] = useState<QuadPoints | null>(null);
   const [alignState, setAlignState] = useState<'searching' | 'aligning' | 'blurry' | 'locked'>('searching');
   const [subtitleText, setSubtitleText] = useState<string>(
-    mode === 'nid' ? 'Place NID flat inside camera view' : 'Place document flat inside camera view'
+    mode === 'nid' ? 'Place ID card flat inside view' : 'Place document flat inside view'
   );
-  const [visibleObjects, setVisibleObjects] = useState<string[]>([]);
-  const [avoidObjects, setAvoidObjects] = useState<string[]>([]);
-  const [targetSummary, setTargetSummary] = useState<string>('');
-  const [showMesh, setShowMesh] = useState(true);
-  const [meshStatusText, setMeshStatusText] = useState<string>('');
-  const [liveSeenText, setLiveSeenText] = useState<string>('');
   const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 1000, h: 1000 });
   const [videoDims, setVideoDims] = useState<{ w: number; h: number } | null>(null);
   const [manualPending, setManualPending] = useState<{
@@ -225,9 +212,8 @@ export function CameraScanner({
       lock?: (orientation: string) => Promise<void>;
       unlock?: () => void;
     };
-    // Request horizontal landscape camera view across both document and NID scans
-    void orientationApi?.lock?.('landscape')?.catch?.(() => {});
     if (mode === 'nid') {
+      void orientationApi?.lock?.('landscape')?.catch?.(() => {});
       window.addEventListener('deviceorientation', handleDeviceOrientation);
       window.addEventListener('devicemotion', handleDeviceMotion);
     }
@@ -238,10 +224,12 @@ export function CameraScanner({
       screen.orientation?.removeEventListener?.('change', updateViewportOrient);
       window.removeEventListener('deviceorientation', handleDeviceOrientation);
       window.removeEventListener('devicemotion', handleDeviceMotion);
-      try {
-        orientationApi?.unlock?.();
-      } catch {
-        // Ignore unlock failures on browsers that don't support locking
+      if (mode === 'nid') {
+        try {
+          orientationApi?.unlock?.();
+        } catch {
+          // Ignore unlock failures on browsers that don't support locking
+        }
       }
     };
   }, [facingMode, mode]);
@@ -264,8 +252,8 @@ export function CameraScanner({
       }
       stopStream();
       capturedLockRef.current = false;
-      clearTicksRef.current = 0;
-      quadFirstSeenAtRef.current = null;
+      steadyTicksRef.current = 0;
+      prevLockedQuadRef.current = null;
       missedFramesRef.current = 0;
       outlierTicksRef.current = 0;
       smoothQuadRef.current = null;
@@ -277,13 +265,8 @@ export function CameraScanner({
       setLiveQuad(null);
       setAlignState('searching');
       setSubtitleText(
-        mode === 'nid' ? 'Place NID flat inside camera view' : 'Place document flat inside camera view'
+        mode === 'nid' ? 'Place ID card flat inside view' : 'Place document flat inside view'
       );
-      setVisibleObjects([]);
-      setAvoidObjects([]);
-      setTargetSummary('');
-      setMeshStatusText('');
-      setLiveSeenText('');
       setManualPending(null);
       setVideoDims(null);
       const initialAiState = getAuthToken ? 'scanning' : 'off';
@@ -293,15 +276,11 @@ export function CameraScanner({
       setCameraError(null);
 
       try {
-        // Request native horizontal 4:3 sensor stream at normal 1x optical FOV (avoids 16:9 EIS zoom crop)
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: requestedFacing },
             width: { ideal: 1920 },
             height: { ideal: 1440 },
-            aspectRatio: {
-              ideal: 4 / 3,
-            },
           },
           audio: false,
         });
@@ -627,15 +606,15 @@ export function CameraScanner({
       const freshAiStatus =
         aiStatusRef.current && now - aiStatusRef.current.at < 2000 ? aiStatusRef.current : null;
 
-      // Strict AI gate: if Gemini confirms NO valid document/NID is visible, reject false desk quads immediately
+      // Clear false desk quads when live vision confirms no document/ID card is visible
       if (freshAiStatus && !freshAiStatus.isDocument) {
         targetQuadRef.current = null;
-        clearTicksRef.current = 0;
-        quadFirstSeenAtRef.current = null;
+        steadyTicksRef.current = 0;
+        prevLockedQuadRef.current = null;
         setAlignState('searching');
         setSubtitleText(
           freshAiStatus.guidance ||
-            (scanMode === 'nid' ? 'Show NID card inside view' : 'Place document inside view')
+            (scanMode === 'nid' ? 'Place ID card flat inside view' : 'Place document flat inside view')
         );
         return;
       }
@@ -649,26 +628,21 @@ export function CameraScanner({
       let detected: QuadPoints | null = null;
       if (localQuad && freshAi) {
         const diverge = maxCornerMove(localQuad, freshAi);
-        // If local CV drifts onto outer plastic sleeves/politin or keyboards, trust Gemini 100% with zero pull outward
-        detected = diverge > 0.04 ? freshAi : lerpQuad(localQuad, freshAi, 0.72);
+        detected =
+          diverge > 0.05 || freshAiStatus?.hasPlasticSleeve
+            ? freshAi
+            : lerpQuad(localQuad, freshAi, 0.65);
       } else if (freshAi) {
         detected = freshAi;
       } else if (
         localQuad &&
-        freshAiStatus?.hasAvoidedPlastic &&
+        freshAiStatus?.hasPlasticSleeve &&
         aiCornersRef.current &&
         quadArea(localQuad) > quadArea(aiCornersRef.current.quad) * 1.18
       ) {
-        // Prevent transient oversized local plastic/table quads when AI just flagged plastic in the scene
         detected = aiCornersRef.current.quad;
       } else {
         detected = localQuad;
-      }
-
-      if (!getAuthToken || geminiStateRef.current === 'unavailable' || geminiStateRef.current === 'off') {
-        setVisibleObjects(detected ? [scanMode === 'nid' ? 'ID Card (White Text Area)' : 'Paper Document'] : ['Desk Surface']);
-        setAvoidObjects([]);
-        setTargetSummary(detected ? (scanMode === 'nid' ? 'White ID Card' : 'White Printed Sheet') : '');
       }
 
       if (detected) {
@@ -680,89 +654,80 @@ export function CameraScanner({
         outlierTicksRef.current = 0;
         missedFramesRef.current = 0;
         targetQuadRef.current = detected;
-        if (!quadFirstSeenAtRef.current) {
-          quadFirstSeenAtRef.current = now;
-        }
 
         const persp = evaluatePerspectiveQuad(detected, scanMode);
         const sharpness = computeSharpnessScore(rgba, pw, ph, detected);
-        const isFrameClear = sharpness >= 13.5 && motionMad < 34;
-
+        const isFrameClear = sharpness >= 13.5 && motionMad < 30;
         const aiAngleBad = freshAiStatus ? !freshAiStatus.angleOk : false;
         const aiPlaceBad = freshAiStatus ? !freshAiStatus.placementOk : false;
 
         if (!persp.ok) {
-          clearTicksRef.current = 0;
+          steadyTicksRef.current = 0;
+          prevLockedQuadRef.current = null;
           setAlignState('aligning');
           setSubtitleText(persp.subtitle);
           return;
         }
 
         if (aiAngleBad || aiPlaceBad) {
-          clearTicksRef.current = 0;
+          steadyTicksRef.current = 0;
+          prevLockedQuadRef.current = null;
           setAlignState('aligning');
           setSubtitleText(
             freshAiStatus?.guidance ||
-              (aiAngleBad ? 'Hold phone flat above document' : 'Center full document inside frame')
+              (aiAngleBad ? 'Hold camera flatter above page' : 'Fit all 4 corners inside view')
           );
           return;
         }
 
         if (!isFrameClear) {
-          clearTicksRef.current = 0;
+          steadyTicksRef.current = 0;
+          prevLockedQuadRef.current = null;
           setAlignState('blurry');
-          setSubtitleText(motionMad >= 34 ? 'Hold steady — reduce motion' : 'Focusing sharp text...');
+          setSubtitleText(motionMad >= 30 ? 'Hold steady...' : 'Focusing...');
           return;
         }
 
-        clearTicksRef.current += 1;
+        if (prevLockedQuadRef.current && maxCornerMove(prevLockedQuadRef.current, detected) < 0.015) {
+          steadyTicksRef.current += 1;
+        } else {
+          steadyTicksRef.current = 1;
+        }
+        prevLockedQuadRef.current = detected;
+
         const usingStrictAi = Boolean(getAuthToken) && geminiStateRef.current !== 'unavailable';
         const aiConfirmed = Boolean(freshAiStatus?.isDocument);
-        const aiMeshVerified = freshAiStatus ? freshAiStatus.meshVerified : true;
-        const lockedElapsed = now - quadFirstSeenAtRef.current;
-
-        if (freshAiStatus?.textAnchoredA4) {
-          setMeshStatusText('Text-anchored A4 mesh aligned');
-        } else if (aiConfirmed && aiMeshVerified) {
-          setMeshStatusText('White-paper mesh verified');
-        } else {
-          setMeshStatusText('Aligning 4x4 perspective mesh...');
-        }
-
-        // Immediately capture as soon as mesh self-verifies on valid white document/card & frame is sharp
         const readyToSnap = usingStrictAi
-          ? (aiConfirmed && aiMeshVerified && clearTicksRef.current >= 1 && lockedElapsed >= 70) ||
-            (!freshAiStatus?.hasAvoidedPlastic &&
+          ? (aiConfirmed && steadyTicksRef.current >= 3) ||
+            (!freshAiStatus?.hasPlasticSleeve &&
               Boolean(localQuad) &&
-              lockedElapsed >= 280 &&
-              clearTicksRef.current >= 2 &&
-              sharpness >= 15.0)
-          : Boolean(localQuad) && clearTicksRef.current >= 1 && lockedElapsed >= 90 && sharpness >= 14.5;
+              steadyTicksRef.current >= 5 &&
+              sharpness >= 14.5)
+          : Boolean(localQuad) && steadyTicksRef.current >= 5 && sharpness >= 14;
 
         if (autoCapture) {
-          if (readyToSnap && detected) {
+          if (readyToSnap) {
             setAlignState('locked');
-            setSubtitleText('Mesh verified · Capturing full A4 white page');
+            setSubtitleText('Capturing...');
             void captureHighResPhoto(targetQuadRef.current ?? smoothQuadRef.current ?? detected, false);
           } else {
-            setAlignState('aligning');
-            setSubtitleText(freshAiStatus?.guidance || 'Verifying white paper mesh...');
+            setAlignState('locked');
+            setSubtitleText('Hold steady...');
           }
         } else {
           setAlignState('locked');
-          setSubtitleText('Mesh verified · Ready to capture');
+          setSubtitleText('Ready to capture');
         }
       } else {
         missedFramesRef.current += 1;
         if (missedFramesRef.current > 3) {
           targetQuadRef.current = null;
-          clearTicksRef.current = 0;
-          quadFirstSeenAtRef.current = null;
+          steadyTicksRef.current = 0;
+          prevLockedQuadRef.current = null;
           setAlignState('searching');
-          setMeshStatusText('');
           setSubtitleText(
             freshAiStatus?.guidance ||
-              (scanMode === 'nid' ? 'Place NID flat inside camera view' : 'Place white document flat inside camera view')
+              (scanMode === 'nid' ? 'Place ID card flat inside view' : 'Place document flat inside view')
           );
         }
       }
@@ -785,13 +750,11 @@ export function CameraScanner({
     const vCtx = visionCanvas.getContext('2d');
     if (!vCtx) return;
 
-    let lastDriveOcrAt = 0;
-
     const runSequentialVision = async () => {
       while (!cancelled && !capturedLockRef.current) {
         const video = videoRef.current;
         if (!video || !video.videoWidth || !video.videoHeight) {
-          await new Promise((r) => window.setTimeout(r, 40));
+          await new Promise((r) => window.setTimeout(r, 60));
           continue;
         }
 
@@ -817,20 +780,13 @@ export function CameraScanner({
 
           const controller = new AbortController();
           const timeout = window.setTimeout(() => controller.abort(), 3200);
-          const driveToken = mode !== 'passport' ? getDriveAccessToken() : null;
-          const headers: Record<string, string> = {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          };
-          if (driveToken && Date.now() - lastDriveOcrAt >= 3200) {
-            headers['X-Drive-Access-Token'] = driveToken;
-            lastDriveOcrAt = Date.now();
-          }
-
           const res = await fetch('/api/scan/live-vision', {
             method: 'POST',
             signal: controller.signal,
-            headers,
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
             body: JSON.stringify({
               imageBase64: frameDataUrl,
               mimeType: 'image/jpeg',
@@ -848,44 +804,16 @@ export function CameraScanner({
             const isDoc = Boolean(data.isDocument);
             const angleOk = data.angleOk !== undefined ? Boolean(data.angleOk) : isDoc;
             const placementOk = data.placementOk !== undefined ? Boolean(data.placementOk) : isDoc;
-            const meshVerified = data.meshVerified !== undefined ? Boolean(data.meshVerified) : isDoc && angleOk && placementOk;
-            const textAnchoredA4 = Boolean(data.textAnchoredA4);
-            const poseReady = data.poseReady !== undefined ? Boolean(data.poseReady) : isDoc && angleOk && placementOk && meshVerified;
-
-            const objs = Array.isArray(data.visibleObjects)
-              ? data.visibleObjects.map((s) => s.trim()).filter(Boolean)
-              : [];
-            const avoids = Array.isArray(data.avoidObjects)
-              ? data.avoidObjects.map((s) => s.trim()).filter(Boolean)
-              : [];
-            const hasAvoidedPlastic = avoids.some((item) =>
-              /(plastic|poly|politin|laminat|sleeve|pouch|wrapper|cover|glare)/i.test(item)
-            );
+            const hasPlasticSleeve = Boolean(data.hasPlasticSleeve);
 
             aiStatusRef.current = {
               isDocument: isDoc,
               angleOk,
               placementOk,
-              meshVerified,
-              textAnchoredA4,
-              poseReady,
-              hasAvoidedPlastic,
+              hasPlasticSleeve,
               guidance: (data.guidance || '').trim(),
               at: Date.now(),
             };
-
-            if (objs.length > 0) {
-              setVisibleObjects(objs);
-            } else if (data.objectType?.trim()) {
-              setVisibleObjects([data.objectType.trim()]);
-            }
-            setAvoidObjects(avoids);
-            setTargetSummary(data.targetSummary?.trim() || '');
-            if (isDoc && meshVerified) {
-              setMeshStatusText(textAnchoredA4 ? 'Text-anchored A4 mesh aligned' : 'White-paper mesh verified');
-            } else if (!isDoc) {
-              setMeshStatusText('');
-            }
 
             if (data.objectType) {
               liveMetaRef.current.objectType = data.objectType;
@@ -894,22 +822,12 @@ export function CameraScanner({
             if (orientDeg === 0 || orientDeg === 90 || orientDeg === 180 || orientDeg === 270) {
               liveMetaRef.current.orientationDegrees = orientDeg;
             }
-            const trimmedLiveText = data.liveText?.trim() || '';
-            if (trimmedLiveText) {
-              setLiveSeenText(trimmedLiveText);
-              liveMetaRef.current.liveText = trimmedLiveText;
-            } else if (!isDoc) {
-              setLiveSeenText('');
-            }
-            if (data.detectedName?.trim()) {
-              liveMetaRef.current.detectedName = data.detectedName.trim();
-            }
 
             if (isDoc && Array.isArray(data.corners) && data.corners.length === 4) {
               const quad = orderQuadPoints(
                 data.corners.map((pt) => ({
-                  x: Math.max(0.01, Math.min(0.99, pt.x / 1000)),
-                  y: Math.max(0.01, Math.min(0.99, pt.y / 1000)),
+                  x: Math.max(0.008, Math.min(0.992, pt.x / 1000)),
+                  y: Math.max(0.008, Math.min(0.992, pt.y / 1000)),
                 }))
               );
               if (quadArea(quad) >= 0.04) {
@@ -924,11 +842,11 @@ export function CameraScanner({
             break;
           }
         } catch {
-          // Transient timeout/network error; keep looping fast
+          // Transient timeout/network error; keep looping
         }
 
         if (!cancelled) {
-          await new Promise((r) => window.setTimeout(r, 40));
+          await new Promise((r) => window.setTimeout(r, 260));
         }
       }
     };
@@ -960,13 +878,13 @@ export function CameraScanner({
     }
   };
 
-  // Build crisp pixel-space polygon + projective 4x4 perspective mesh + corner handles inside videoDisplayLayout
+  // Build crisp pixel-space polygon, dimmed exterior cutout, and corner handles inside videoDisplayLayout
   const overlayGeometry = useMemo(() => {
     if (!liveQuad) return null;
     const { w, h } = videoDisplayLayout;
     const pts = liveQuad.map((p) => ({ x: p.x * w, y: p.y * h }));
     const polyPoints = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
-    const meshLines = evaluatePerspectiveMeshLines(liveQuad, w, h, 4);
+    const cutoutPath = `M 0 0 H ${w} V ${h} H 0 Z M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)} L ${pts[1].x.toFixed(1)} ${pts[1].y.toFixed(1)} L ${pts[2].x.toFixed(1)} ${pts[2].y.toFixed(1)} L ${pts[3].x.toFixed(1)} ${pts[3].y.toFixed(1)} Z`;
     const bracketPaths = pts.map((curr, i) => {
       const prev = pts[(i + 3) % 4];
       const next = pts[(i + 1) % 4];
@@ -984,18 +902,18 @@ export function CameraScanner({
       const p2y = curr.y + (v2y / len2) * arm2;
       return `M ${p1x.toFixed(1)} ${p1y.toFixed(1)} L ${curr.x.toFixed(1)} ${curr.y.toFixed(1)} L ${p2x.toFixed(1)} ${p2y.toFixed(1)}`;
     });
-    return { w, h, pts, meshLines, polyPoints, bracketPaths };
+    return { w, h, pts, cutoutPath, polyPoints, bracketPaths };
   }, [liveQuad, videoDisplayLayout]);
 
   const strokeColor =
-    alignState === 'locked' ? '#10b981' : alignState === 'blurry' ? '#f59e0b' : '#38bdf8';
+    alignState === 'locked' ? '#10b981' : alignState === 'blurry' ? '#f59e0b' : '#3b82f6';
 
   if (manualPending) {
     return (
       <CornerAdjustModal
         rawImageUrl={manualPending.url}
         initialQuad={manualPending.quad}
-        applyLabel="Use These 4 Corners"
+        applyLabel="Apply Crop"
         onApply={(chosenQuad) => {
           const { url, meta } = manualPending;
           setManualPending(null);
@@ -1081,34 +999,21 @@ export function CameraScanner({
           }`}
         />
 
-        {/* Live Perspective Warp Mesh + Corner Nodes */}
+        {/* Live Paper Edge Overlay */}
         {cameraActive && overlayGeometry && (
           <svg
             viewBox={`0 0 ${overlayGeometry.w} ${overlayGeometry.h}`}
             className="pointer-events-none absolute inset-0 w-full h-full"
           >
+            <path d={overlayGeometry.cutoutPath} fill="rgba(0, 0, 0, 0.34)" fillRule="evenodd" />
             <polygon
               points={overlayGeometry.polyPoints}
-              fill={showMesh ? strokeColor : 'none'}
-              fillOpacity={showMesh ? (alignState === 'locked' ? 0.14 : 0.08) : 0}
+              fill={strokeColor}
+              fillOpacity={alignState === 'locked' ? 0.12 : 0.07}
               stroke={strokeColor}
-              strokeOpacity="0.65"
-              strokeWidth="1.8"
+              strokeOpacity="0.9"
+              strokeWidth="2.2"
             />
-            {showMesh &&
-              overlayGeometry.meshLines.map((ln, idx) => (
-                <line
-                  key={`mesh-${idx}`}
-                  x1={ln.x1.toFixed(1)}
-                  y1={ln.y1.toFixed(1)}
-                  x2={ln.x2.toFixed(1)}
-                  y2={ln.y2.toFixed(1)}
-                  stroke={strokeColor}
-                  strokeOpacity="0.48"
-                  strokeWidth="1.2"
-                  strokeDasharray="5 4"
-                />
-              ))}
             {overlayGeometry.bracketPaths.map((d, idx) => (
               <path
                 key={idx}
@@ -1120,78 +1025,25 @@ export function CameraScanner({
                 strokeLinejoin="round"
               />
             ))}
-            {showMesh &&
-              overlayGeometry.pts.map((pt, idx) => (
-                <circle
-                  key={`node-${idx}`}
-                  cx={pt.x.toFixed(1)}
-                  cy={pt.y.toFixed(1)}
-                  r="4.5"
-                  fill={strokeColor}
-                  stroke="#ffffff"
-                  strokeWidth="1.5"
-                />
-              ))}
+            {overlayGeometry.pts.map((pt, idx) => (
+              <circle
+                key={`node-${idx}`}
+                cx={pt.x.toFixed(1)}
+                cy={pt.y.toFixed(1)}
+                r="4.5"
+                fill={strokeColor}
+                stroke="#ffffff"
+                strokeWidth="1.6"
+              />
+            ))}
           </svg>
         )}
 
         {targetGuideEl}
       </div>
 
-      {/* Horizontal-mode compact Scene Intelligence HUD at top-left of viewfinder */}
-      {isLandscapeViewport && cameraActive && (
-        <div className="pointer-events-none absolute left-3 top-2.5 z-20 rounded-md bg-black/70 backdrop-blur-sm border border-white/15 px-2.5 py-1.5 text-white max-w-[56%] space-y-0.5">
-          <p className="text-xs font-semibold truncate">{targetSummary || label}</p>
-          <p className="text-[11px] text-sky-200 truncate">
-            {visibleObjects.length > 0 ? `Seeing: ${visibleObjects.join(', ')}` : 'Detecting white text area...'}
-          </p>
-          {meshStatusText && (
-            <p className="text-[11px] text-emerald-300 truncate">{meshStatusText}</p>
-          )}
-          {avoidObjects.length > 0 && (
-            <p className="text-[11px] text-amber-300 truncate">
-              Avoiding: {avoidObjects.join(', ')}
-            </p>
-          )}
-        </div>
-      )}
-
-      {/* Live Detected Text Drawer (Any Language) */}
-      {cameraActive && showLiveText && liveSeenText && (
-        <div
-          className={`pointer-events-none absolute z-20 rounded-lg bg-black/75 backdrop-blur-sm border border-white/15 px-3 py-2 text-white ${
-            isLandscapeViewport
-              ? 'right-3 top-2.5 max-w-[40%]'
-              : 'left-3 right-3 top-3 max-w-lg mx-auto'
-          }`}
-        >
-          <p
-            dir="auto"
-            className="text-xs text-slate-100 leading-relaxed max-h-24 overflow-y-auto whitespace-pre-wrap"
-          >
-            {liveSeenText}
-          </p>
-        </div>
-      )}
-
-      {/* Live Scene Objects, Avoidances & Perspective Subtitle Stack */}
       {cameraActive && (
-        <div className="pointer-events-none absolute inset-x-3 bottom-2.5 z-20 flex flex-col items-center gap-1.5">
-          {!isLandscapeViewport && (visibleObjects.length > 0 || avoidObjects.length > 0) && (
-            <div className="max-w-md w-full rounded-md bg-black/75 backdrop-blur-sm border border-white/15 px-2.5 py-1.5 text-left space-y-0.5">
-              {visibleObjects.length > 0 && (
-                <p className="text-[11px] text-sky-200 leading-snug truncate">
-                  <span className="font-semibold text-white">Seeing:</span> {visibleObjects.join(', ')}
-                </p>
-              )}
-              {avoidObjects.length > 0 && (
-                <p className="text-[11px] text-amber-300 leading-snug truncate">
-                  <span className="font-semibold">Avoiding:</span> {avoidObjects.join(', ')}
-                </p>
-              )}
-            </div>
-          )}
-
+        <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex justify-center">
           <p
             className={`px-3 py-1 rounded-md text-xs font-medium text-center shadow-sm backdrop-blur-sm transition-colors ${
               alignState === 'locked'
@@ -1295,29 +1147,6 @@ export function CameraScanner({
 
               <button
                 type="button"
-                onClick={() => setShowLiveText((prev) => !prev)}
-                title={showLiveText ? 'Hide live text' : 'Show live text'}
-                className="min-h-[38px] w-full px-1 py-1 text-[11px] font-medium rounded-lg border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex flex-col items-center justify-center gap-0.5 cursor-pointer"
-              >
-                {showLiveText ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-                <span>Text</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowMesh((prev) => !prev)}
-                title="Toggle live perspective mesh"
-                className={`min-h-[38px] w-full px-1 py-1 text-[11px] font-medium rounded-lg border transition-colors cursor-pointer ${
-                  showMesh
-                    ? 'border-sky-400/70 bg-sky-500/20 text-sky-100'
-                    : 'border-white/20 bg-white/10 text-slate-300'
-                }`}
-              >
-                Mesh
-              </button>
-
-              <button
-                type="button"
                 onClick={() => setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'))}
                 aria-label="Flip camera"
                 title="Flip camera"
@@ -1389,7 +1218,7 @@ export function CameraScanner({
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-white truncate">{label}</p>
                 <p className="text-xs text-slate-300 truncate">
-                  {targetSummary || (visibleObjects.length > 0 ? visibleObjects.join(', ') : 'Looking for white text area...')}
+                  {mode === 'nid' ? 'Point at ID card' : 'Auto-detecting edges'}
                 </p>
               </div>
             </div>
@@ -1409,29 +1238,6 @@ export function CameraScanner({
                   {wideZoomActive ? `${hardwareMinZoom.toFixed(1)}x` : '1x'}
                 </button>
               )}
-
-              <button
-                type="button"
-                onClick={() => setShowLiveText((prev) => !prev)}
-                title={showLiveText ? 'Hide live text' : 'Show live text'}
-                className="min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-lg border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
-              >
-                {showLiveText ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-                <span className="hidden sm:inline">Text</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowMesh((prev) => !prev)}
-                title="Toggle live perspective mesh"
-                className={`min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
-                  showMesh
-                    ? 'border-sky-400/70 bg-sky-500/20 text-sky-100'
-                    : 'border-white/20 bg-white/10 text-slate-300'
-                }`}
-              >
-                Mesh
-              </button>
 
               <button
                 type="button"
@@ -1477,7 +1283,7 @@ export function CameraScanner({
             <p className="text-[11px] text-slate-400 text-center">
               {mode === 'nid'
                 ? 'Fit full card inside guide · Hold phone steady above'
-                : 'Rotate phone sideways for full horizontal view · Fit all 4 corners'}
+                : 'Fit all 4 paper corners inside view'}
             </p>
             <div className="flex items-center justify-between gap-2 sm:gap-4">
               <button

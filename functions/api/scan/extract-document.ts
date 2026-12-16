@@ -95,7 +95,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                 text:
                   'Transcribe EVERY visible word, number, heading, and line verbatim in its original language(s) (Latin, Bengali, Arabic, Devanagari, CJK, etc.) even if the photo is sideways or upside-down, without altering text.' +
                   (fusedGrounding || ' ') +
-                  'If there is a Name field in ANY language (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. — excluding Father/Mother/Guardian fields), put that person name in detectedName (empty string if none). Look closely at all 4 borders and set ymin, xmin, ymax, xmax (0-1000) tightly hugging ONLY the opaque physical paper sheet — strictly EXCLUDE any remaining desk background, cast shadow, finger, or lamination plastic rim (0,0,1000,1000 only if clean paper fills 100% edge-to-edge). Return JSON with fields: detectedLanguage, detectedName, suggestedTitle (use detectedName if present, else short 3-6 word title), orientationDegrees (exact clockwise rotation 0, 90, 180, or 270 needed to turn THIS image upright right-side-up), extractedText, blocks (array of {type: "heading"|"subheading"|"paragraph"|"bullet", text, align: "left"|"center"|"right"}), ymin, xmin, ymax, xmax (0-1000).',
+                  'If there is a Name field in ANY language (e.g. Name:, Full Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, etc. — excluding Father/Mother/Guardian fields), put that person name in detectedName (empty string if none). Look closely at all 4 borders and set ymin, xmin, ymax, xmax (0-1000) to the full physical paper sheet INCLUDING all white margins, headers, images, and printed designs — exclude only remaining outer desk background, fingers, or lamination plastic rim (return 0,0,1000,1000 if clean paper already fills the image edge-to-edge). Return JSON with fields: detectedLanguage, detectedName, suggestedTitle (use detectedName if present, else short 3-6 word title), orientationDegrees (exact clockwise rotation 0, 90, 180, or 270 needed to turn THIS image upright right-side-up), extractedText, ymin, xmin, ymax, xmax (0-1000).',
               },
             ],
           },
@@ -118,26 +118,12 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   const text = result.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
   const parsed = JSON.parse(text) as Record<string, unknown>;
 
-  const ymin = Math.max(0, Math.min(900, Number(parsed.ymin ?? 20)));
-  const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? 20)));
-  const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 980)));
-  const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 980)));
+  const ymin = Math.max(0, Math.min(900, Number(parsed.ymin ?? 0)));
+  const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? 0)));
+  const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 1000)));
+  const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 1000)));
   const detectedName = typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '';
   const rawTitle = typeof parsed.suggestedTitle === 'string' ? parsed.suggestedTitle.trim() : '';
-
-  const rawBlocks = Array.isArray(parsed.blocks) ? parsed.blocks : [];
-  const blocks = rawBlocks
-    .map((b) => b as Record<string, unknown>)
-    .filter((b) => typeof b?.text === 'string' && b.text.trim().length > 0)
-    .slice(0, 120)
-    .map((b) => ({
-      type:
-        b.type === 'heading' || b.type === 'subheading' || b.type === 'bullet'
-          ? b.type
-          : ('paragraph' as const),
-      text: String(b.text).trim(),
-      align: b.align === 'center' || b.align === 'right' ? b.align : ('left' as const),
-    }));
 
   const rawOrient = Number(parsed.orientationDegrees ?? 0);
   let orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
@@ -158,6 +144,5 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     orientationDegrees,
     extractedText: geminiText || vision?.ocrText || driveOcr?.ocrText || '',
     boundingBox: { ymin, xmin, ymax, xmax },
-    blocks,
   });
 }

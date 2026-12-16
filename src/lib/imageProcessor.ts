@@ -1,4 +1,4 @@
-import type { BoundingBox, ColorMode, DocumentBlock, ScanType } from '../types';
+import type { BoundingBox, ColorMode, ScanType } from '../types';
 import {
   detectDocumentQuad,
   quadPixelSize,
@@ -44,94 +44,238 @@ export interface EnhanceOptions {
   disableAutoTurn?: boolean;
 }
 
+interface RgbBackgroundGrid {
+  gw: number;
+  gh: number;
+  r: Float32Array;
+  g: Float32Array;
+  b: Float32Array;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(1e-5, edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+function separableBoxBlur(src: Float32Array, gw: number, gh: number, rad: number, passes: number): void {
+  const tmp = new Float32Array(gw * gh);
+  for (let pass = 0; pass < passes; pass++) {
+    for (let y = 0; y < gh; y++) {
+      const row = y * gw;
+      for (let x = 0; x < gw; x++) {
+        const x0 = x > rad ? x - rad : 0;
+        const x1 = x + rad < gw ? x + rad : gw - 1;
+        let sum = 0;
+        for (let xx = x0; xx <= x1; xx++) sum += src[row + xx];
+        tmp[row + x] = sum / (x1 - x0 + 1);
+      }
+    }
+    for (let y = 0; y < gh; y++) {
+      const y0 = y > rad ? y - rad : 0;
+      const y1 = y + rad < gh ? y + rad : gh - 1;
+      const inv = 1 / (y1 - y0 + 1);
+      const row = y * gw;
+      for (let x = 0; x < gw; x++) {
+        let sum = 0;
+        for (let yy = y0; yy <= y1; yy++) sum += tmp[yy * gw + x];
+        src[row + x] = sum * inv;
+      }
+    }
+  }
+}
+
 /**
- * Estimates local paper white surface across uneven shadows, folds, and lighting gradients.
+ * Estimates the local RGB paper surface across shadows and uneven/warm lighting
+ * while ignoring pre-cleaned border pixels, clipped pixels, ink strokes, and embedded photos.
  */
-function buildIlluminationMap(
+function buildRgbPaperBackgroundMap(
   data: Uint8ClampedArray,
   w: number,
   h: number,
-  ds = 8,
-  rad = 3,
-  sRad = 2
-): Float32Array {
+  skipMask: Uint8Array | null,
+  ds = 14
+): RgbBackgroundGrid {
   const gw = Math.max(8, Math.ceil(w / ds));
   const gh = Math.max(8, Math.ceil(h / ds));
-  const grid = new Float32Array(gw * gh);
+  const count = gw * gh;
+  const rGrid = new Float32Array(count);
+  const gGrid = new Float32Array(count);
+  const bGrid = new Float32Array(count);
+  const valid = new Uint8Array(count);
+
+  const validRs: number[] = [];
+  const validGs: number[] = [];
+  const validBs: number[] = [];
+  const cellCands: Array<{ lum: number; r: number; g: number; b: number }> = [];
 
   for (let gy = 0; gy < gh; gy++) {
-    const sy = Math.min(h - 1, gy * ds);
+    const y0 = gy * ds;
+    const y1 = Math.min(h, y0 + ds);
     for (let gx = 0; gx < gw; gx++) {
-      const sx = Math.min(w - 1, gx * ds);
-      const idx = (sy * w + sx) * 4;
-      grid[gy * gw + gx] = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+      const x0 = gx * ds;
+      const x1 = Math.min(w, x0 + ds);
+      cellCands.length = 0;
+      let cellTotal = 0;
+
+      for (let y = y0; y < y1; y += 2) {
+        const row = y * w;
+        for (let x = x0; x < x1; x += 2) {
+          const pIdx = row + x;
+          if (skipMask && skipMask[pIdx]) continue;
+          const i = pIdx * 4;
+          const r = data[i];
+          const g = data[i + 1];
+          const b = data[i + 2];
+          if (r >= 254 && g >= 254 && b >= 254) continue;
+          cellTotal++;
+          const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+          const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+          const sat = maxC - minC;
+          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+          if (sat <= 48 && lum >= 70) {
+            cellCands.push({ lum, r, g, b });
+          }
+        }
+      }
+
+      if (cellCands.length >= Math.max(3, Math.floor(cellTotal * 0.24))) {
+        cellCands.sort((a, b) => a.lum - b.lum);
+        const pickIdx =
+          cellCands.length <= 8
+            ? Math.max(0, cellCands.length - 2)
+            : Math.min(cellCands.length - 1, Math.floor(cellCands.length * 0.85));
+        const pick = cellCands[pickIdx];
+        const cIdx = gy * gw + gx;
+        rGrid[cIdx] = pick.r;
+        gGrid[cIdx] = pick.g;
+        bGrid[cIdx] = pick.b;
+        valid[cIdx] = 1;
+        validRs.push(pick.r);
+        validGs.push(pick.g);
+        validBs.push(pick.b);
+      }
     }
   }
 
-  // Local max dilation picks paper surface luminance over text strokes & narrow fold creases
-  const dilated = new Float32Array(gw * gh);
+  let globalR = 225;
+  let globalG = 225;
+  let globalB = 225;
+  const validCount = validRs.length;
+  if (validCount > 0) {
+    validRs.sort((a, b) => a - b);
+    validGs.sort((a, b) => a - b);
+    validBs.sort((a, b) => a - b);
+    const mid = validCount >> 1;
+    globalR = validRs[mid];
+    globalG = validGs[mid];
+    globalB = validBs[mid];
+  }
+
+  // Luminance-guided dilation (rad = 3) over valid paper cells so bold headings never pull background dark
+  const dilR = new Float32Array(rGrid);
+  const dilG = new Float32Array(gGrid);
+  const dilB = new Float32Array(bGrid);
+  const dilRad = 3;
   for (let gy = 0; gy < gh; gy++) {
+    const y0 = Math.max(0, gy - dilRad);
+    const y1 = Math.min(gh - 1, gy + dilRad);
     for (let gx = 0; gx < gw; gx++) {
-      let maxVal = 0;
-      const y0 = Math.max(0, gy - rad);
-      const y1 = Math.min(gh - 1, gy + rad);
-      const x0 = Math.max(0, gx - rad);
-      const x1 = Math.min(gw - 1, gx + rad);
+      const cIdx = gy * gw + gx;
+      if (!valid[cIdx]) continue;
+      let bestLum = 0.299 * rGrid[cIdx] + 0.587 * gGrid[cIdx] + 0.114 * bGrid[cIdx];
+      let bestIdx = cIdx;
+      const x0 = Math.max(0, gx - dilRad);
+      const x1 = Math.min(gw - 1, gx + dilRad);
       for (let yy = y0; yy <= y1; yy++) {
         const row = yy * gw;
         for (let xx = x0; xx <= x1; xx++) {
-          const v = grid[row + xx];
-          if (v > maxVal) maxVal = v;
+          const nIdx = row + xx;
+          if (!valid[nIdx]) continue;
+          const nl = 0.299 * rGrid[nIdx] + 0.587 * gGrid[nIdx] + 0.114 * bGrid[nIdx];
+          if (nl > bestLum) {
+            bestLum = nl;
+            bestIdx = nIdx;
+          }
         }
       }
-      dilated[gy * gw + gx] = Math.max(80, maxVal);
+      dilR[cIdx] = rGrid[bestIdx];
+      dilG[cIdx] = gGrid[bestIdx];
+      dilB[cIdx] = bGrid[bestIdx];
     }
   }
+  rGrid.set(dilR);
+  gGrid.set(dilG);
+  bGrid.set(dilB);
 
-  // Smooth box blur pass prevents halos
-  const smoothed = new Float32Array(gw * gh);
-  for (let gy = 0; gy < gh; gy++) {
-    for (let gx = 0; gx < gw; gx++) {
-      let sum = 0;
-      let count = 0;
-      const y0 = Math.max(0, gy - sRad);
-      const y1 = Math.min(gh - 1, gy + sRad);
-      const x0 = Math.max(0, gx - sRad);
-      const x1 = Math.min(gw - 1, gx + sRad);
-      for (let yy = y0; yy <= y1; yy++) {
-        const row = yy * gw;
-        for (let xx = x0; xx <= x1; xx++) {
-          sum += dilated[row + xx];
-          count++;
+  // 16-pass iterative 8-neighbor masked hole-fill across dense photos, banners, and pre-cleaned edges
+  let curValid = valid;
+  let nxtValid = new Uint8Array(curValid);
+  for (let pass = 0; pass < 16; pass++) {
+    let filledAny = false;
+    nxtValid.set(curValid);
+    for (let gy = 0; gy < gh; gy++) {
+      const y0 = gy > 0 ? gy - 1 : 0;
+      const y1 = gy < gh - 1 ? gy + 1 : gh - 1;
+      for (let gx = 0; gx < gw; gx++) {
+        const cIdx = gy * gw + gx;
+        if (curValid[cIdx]) continue;
+        const x0 = gx > 0 ? gx - 1 : 0;
+        const x1 = gx < gw - 1 ? gx + 1 : gw - 1;
+        let sR = 0;
+        let sG = 0;
+        let sB = 0;
+        let cnt = 0;
+        for (let yy = y0; yy <= y1; yy++) {
+          const row = yy * gw;
+          for (let xx = x0; xx <= x1; xx++) {
+            const nIdx = row + xx;
+            if (curValid[nIdx]) {
+              sR += rGrid[nIdx];
+              sG += gGrid[nIdx];
+              sB += bGrid[nIdx];
+              cnt++;
+            }
+          }
+        }
+        if (cnt > 0) {
+          rGrid[cIdx] = sR / cnt;
+          gGrid[cIdx] = sG / cnt;
+          bGrid[cIdx] = sB / cnt;
+          nxtValid[cIdx] = 1;
+          filledAny = true;
         }
       }
-      smoothed[gy * gw + gx] = sum / count;
+    }
+    const swap = curValid;
+    curValid = nxtValid;
+    nxtValid = swap;
+    if (!filledAny) break;
+  }
+
+  for (let i = 0; i < count; i++) {
+    if (!curValid[i]) {
+      rGrid[i] = globalR;
+      gGrid[i] = globalG;
+      bGrid[i] = globalB;
     }
   }
 
-  const full = new Float32Array(w * h);
-  for (let y = 0; y < h; y++) {
-    const fy = (y / h) * (gh - 1);
-    const y0 = Math.floor(fy);
-    const y1 = Math.min(gh - 1, y0 + 1);
-    const wy = fy - y0;
-    for (let x = 0; x < w; x++) {
-      const fx = (x / w) * (gw - 1);
-      const x0 = Math.floor(fx);
-      const x1 = Math.min(gw - 1, x0 + 1);
-      const wx = fx - x0;
-
-      const v00 = smoothed[y0 * gw + x0];
-      const v10 = smoothed[y0 * gw + x1];
-      const v01 = smoothed[y1 * gw + x0];
-      const v11 = smoothed[y1 * gw + x1];
-
-      const top = v00 + (v10 - v00) * wx;
-      const bot = v01 + (v11 - v01) * wx;
-      full[y * w + x] = top + (bot - top) * wy;
+  // Dark-poster / full-bleed artwork safeguard when almost no neutral paper is visible
+  const validRatio = validCount / Math.max(1, count);
+  if (validRatio < 0.06) {
+    const lift = Math.min(0.88, (0.06 - validRatio) / 0.06);
+    for (let i = 0; i < count; i++) {
+      if (rGrid[i] < 235) rGrid[i] += (235 - rGrid[i]) * lift;
+      if (gGrid[i] < 235) gGrid[i] += (235 - gGrid[i]) * lift;
+      if (bGrid[i] < 235) bGrid[i] += (235 - bGrid[i]) * lift;
     }
   }
-  return full;
+
+  separableBoxBlur(rGrid, gw, gh, 3, 2);
+  separableBoxBlur(gGrid, gw, gh, 3, 2);
+  separableBoxBlur(bGrid, gw, gh, 3, 2);
+
+  return { gw, gh, r: rGrid, g: gGrid, b: bGrid };
 }
 
 function applySharpen(
@@ -177,12 +321,19 @@ function buildPhotoRegionMask(
   data: Uint8ClampedArray,
   w: number,
   h: number,
-  illum: Float32Array
+  bgGrid: RgbBackgroundGrid
 ): Float32Array {
   const tile = 24;
   const gw = Math.max(4, Math.ceil(w / tile));
   const gh = Math.max(4, Math.ceil(h / tile));
   const rawPhoto = new Uint8Array(gw * gh);
+  const bgW = bgGrid.gw;
+  const bgH = bgGrid.gh;
+  const bgR = bgGrid.r;
+  const bgG = bgGrid.g;
+  const bgB = bgGrid.b;
+  const scaleX = (bgW - 1) / Math.max(1, w);
+  const scaleY = (bgH - 1) / Math.max(1, h);
 
   for (let gy = 0; gy < gh; gy++) {
     const y0 = gy * tile;
@@ -198,23 +349,48 @@ function buildPhotoRegionMask(
       let strokeTransitions = 0;
 
       for (let y = y0; y < y1; y += 2) {
+        const fy = y * scaleY;
+        const by0 = fy | 0;
+        const by1 = by0 + 1 < bgH ? by0 + 1 : bgH - 1;
+        const wy = fy - by0;
+        const row0 = by0 * bgW;
+        const row1 = by1 * bgW;
         let prevBright = true;
         for (let x = x0; x < x1; x += 2) {
-          const pIdx = y * w + x;
-          const p = pIdx * 4;
-          const r = data[p];
-          const g = data[p + 1];
-          const b = data[p + 2];
+          const fx = x * scaleX;
+          const bx0 = fx | 0;
+          const bx1 = bx0 + 1 < bgW ? bx0 + 1 : bgW - 1;
+          const wx = fx - bx0;
+          const w00 = (1 - wx) * (1 - wy);
+          const w10 = wx * (1 - wy);
+          const w01 = (1 - wx) * wy;
+          const w11 = wx * wy;
+          const lr = Math.max(
+            88,
+            bgR[row0 + bx0] * w00 + bgR[row0 + bx1] * w10 + bgR[row1 + bx0] * w01 + bgR[row1 + bx1] * w11
+          );
+          const lg = Math.max(
+            88,
+            bgG[row0 + bx0] * w00 + bgG[row0 + bx1] * w10 + bgG[row1 + bx0] * w01 + bgG[row1 + bx1] * w11
+          );
+          const lb = Math.max(
+            88,
+            bgB[row0 + bx0] * w00 + bgB[row0 + bx1] * w10 + bgB[row1 + bx0] * w01 + bgB[row1 + bx1] * w11
+          );
+
+          const p = (y * w + x) * 4;
+          const r = Math.min(255, (data[p] / lr) * 255);
+          const g = Math.min(255, (data[p + 1] / lg) * 255);
+          const b = Math.min(255, (data[p + 2] / lb) * 255);
           const lum = 0.299 * r + 0.587 * g + 0.114 * b;
           const sat = Math.max(r, g, b) - Math.min(r, g, b);
-          const lw = Math.max(95, illum[pIdx]);
-          const rel = lum / lw;
-          const isWarmSkin = r > g && g >= b && r - b >= 16 && lum >= 95 && lum <= 235;
-          const isBright = rel >= 0.84;
+          const rel = lum / 255;
+          const isWarmSkin = r > g && g >= b && r - b >= 16 && lum >= 95 && lum <= 238;
+          const isBright = rel >= 0.85;
 
-          if (isBright && sat < 24) paperCount++;
-          if (sat >= 28 || isWarmSkin) colorCount++;
-          if (rel < 0.8 && lum >= 38 && sat < 24) continuousMidCount++;
+          if (isBright && sat < 22) paperCount++;
+          if (sat >= 26 || isWarmSkin) colorCount++;
+          if (rel < 0.82 && lum >= 36 && sat < 22) continuousMidCount++;
           if (x > x0 && isBright !== prevBright) strokeTransitions++;
           prevBright = isBright;
           total++;
@@ -226,10 +402,9 @@ function buildPhotoRegionMask(
         const colorRatio = colorCount / total;
         const midToneRatio = continuousMidCount / total;
         const transitionRatio = strokeTransitions / total;
-        // Reject high-frequency ink stroke lines / handwriting; keep genuine dense color/portrait regions
         if (
-          paperRatio <= 0.28 &&
-          (colorRatio >= 0.24 || (midToneRatio >= 0.68 && transitionRatio < 0.18))
+          paperRatio <= 0.3 &&
+          (colorRatio >= 0.22 || (midToneRatio >= 0.66 && transitionRatio < 0.18))
         ) {
           rawPhoto[gy * gw + gx] = 1;
         }
@@ -237,7 +412,7 @@ function buildPhotoRegionMask(
     }
   }
 
-  // Require connected regions of >= 6 tiles (>= ~3450 px^2) so signatures/headings never trigger boxes
+  // Require connected regions of >= 4 tiles so signatures/headings never trigger boxes
   const visited = new Uint8Array(gw * gh);
   const filtered = new Uint8Array(gw * gh);
   const queue = new Int32Array(gw * gh);
@@ -268,7 +443,7 @@ function buildPhotoRegionMask(
         }
       }
     }
-    if (comp.length >= 6) {
+    if (comp.length >= 4) {
       for (const idx of comp) filtered[idx] = 1;
     }
   }
@@ -321,7 +496,7 @@ export async function detectQuadFromImageUrl(
   mode: ScanType = 'document'
 ): Promise<QuadPoints | null> {
   const img = await loadImageElement(sourceDataUrl);
-  const w = 420;
+  const w = 560;
   const h = Math.max(200, Math.round(((img.naturalHeight || 1000) / (img.naturalWidth || 1000)) * w));
   const c = document.createElement('canvas');
   c.width = w;
@@ -343,7 +518,7 @@ export async function refineQuadOnImageUrl(
   mode: ScanType = 'document'
 ): Promise<QuadPoints> {
   const img = await loadImageElement(sourceDataUrl);
-  const w = 420;
+  const w = 560;
   const h = Math.max(200, Math.round(((img.naturalHeight || 1000) / (img.naturalWidth || 1000)) * w));
   const c = document.createElement('canvas');
   c.width = w;
@@ -368,8 +543,8 @@ function stripOuterPlasticRim(
   preIllum = false
 ): Uint8Array {
   const maxDepth = Math.max(
-    18,
-    Math.round(Math.min(w, h) * (scanType === 'nid' ? 0.075 : 0.055))
+    10,
+    Math.round(Math.min(w, h) * (scanType === 'nid' ? 0.065 : 0.032))
   );
   const visited = new Uint8Array(w * h);
   const cleaned = new Uint8Array(w * h);
@@ -503,18 +678,19 @@ function stripOuterPlasticRim(
       return true;
     }
 
-    // Document mode: per-edge background & shadow check
+    // Document mode: per-edge background & shadow check without erasing vivid colored headers/banners
+    if (sat >= 36 && lum >= 55 && edgeDist > 2) return false;
     if (preIllum) {
       const cleanPaperCut = Math.max(166, paperRefLum - 18);
-      if (lum >= cleanPaperCut && sat <= 20) return false;
+      if (lum >= cleanPaperCut && sat <= 28) return false;
       if (edgeDist >= 4 && lum < 86 && sat <= 26) return false;
-      if (edgeDist <= 6 && (sat >= 20 || lum < cleanPaperCut - 6)) return true;
-      return distFromRim <= 36 || sat >= 22 || lum < cleanPaperCut - 14;
+      if (edgeDist <= 4 && sat <= 34 && lum < cleanPaperCut - 10) return true;
+      return sat <= 34 && (distFromRim <= 26 || lum < cleanPaperCut - 22);
     }
 
-    if (lum >= 232 && sat <= 18) return false;
+    if (lum >= 232 && sat <= 22) return false;
     if (edgeDist >= 4 && lum < 130 && sat <= 32) return false;
-    return true;
+    return sat <= 32;
   };
 
   const trySeed = (idx: number) => {
@@ -552,10 +728,10 @@ function stripOuterPlasticRim(
     if (y < h - 1) trySeed(curr + w);
   }
 
-  // Row/column outer-band check on all 4 edges: catch only unmistakable outer background/desk strips
+  // Row/column outer-band check on all 4 edges: catch only unmistakable dark neutral desk strips
   if (scanType === 'document') {
-    const bandMaxY = Math.min(maxDepth, Math.round(h * 0.045));
-    const bandMaxX = Math.min(maxDepth, Math.round(w * 0.045));
+    const bandMaxY = Math.min(maxDepth, Math.round(h * 0.018));
+    const bandMaxX = Math.min(maxDepth, Math.round(w * 0.018));
 
     const isOuterBandPixel = (p: number): boolean => {
       const r = data[p];
@@ -563,8 +739,8 @@ function stripOuterPlasticRim(
       const b = data[p + 2];
       const lum = 0.299 * r + 0.587 * g + 0.114 * b;
       const sat = Math.max(r, g, b) - Math.min(r, g, b);
-      const cut = preIllum ? Math.max(152, paperRefLum - 28) : 212;
-      return sat > 24 || lum < cut;
+      const cut = preIllum ? Math.max(120, paperRefLum - 46) : 185;
+      return sat <= 26 && lum < cut;
     };
 
     for (let y = 0; y < bandMaxY; y++) {
@@ -574,7 +750,7 @@ function stripOuterPlasticRim(
         if (isOuterBandPixel((y * w + x) * 4)) bgCount++;
         total++;
       }
-      if (total > 0 && bgCount / total >= 0.72) {
+      if (total > 0 && bgCount / total >= 0.86) {
         for (let x = 0; x < w; x++) {
           const idx = y * w + x;
           const p = idx * 4;
@@ -595,7 +771,7 @@ function stripOuterPlasticRim(
         if (isOuterBandPixel((y * w + x) * 4)) bgCount++;
         total++;
       }
-      if (total > 0 && bgCount / total >= 0.72) {
+      if (total > 0 && bgCount / total >= 0.86) {
         for (let x = 0; x < w; x++) {
           const idx = y * w + x;
           const p = idx * 4;
@@ -616,7 +792,7 @@ function stripOuterPlasticRim(
         if (isOuterBandPixel((y * w + x) * 4)) bgCount++;
         total++;
       }
-      if (total > 0 && bgCount / total >= 0.72) {
+      if (total > 0 && bgCount / total >= 0.86) {
         for (let y = 0; y < h; y++) {
           const idx = y * w + x;
           const p = idx * 4;
@@ -637,7 +813,7 @@ function stripOuterPlasticRim(
         if (isOuterBandPixel((y * w + x) * 4)) bgCount++;
         total++;
       }
-      if (total > 0 && bgCount / total >= 0.72) {
+      if (total > 0 && bgCount / total >= 0.86) {
         for (let y = 0; y < h; y++) {
           const idx = y * w + x;
           const p = idx * 4;
@@ -652,7 +828,7 @@ function stripOuterPlasticRim(
     }
   }
 
-  // Clean tiny 2px outer perimeter warp edge sliver without cutting borders
+  // Clean tiny 2px outer perimeter warp edge sliver without cutting borders or colored designs
   const edgePad = 2;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
@@ -661,7 +837,11 @@ function stripOuterPlasticRim(
         const p = idx * 4;
         const lum = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
         const sat = Math.max(data[p], data[p + 1], data[p + 2]) - Math.min(data[p], data[p + 1], data[p + 2]);
-        if ((sat > 22 || lum >= 105) && (lum < 252 || sat > 12)) {
+        const shouldClean =
+          scanType === 'document'
+            ? sat <= 34 && lum >= 95 && (lum < 252 || sat > 14)
+            : (sat > 22 || lum >= 105) && (lum < 252 || sat > 12);
+        if (shouldClean) {
           data[p] = 255;
           data[p + 1] = 255;
           data[p + 2] = 255;
@@ -671,79 +851,6 @@ function stripOuterPlasticRim(
     }
   }
   return cleaned;
-}
-
-/**
- * Removes faint paper dust spots / lint while preserving 100% of dark ink, punctuation,
- * Arabic/Bengali dots & diacritics, and thin serif strokes in every script.
- */
-function removePaperDustSpeckles(data: Uint8ClampedArray, w: number, h: number): void {
-  const copy = new Uint8ClampedArray(data);
-  const ringOffsets = [
-    -2 * w - 2, -2 * w, -2 * w + 2,
-    -2,                  2,
-     2 * w - 2,  2 * w,  2 * w + 2,
-  ];
-
-  for (let y = 10; y < h - 10; y++) {
-    for (let x = 10; x < w - 10; x++) {
-      const idx = y * w + x;
-      const p = idx * 4;
-      const r = copy[p];
-      const g = copy[p + 1];
-      const b = copy[p + 2];
-      const cLum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const cSat = Math.max(r, g, b) - Math.min(r, g, b);
-
-      // Strictly never touch dark ink (dots, diacritics, punctuation, thin serifs) or clean paper
-      if (cLum < 142 || cLum >= 225 || cSat > 36) continue;
-
-      let ringMin = 255;
-      let ringMax = 0;
-      let ringSatMax = 0;
-      let sumR = 0;
-      let sumG = 0;
-      let sumB = 0;
-      let sumLum = 0;
-
-      for (let k = 0; k < 8; k++) {
-        const rp = (idx + ringOffsets[k]) * 4;
-        const rr = copy[rp];
-        const rg = copy[rp + 1];
-        const rb = copy[rp + 2];
-        const rl = 0.299 * rr + 0.587 * rg + 0.114 * rb;
-        const rs = Math.max(rr, rg, rb) - Math.min(rr, rg, rb);
-        if (rl < ringMin) ringMin = rl;
-        if (rl > ringMax) ringMax = rl;
-        if (rs > ringSatMax) ringSatMax = rs;
-        sumR += rr;
-        sumG += rg;
-        sumB += rb;
-        sumLum += rl;
-      }
-
-      const ringAvgLum = sumLum * 0.125;
-      if (ringMin >= 175 && ringMax - ringMin <= 30 && ringSatMax <= 30 && ringAvgLum - cLum >= 20) {
-        let keepInkDot = false;
-        for (let oy = -9; oy <= 9 && !keepInkDot; oy += 2) {
-          for (let ox = -9; ox <= 9; ox += 2) {
-            if (Math.abs(ox) <= 2 && Math.abs(oy) <= 2) continue;
-            const np = ((y + oy) * w + (x + ox)) * 4;
-            const nl = 0.299 * copy[np] + 0.587 * copy[np + 1] + 0.114 * copy[np + 2];
-            if (nl < 160) {
-              keepInkDot = true;
-              break;
-            }
-          }
-        }
-        if (!keepInkDot) {
-          data[p] = Math.round(sumR * 0.125);
-          data[p + 1] = Math.round(sumG * 0.125);
-          data[p + 2] = Math.round(sumB * 0.125);
-        }
-      }
-    }
-  }
 }
 
 /**
@@ -847,12 +954,15 @@ function removeDocumentGlitchBlotches(
     const touchesEdgeStrip = minX <= 4 || minY <= 4 || maxX >= w - 5 || maxY >= h - 5;
     const isLongThinRule = (boxW > w * 0.28 && boxH <= 8) || (boxH > h * 0.25 && boxW <= 8);
 
-    // Strictly clean ONLY outer perimeter slivers / edge blobs stuck to the page frame — NEVER erase interior content!
+    // Clean only small neutral slivers stuck to the outer page edge — never erase interior content
     if (
       touchesEdgeStrip &&
       !isLongThinRule &&
-      colorRatio < 0.26 &&
-      (pxCount >= 75 || (meanLum >= 120 && darkRatio < 0.35))
+      boxW < w * 0.4 &&
+      boxH < h * 0.4 &&
+      colorRatio < 0.16 &&
+      pxCount <= w * h * 0.015 &&
+      (pxCount >= 18 || (meanLum >= 120 && darkRatio < 0.35))
     ) {
       wipeComponent(compIndices);
     }
@@ -1063,12 +1173,13 @@ export async function processAndEnhanceScan(
   let imageData = ctx.getImageData(0, 0, outW, outH);
   let data = imageData.data;
   const rimType: 'nid' | 'document' = options.scanType === 'nid' ? 'nid' : 'document';
-  stripOuterPlasticRim(data, outW, outH, rimType, true);
+  const preCleanedMask = stripOuterPlasticRim(data, outW, outH, rimType, true);
   ctx.putImageData(imageData, 0, 0);
+  let skipMask: Uint8Array | null = preCleanedMask;
 
-  // Deskew document text lines strictly straight (in any script) when tiny residual slant >= 0.75° is detected
+  // Apply explicit fine rotation, or auto-deskew only when no explicit perspective quad was supplied
   if (options.scanType === 'document') {
-    const autoSkew = detectTextBaselineSkewDegrees(data, outW, outH);
+    const autoSkew = options.quad ? 0 : detectTextBaselineSkewDegrees(data, outW, outH);
     const extraFine = options.quad ? (options.rotationDegrees ?? 0) : 0;
     const fineDeg = Math.max(-7, Math.min(7, autoSkew + extraFine));
     if (Math.abs(fineDeg) >= 0.75) {
@@ -1087,154 +1198,152 @@ export async function processAndEnhanceScan(
         ctx.drawImage(rotCanvas, 0, 0);
         imageData = ctx.getImageData(0, 0, outW, outH);
         data = imageData.data;
+        skipMask = null;
       }
     }
   }
 
-  if (options.scanType === 'document') {
-    removePaperDustSpeckles(data, outW, outH);
-  }
+  // Smooth RGB local paper white-balance field (removes warm cast & shadows without halos)
+  const bgGrid = buildRgbPaperBackgroundMap(data, outW, outH, skipMask, 14);
+  const photoMask = buildPhotoRegionMask(data, outW, outH, bgGrid);
 
-  // Wide smooth illumination field prevents local gray halos & protects dark photo/portrait regions
-  const illum = buildIlluminationMap(data, outW, outH, 22, 5, 3);
-  const photoMask =
-    options.colorMode !== 'bw' ? buildPhotoRegionMask(data, outW, outH, illum) : undefined;
+  const isDoc = options.scanType === 'document';
+  const contrast = options.contrast ?? (isDoc ? 1.12 : 1.1);
+  const brightness = options.brightness ?? 0;
+  const minBg = isDoc ? 88 : 112;
+  const wbBlend = isDoc ? 0.98 : 0.78;
+  const invWbBlend = 1 - wbBlend;
 
-  const contrast = options.contrast ?? (options.scanType === 'document' ? 1.15 : 1.16);
-  const brightness = options.brightness ?? (options.scanType === 'document' ? 4 : 4);
-  const minLocalWhite = options.scanType === 'document' ? 122 : 142;
+  const baseWhite = isDoc
+    ? Math.max(180, Math.min(246, 216 - brightness * 0.55))
+    : Math.max(196, Math.min(248, 228 - brightness * 0.45));
+  const baseBlack = Math.max(-10, Math.min(48, (contrast - 1.0) * 58));
+  const gammaBase = Math.max(0.75, Math.min(1.45, Math.pow(contrast, 0.75)));
+  const photoContrast = 1 + (contrast - 1) * 0.42;
+  const photoBright = brightness * 0.35;
 
-  const normLumMap = new Float32Array(outW * outH);
-  const normRMap = new Float32Array(outW * outH);
-  const normGMap = new Float32Array(outW * outH);
-  const normBMap = new Float32Array(outW * outH);
+  const bgW = bgGrid.gw;
+  const bgH = bgGrid.gh;
+  const bgRArr = bgGrid.r;
+  const bgGArr = bgGrid.g;
+  const bgBArr = bgGrid.b;
+  const scaleX = (bgW - 1) / Math.max(1, outW);
+  const scaleY = (bgH - 1) / Math.max(1, outH);
+  const isBw = options.colorMode === 'bw';
 
-  for (let p = 0; p < outW * outH; p++) {
-    const i = p * 4;
-    const lw = Math.max(minLocalWhite, illum[p]);
-    const oR = data[i];
-    const oG = data[i + 1];
-    const oB = data[i + 2];
-    const sR = Math.min(255, (oR / lw) * 255);
-    const sG = Math.min(255, (oG / lw) * 255);
-    const sB = Math.min(255, (oB / lw) * 255);
-    // For NID, blend gently with original tone so light print (dates/borders) never washes out
-    const blend = options.scanType === 'nid' ? 0.68 : 0.92;
-    const nr = Math.min(255, sR * blend + oR * (1 - blend));
-    const ng = Math.min(255, sG * blend + oG * (1 - blend));
-    const nb = Math.min(255, sB * blend + oB * (1 - blend));
-    normRMap[p] = nr;
-    normGMap[p] = ng;
-    normBMap[p] = nb;
-    normLumMap[p] = 0.299 * nr + 0.587 * ng + 0.114 * nb;
-  }
+  for (let y = 0; y < outH; y++) {
+    const fy = y * scaleY;
+    const by0 = fy | 0;
+    const by1 = by0 + 1 < bgH ? by0 + 1 : bgH - 1;
+    const wy = fy - by0;
+    const invWy = 1 - wy;
+    const r0 = by0 * bgW;
+    const r1 = by1 * bgW;
+    const rowOff = y * outW;
 
-  const whiteCutDoc = Math.max(196, Math.min(228, 212 - brightness * 0.4));
-  const whiteCutNid = Math.max(206, Math.min(234, 218 - brightness * 0.35));
+    for (let x = 0; x < outW; x++) {
+      const p = rowOff + x;
+      const i = p * 4;
+      if (skipMask && skipMask[p]) {
+        data[i] = 255;
+        data[i + 1] = 255;
+        data[i + 2] = 255;
+        continue;
+      }
 
-  for (let p = 0; p < outW * outH; p++) {
-    const i = p * 4;
-    const origR = data[i];
-    const origG = data[i + 1];
-    const origB = data[i + 2];
-    const normR = normRMap[p];
-    const normG = normGMap[p];
-    const normB = normBMap[p];
-    const normLum = normLumMap[p];
-    const origSat = Math.max(origR, origG, origB) - Math.min(origR, origG, origB);
-    const normSat = Math.max(normR, normG, normB) - Math.min(normR, normG, normB);
-    const isPhotoPixel = photoMask ? photoMask[p] >= 0.45 : false;
+      const fx = x * scaleX;
+      const bx0 = fx | 0;
+      const bx1 = bx0 + 1 < bgW ? bx0 + 1 : bgW - 1;
+      const wx = fx - bx0;
+      const w00 = (1 - wx) * invWy;
+      const w10 = wx * invWy;
+      const w01 = (1 - wx) * wy;
+      const w11 = wx * wy;
 
-    const x = p % outW;
-    const y = (p - x) / outW;
-    let localGrad = 0;
-    let minNeighLum = normLum;
-    if (x > 1 && x < outW - 2 && y > 1 && y < outH - 2) {
-      const l1 = normLumMap[p - 1];
-      const r1 = normLumMap[p + 1];
-      const u1 = normLumMap[p - outW];
-      const d1 = normLumMap[p + outW];
-      const l2 = normLumMap[p - 2];
-      const r2 = normLumMap[p + 2];
-      const u2 = normLumMap[p - 2 * outW];
-      const d2 = normLumMap[p + 2 * outW];
-      localGrad = Math.max(
-        Math.abs(l1 - r1),
-        Math.abs(u1 - d1),
-        Math.abs(l2 - r2) * 0.85,
-        Math.abs(u2 - d2) * 0.85
+      const bgR = Math.max(
+        minBg,
+        bgRArr[r0 + bx0] * w00 + bgRArr[r0 + bx1] * w10 + bgRArr[r1 + bx0] * w01 + bgRArr[r1 + bx1] * w11
       );
-      minNeighLum = Math.min(l1, r1, u1, d1, l2, r2, u2, d2);
-    }
+      const bgG = Math.max(
+        minBg,
+        bgGArr[r0 + bx0] * w00 + bgGArr[r0 + bx1] * w10 + bgGArr[r1 + bx0] * w01 + bgGArr[r1 + bx1] * w11
+      );
+      const bgB = Math.max(
+        minBg,
+        bgBArr[r0 + bx0] * w00 + bgBArr[r0 + bx1] * w10 + bgBArr[r1 + bx0] * w01 + bgBArr[r1 + bx1] * w11
+      );
 
-    if (isPhotoPixel) {
-      // Preserve embedded photos, NID portrait, crests & seals naturally with gentle lighting lift
-      const r = origR * 0.82 + normR * 0.18 + brightness * 0.2;
-      const g = origG * 0.82 + normG * 0.18 + brightness * 0.2;
-      const b = origB * 0.82 + normB * 0.18 + brightness * 0.2;
-      data[i] = r < 0 ? 0 : r > 255 ? 255 : Math.round(r);
-      data[i + 1] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
-      data[i + 2] = b < 0 ? 0 : b > 255 ? 255 : Math.round(b);
-      continue;
-    }
+      const oR = data[i];
+      const oG = data[i + 1];
+      const oB = data[i + 2];
 
-    const whiteThresh = options.scanType === 'document' ? whiteCutDoc : whiteCutNid;
-    const flatShadowMin = options.scanType === 'document' ? 168 : 190;
-    const flatMinNeigh = options.scanType === 'document' ? 156 : 178;
+      const sR = Math.min(255, (oR / bgR) * 255);
+      const sG = Math.min(255, (oG / bgG) * 255);
+      const sB = Math.min(255, (oB / bgB) * 255);
 
-    if ((origSat >= 24 || normSat >= 26) && normLum < whiteThresh + 4) {
-      // Pen ink, colored headers, stamps & emblems stay vivid on pure white paper
-      const cAmt = Math.min(1.2, Math.max(1.05, contrast));
-      const r = Math.max(0, Math.min(255, (normR - 148) * cAmt + 140));
-      const g = Math.max(0, Math.min(255, (normG - 148) * cAmt + 140));
-      const b = Math.max(0, Math.min(255, (normB - 148) * cAmt + 140));
-      if (options.colorMode === 'bw') {
-        const bw = Math.max(0, Math.min(255, Math.round(0.299 * r + 0.587 * g + 0.114 * b)));
-        data[i] = bw;
-        data[i + 1] = bw;
-        data[i + 2] = bw;
-      } else {
-        data[i] = Math.round(r);
-        data[i + 1] = Math.round(g);
-        data[i + 2] = Math.round(b);
+      const nR = sR * wbBlend + oR * invWbBlend;
+      const nG = sG * wbBlend + oG * invWbBlend;
+      const nB = sB * wbBlend + oB * invWbBlend;
+
+      const nMax = nR > nG ? (nR > nB ? nR : nB) : nG > nB ? nG : nB;
+      const nMin = nR < nG ? (nR < nB ? nR : nB) : nG < nB ? nG : nB;
+      const nSat = nMax - nMin;
+
+      const colorProtect = smoothstep(14, 42, nSat);
+      const effWhite = baseWhite + (248 - baseWhite) * colorProtect * 0.85;
+      const effBlack = baseBlack * (1 - colorProtect * 0.65);
+      const effGamma = 1 + (gammaBase - 1) * (1 - colorProtect * 0.45);
+      const invSpan = 1 / Math.max(32, effWhite - effBlack);
+
+      const tR = Math.max(0, Math.min(1, (nR - effBlack) * invSpan));
+      const tG = Math.max(0, Math.min(1, (nG - effBlack) * invSpan));
+      const tB = Math.max(0, Math.min(1, (nB - effBlack) * invSpan));
+
+      let cR = Math.pow(tR, effGamma) * 255;
+      let cG = Math.pow(tG, effGamma) * 255;
+      let cB = Math.pow(tB, effGamma) * 255;
+
+      // Smoothly snap near-white neutral paper to exact #ffffff without graying text anti-aliasing
+      const mLum = 0.299 * cR + 0.587 * cG + 0.114 * cB;
+      const whiteSnap = smoothstep(234, 249, mLum) * (1 - colorProtect);
+      if (whiteSnap > 0) {
+        cR += (255 - cR) * whiteSnap;
+        cG += (255 - cG) * whiteSnap;
+        cB += (255 - cB) * whiteSnap;
       }
-    } else if (
-      (normLum >= whiteThresh && normSat <= 24 && localGrad < 20) ||
-      (normLum >= flatShadowMin && normSat <= 22 && localGrad < 14 && minNeighLum >= flatMinNeigh)
-    ) {
-      // Smooth neutral paper/card background melts cleanly to spotless #ffffff
-      data[i] = 255;
-      data[i + 1] = 255;
-      data[i + 2] = 255;
-    } else {
-      // Crisp text, thin fonts, light dates & printed borders stay intact and clear
-      const cAmt =
-        options.scanType === 'nid'
-          ? Math.max(1.06, Math.min(1.22, contrast))
-          : Math.max(1.06, Math.min(1.3, contrast * 1.02));
-      const cLum = Math.max(0, Math.min(normLum, (normLum - 154) * cAmt + 136));
-      if (options.colorMode === 'bw') {
-        const bw = Math.round(cLum);
+
+      const pm = photoMask[p];
+      if (pm > 0.001) {
+        const pR = Math.max(0, Math.min(255, (oR * 0.72 + nR * 0.28 - 128) * photoContrast + 128 + photoBright));
+        const pG = Math.max(0, Math.min(255, (oG * 0.72 + nG * 0.28 - 128) * photoContrast + 128 + photoBright));
+        const pB = Math.max(0, Math.min(255, (oB * 0.72 + nB * 0.28 - 128) * photoContrast + 128 + photoBright));
+        const invPm = 1 - pm;
+        cR = cR * invPm + pR * pm;
+        cG = cG * invPm + pG * pm;
+        cB = cB * invPm + pB * pm;
+      }
+
+      if (isBw) {
+        const bw = Math.max(0, Math.min(255, Math.round(0.299 * cR + 0.587 * cG + 0.114 * cB)));
         data[i] = bw;
         data[i + 1] = bw;
         data[i + 2] = bw;
       } else {
-        const scale = normLum > 1 ? cLum / normLum : 1;
-        data[i] = Math.max(0, Math.min(255, Math.round(normR * scale)));
-        data[i + 1] = Math.max(0, Math.min(255, Math.round(normG * scale)));
-        data[i + 2] = Math.max(0, Math.min(255, Math.round(normB * scale)));
+        data[i] = cR <= 0 ? 0 : cR >= 255 ? 255 : Math.round(cR);
+        data[i + 1] = cG <= 0 ? 0 : cG >= 255 ? 255 : Math.round(cG);
+        data[i + 2] = cB <= 0 ? 0 : cB >= 255 ? 255 : Math.round(cB);
       }
     }
   }
 
-  applySharpen(data, outW, outH, 0.12, photoMask);
+  applySharpen(data, outW, outH, 0.14, photoMask);
   stripOuterPlasticRim(data, outW, outH, rimType, false);
-  if (options.scanType === 'document') {
+  if (isDoc) {
     removeDocumentGlitchBlotches(data, outW, outH, photoMask);
   }
   ctx.putImageData(imageData, 0, 0);
 
-  return outCanvas.toDataURL('image/jpeg', 0.96);
+  return outCanvas.toDataURL('image/jpeg', 0.95);
 }
 
 /**
@@ -1264,427 +1373,4 @@ export async function compressForCloudSync(dataUrl: string, maxBytes = 330_000):
   return out;
 }
 
-function parsePlainTextIntoBlocks(rawText: string): DocumentBlock[] {
-  const lines = rawText.replace(/\r\n/g, '\n').split('\n');
-  const result: DocumentBlock[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim();
-    if (!trimmed) continue;
-    if (/^([•\-*]|\d+[.)])\s+/.test(trimmed)) {
-      result.push({
-        type: 'bullet',
-        text: trimmed.replace(/^([•\-*])\s+/, ''),
-        align: 'left',
-      });
-    } else if (i === 0 && trimmed.length <= 72) {
-      result.push({ type: 'heading', text: trimmed, align: 'left' });
-    } else if (trimmed.length <= 54 && trimmed.endsWith(':')) {
-      result.push({ type: 'subheading', text: trimmed, align: 'left' });
-    } else {
-      result.push({ type: 'paragraph', text: trimmed, align: 'left' });
-    }
-  }
-  return result;
-}
 
-function wrapCanvasText(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  maxWidth: number
-): string[] {
-  const paragraphs = text.replace(/\r\n/g, '\n').split('\n');
-  const lines: string[] = [];
-
-  for (const para of paragraphs) {
-    const clean = para.trim();
-    if (!clean) {
-      lines.push('');
-      continue;
-    }
-    const words = clean.split(/\s+/);
-    let current = '';
-
-    for (const word of words) {
-      const candidate = current ? `${current} ${word}` : word;
-      if (ctx.measureText(candidate).width <= maxWidth) {
-        current = candidate;
-      } else {
-        if (current) {
-          lines.push(current);
-          current = '';
-        }
-        // Fallback character wrapping for very long tokens or CJK strings
-        if (ctx.measureText(word).width > maxWidth) {
-          let chunk = '';
-          for (const ch of Array.from(word)) {
-            if (ctx.measureText(chunk + ch).width > maxWidth && chunk) {
-              lines.push(chunk);
-              chunk = ch;
-            } else {
-              chunk += ch;
-            }
-          }
-          current = chunk;
-        } else {
-          current = word;
-        }
-      }
-    }
-    if (current) lines.push(current);
-  }
-  return lines;
-}
-
-/**
- * Generates a brand-new 200 DPI (1654×2339) pure-white A4 document image from
- * free Gemini structured layout blocks or verbatim text, completely free of shadows/background.
- */
-export function renderStructuredDocumentImage(
-  blocks: DocumentBlock[],
-  colorMode: ColorMode,
-  fallbackText = ''
-): string {
-  const pageW = 1654;
-  const pageH = 2339;
-  const canvas = document.createElement('canvas');
-  canvas.width = pageW;
-  canvas.height = pageH;
-
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return '';
-
-  const resolvedBlocks =
-    blocks.length > 0 ? blocks : parsePlainTextIntoBlocks(fallbackText);
-
-  const fontStack =
-    '"Inter", "Noto Sans", "Noto Sans Bengali", "Noto Sans Arabic", system-ui, -apple-system, "Segoe UI", sans-serif';
-  const inkColor = colorMode === 'bw' ? '#000000' : '#0f172a';
-  const subInkColor = colorMode === 'bw' ? '#111111' : '#1e293b';
-
-  const measureLayoutHeight = (scale: number): number => {
-    const marginX = 148;
-    const maxW = pageW - marginX * 2;
-    let y = 148;
-
-    for (const block of resolvedBlocks) {
-      const isHeading = block.type === 'heading';
-      const isSub = block.type === 'subheading';
-      const isBullet = block.type === 'bullet';
-      const fontSize = Math.round((isHeading ? 42 : isSub ? 32 : 27) * scale);
-      const lineGap = Math.round(fontSize * 1.46);
-      const indent = isBullet ? 52 : 0;
-
-      ctx.font = `${isHeading || isSub ? '700' : '400'} ${fontSize}px ${fontStack}`;
-      const lines = wrapCanvasText(ctx, block.text, maxW - indent);
-      y += lines.length * lineGap;
-      y += Math.round((isHeading ? 24 : isSub ? 16 : isBullet ? 10 : 20) * scale);
-    }
-    return y + 140;
-  };
-
-  let scale = 1.0;
-  while (scale > 0.64 && measureLayoutHeight(scale) > pageH) {
-    scale -= 0.06;
-  }
-
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, pageW, pageH);
-
-  const marginX = 148;
-  const maxW = pageW - marginX * 2;
-  let cursorY = 152;
-
-  for (const block of resolvedBlocks) {
-    if (cursorY > pageH - 110) break;
-
-    const isHeading = block.type === 'heading';
-    const isSub = block.type === 'subheading';
-    const isBullet = block.type === 'bullet';
-    const fontSize = Math.round((isHeading ? 42 : isSub ? 32 : 27) * scale);
-    const lineGap = Math.round(fontSize * 1.46);
-    const indent = isBullet ? 52 : 0;
-    const isRtl = /[\u0590-\u08FF]/.test(block.text);
-
-    ctx.font = `${isHeading || isSub ? '700' : '400'} ${fontSize}px ${fontStack}`;
-    ctx.fillStyle = isHeading ? inkColor : subInkColor;
-    ctx.textBaseline = 'top';
-
-    const cleanText = isBullet
-      ? block.text.replace(/^[•\-*]\s+/, '').trim()
-      : block.text;
-    const lines = wrapCanvasText(ctx, cleanText, maxW - indent);
-
-    const align: CanvasTextAlign = block.align ?? (isRtl ? 'right' : 'left');
-    ctx.textAlign = align;
-    ctx.direction = isRtl ? 'rtl' : 'ltr';
-
-    for (let li = 0; li < lines.length; li++) {
-      if (cursorY + lineGap > pageH - 96) break;
-      const line = lines[li];
-
-      if (isBullet && li === 0) {
-        ctx.textAlign = 'left';
-        ctx.fillText('•', isRtl ? pageW - marginX - 24 : marginX + 14, cursorY);
-        ctx.textAlign = align;
-      }
-
-      let drawX = marginX + indent;
-      if (align === 'center') {
-        drawX = pageW / 2;
-      } else if (align === 'right') {
-        drawX = pageW - marginX - (isBullet ? indent : 0);
-      }
-
-      ctx.fillText(line, drawX, cursorY);
-      cursorY += lineGap;
-    }
-
-    cursorY += Math.round((isHeading ? 24 : isSub ? 16 : isBullet ? 10 : 20) * scale);
-  }
-
-  return canvas.toDataURL('image/jpeg', 0.94);
-}
-
-/**
- * Extracts pure paper-free document contents (text, signatures, stamps, tables, embedded photos)
- * from an already cleaned/warped canvas buffer and centers them onto a spotless pure #ffffff A4 page.
- * Avoids double-running aggressive illumination/sharpening halos over compressed JPEGs.
- */
-function placeCleanContentOnWhiteA4(
-  canvas: HTMLCanvasElement,
-  data: Uint8ClampedArray,
-  outW: number,
-  outH: number,
-  photoMask?: Float32Array
-): string {
-  removeDocumentGlitchBlotches(data, outW, outH, photoMask);
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (ctx) {
-    ctx.putImageData(new ImageData(new Uint8ClampedArray(data), outW, outH), 0, 0);
-  }
-
-  const marginEdge = Math.max(8, Math.round(Math.min(outW, outH) * 0.01));
-  let minX = outW;
-  let minY = outH;
-  let maxX = -1;
-  let maxY = -1;
-
-  // Measure real dark ink / rich colored ink bounds (ignore pale gray stray traces >= 205)
-  for (let y = marginEdge; y < outH - marginEdge; y++) {
-    let rowInk = 0;
-    for (let x = marginEdge; x < outW - marginEdge; x += 2) {
-      const p = (y * outW + x) * 4;
-      const r = data[p];
-      const g = data[p + 1];
-      const b = data[p + 2];
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const sat = Math.max(r, g, b) - Math.min(r, g, b);
-      if (lum < 196 || sat >= 28) {
-        rowInk++;
-      }
-    }
-    if (rowInk >= 2) {
-      if (y < minY) minY = y;
-      if (y > maxY) maxY = y;
-    }
-  }
-
-  for (let x = marginEdge; x < outW - marginEdge; x++) {
-    let colInk = 0;
-    for (let y = Math.max(marginEdge, minY); y <= Math.min(outH - marginEdge - 1, maxY); y += 2) {
-      const p = (y * outW + x) * 4;
-      const r = data[p];
-      const g = data[p + 1];
-      const b = data[p + 2];
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const sat = Math.max(r, g, b) - Math.min(r, g, b);
-      if (lum < 196 || sat >= 28) {
-        colInk++;
-      }
-    }
-    if (colInk >= 2) {
-      if (x < minX) minX = x;
-      if (x > maxX) maxX = x;
-    }
-  }
-
-  const isLandscapePage = outW > outH * 1.08;
-  const pageW = isLandscapePage ? 2339 : 1654;
-  const pageH = isLandscapePage ? 1654 : 2339;
-
-  const whitePage = document.createElement('canvas');
-  whitePage.width = pageW;
-  whitePage.height = pageH;
-  const wCtx = whitePage.getContext('2d');
-  if (!wCtx) return canvas.toDataURL('image/jpeg', 0.96);
-
-  wCtx.fillStyle = '#ffffff';
-  wCtx.fillRect(0, 0, pageW, pageH);
-  wCtx.imageSmoothingEnabled = true;
-  wCtx.imageSmoothingQuality = 'high';
-
-  const contentW = maxX - minX + 1;
-  const contentH = maxY - minY + 1;
-  if (contentW >= outW * 0.08 && contentH >= outH * 0.06) {
-    const padX = Math.round(pageW * 0.06);
-    const padY = Math.round(pageH * 0.055);
-    const availW = pageW - padX * 2;
-    const availH = pageH - padY * 2;
-    const fitScale = Math.min(availW / contentW, availH / contentH);
-    const drawW = Math.round(contentW * fitScale);
-    const drawH = Math.round(contentH * fitScale);
-    const drawX = Math.round((pageW - drawW) / 2);
-    const drawY = Math.round((pageH - drawH) / 2);
-    wCtx.drawImage(canvas, minX, minY, contentW, contentH, drawX, drawY, drawW, drawH);
-    return whitePage.toDataURL('image/jpeg', 0.96);
-  }
-
-  const fitScale = Math.min(pageW / outW, pageH / outH);
-  const drawW = Math.round(outW * fitScale);
-  const drawH = Math.round(outH * fitScale);
-  const drawX = Math.round((pageW - drawW) / 2);
-  const drawY = Math.round((pageH - drawH) / 2);
-  wCtx.drawImage(canvas, 0, 0, outW, outH, drawX, drawY, drawW, drawH);
-  return whitePage.toDataURL('image/jpeg', 0.96);
-}
-
-/**
- * Places an already cleaned, background-removed document scan cleanly onto a pure #ffffff A4 page
- * without compounding thresholding, shrinking content boxes, or generating random blotches.
- */
-export async function regenerateDetailedPlainDocument(
-  cleanedDataUrl: string,
-  colorMode: ColorMode,
-  _contrast = 1.16,
-  _brightness = 4
-): Promise<string> {
-  const img = await loadImageElement(cleanedDataUrl);
-  const srcW = img.naturalWidth || img.width || 1654;
-  const srcH = img.naturalHeight || img.height || 2339;
-  const isLandscape = srcW > srcH * 1.08;
-  const outW = isLandscape ? 2339 : 1654;
-  const outH = isLandscape ? 1654 : 2339;
-
-  if (Math.abs(srcW - outW) <= 4 && Math.abs(srcH - outH) <= 4 && colorMode !== 'bw') {
-    return cleanedDataUrl;
-  }
-
-  const canvas = document.createElement('canvas');
-  canvas.width = outW;
-  canvas.height = outH;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return cleanedDataUrl;
-
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, outW, outH);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-
-  const fitScale = Math.min(outW / srcW, outH / srcH);
-  const drawW = Math.round(srcW * fitScale);
-  const drawH = Math.round(srcH * fitScale);
-  const drawX = Math.round((outW - drawW) / 2);
-  const drawY = Math.round((outH - drawH) / 2);
-  ctx.drawImage(img, 0, 0, srcW, srcH, drawX, drawY, drawW, drawH);
-
-  if (colorMode === 'bw') {
-    const imageData = ctx.getImageData(0, 0, outW, outH);
-    const data = imageData.data;
-    for (let p = 0; p < outW * outH; p++) {
-      const i = p * 4;
-      const bw = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
-      data[i] = bw;
-      data[i + 1] = bw;
-      data[i + 2] = bw;
-    }
-    ctx.putImageData(imageData, 0, 0);
-  }
-
-  return canvas.toDataURL('image/jpeg', 0.96);
-}
-
-/**
- * Post-scan self-repair: applies Gemini's inspected cleanContentBox crop, fixes upright rotation
- * if wrong, strips remaining glitch blotches/shadow boxes, and re-centers onto a full #ffffff A4 page.
- */
-export async function repairDocumentPageFromVerifyBox(
-  pageImageUrl: string,
-  cleanBox: BoundingBox,
-  orientationDegrees: 0 | 90 | 180 | 270,
-  colorMode: ColorMode
-): Promise<string> {
-  const img = await loadImageElement(pageImageUrl);
-  const srcW = img.naturalWidth || img.width || 1654;
-  const srcH = img.naturalHeight || img.height || 2339;
-
-  const cropX = Math.max(0, Math.round((cleanBox.xmin / 1000) * srcW));
-  const cropY = Math.max(0, Math.round((cleanBox.ymin / 1000) * srcH));
-  const cropW = Math.max(
-    48,
-    Math.min(srcW - cropX, Math.round(((cleanBox.xmax - cleanBox.xmin) / 1000) * srcW))
-  );
-  const cropH = Math.max(
-    48,
-    Math.min(srcH - cropY, Math.round(((cleanBox.ymax - cleanBox.ymin) / 1000) * srcH))
-  );
-
-  const rotatedSwapped = orientationDegrees === 90 || orientationDegrees === 270;
-  const effW = rotatedSwapped ? cropH : cropW;
-  const effH = rotatedSwapped ? cropW : cropH;
-  const isLandscape = effW > effH * 1.08;
-
-  const pageW = isLandscape ? 2339 : 1654;
-  const pageH = isLandscape ? 1654 : 2339;
-
-  const canvas = document.createElement('canvas');
-  canvas.width = pageW;
-  canvas.height = pageH;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return pageImageUrl;
-
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, pageW, pageH);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-
-  const padX = Math.round(pageW * 0.06);
-  const padY = Math.round(pageH * 0.055);
-  const fitScale = Math.min((pageW - padX * 2) / effW, (pageH - padY * 2) / effH);
-  const drawW = Math.round(cropW * fitScale);
-  const drawH = Math.round(cropH * fitScale);
-
-  ctx.save();
-  ctx.translate(pageW / 2, pageH / 2);
-  if (orientationDegrees !== 0) {
-    ctx.rotate((orientationDegrees * Math.PI) / 180);
-  }
-  ctx.drawImage(img, cropX, cropY, cropW, cropH, -drawW / 2, -drawH / 2, drawW, drawH);
-  ctx.restore();
-
-  const imageData = ctx.getImageData(0, 0, pageW, pageH);
-  const data = imageData.data;
-
-  stripOuterPlasticRim(data, pageW, pageH, 'document', false);
-  removePaperDustSpeckles(data, pageW, pageH);
-
-  for (let p = 0; p < pageW * pageH; p++) {
-    const i = p * 4;
-    const r = data[i];
-    const g = data[i + 1];
-    const b = data[i + 2];
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    const sat = Math.max(r, g, b) - Math.min(r, g, b);
-    if (lum >= 198 && sat <= 24) {
-      data[i] = 255;
-      data[i + 1] = 255;
-      data[i + 2] = 255;
-    } else if (colorMode === 'bw') {
-      const bw = Math.round(lum);
-      data[i] = bw;
-      data[i + 1] = bw;
-      data[i + 2] = bw;
-    }
-  }
-
-  return placeCleanContentOnWhiteA4(canvas, data, pageW, pageH);
-}

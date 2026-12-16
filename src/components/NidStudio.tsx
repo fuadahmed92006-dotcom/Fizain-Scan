@@ -118,8 +118,8 @@ export function NidStudio({
   const [title, setTitle] = useState('National ID Card');
   const [titleEditedManually, setTitleEditedManually] = useState(false);
   const [copies, setCopies] = useState(1);
-  const [contrast, setContrast] = useState(1.2);
-  const [brightness, setBrightness] = useState(6);
+  const [contrast, setContrast] = useState(1.1);
+  const [brightness, setBrightness] = useState(0);
   const [pageOrientation, setPageOrientation] = useState<'portrait' | 'landscape'>('portrait');
 
   const [front, setFront] = useState<CapturedSide | null>(null);
@@ -186,8 +186,8 @@ export function NidStudio({
           setTitle(d.title || 'National ID Card');
           setTitleEditedManually(Boolean(d.titleEditedManually));
           setCopies(d.copies || 1);
-          setContrast(d.contrast ?? 1.2);
-          setBrightness(d.brightness ?? 6);
+          setContrast(d.contrast ?? 1.1);
+          setBrightness(d.brightness ?? 0);
           setPageOrientation(d.pageOrientation === 'landscape' ? 'landscape' : 'portrait');
           setFront(d.front);
           setBack(d.back);

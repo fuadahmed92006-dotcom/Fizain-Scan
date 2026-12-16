@@ -19,13 +19,11 @@ import {
   RotateCw,
   Share2,
   SlidersHorizontal,
-  Sparkles,
   Trash2,
 } from 'lucide-react';
 import type {
   BoundingBox,
   ColorMode,
-  DocumentBlock,
   DocumentExtractResponse,
   ExportMode,
   ScanJob,
@@ -37,13 +35,8 @@ import {
   compressForCloudSync,
   detectQuadFromImageUrl,
   processAndEnhanceScan,
-  regenerateDetailedPlainDocument,
-  renderStructuredDocumentImage,
 } from '../lib/imageProcessor';
-import {
-  refineQuadWithBoundingBox,
-  type QuadPoints,
-} from '../lib/perspectiveScanner';
+import type { QuadPoints } from '../lib/perspectiveScanner';
 import { generateDocumentA4Pdf } from '../lib/pdfGenerator';
 import { notifyScanDevices } from '../lib/webPush';
 import {
@@ -84,9 +77,6 @@ interface DocumentPageState {
   id: string;
   rawImage: string;
   enhancedImage: string | null;
-  layoutBlocks: DocumentBlock[];
-  regeneratedImage: string | null;
-  pageSourceMode: 'regenerated' | 'photo';
   quad: QuadPoints | null;
   boundingBox: BoundingBox;
   uprightRotation: 0 | 90 | 180 | 270;
@@ -177,6 +167,8 @@ export function DocumentStudio({
   const draftExpiresAtRef = useRef<number | undefined>(undefined);
   const lastAutoSyncedSigRef = useRef<string>('');
   const lastPushNotifiedKeyRef = useRef<string>('');
+  const reprocessSeqRef = useRef<Record<string, number>>({});
+  const sliderTimerRef = useRef<Record<string, number>>({});
   const liveStateRef = useRef({
     user,
     ownerUid,
@@ -229,7 +221,26 @@ export function DocumentStudio({
         const d = res.data;
         draftExpiresAtRef.current = res.expiresAtMs;
         if (Array.isArray(d.pages) && d.pages.length > 0) {
-          setPages(d.pages.map((p) => ({ ...p, pageScale: p.pageScale ?? 100, extracting: false })));
+          setPages(
+            d.pages.map((p) => ({
+              id: p.id || makePageId(),
+              rawImage: p.rawImage,
+              enhancedImage: p.enhancedImage ?? null,
+              quad: p.quad ?? null,
+              boundingBox: p.boundingBox ?? { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
+              uprightRotation:
+                p.uprightRotation === 90 || p.uprightRotation === 180 || p.uprightRotation === 270
+                  ? p.uprightRotation
+                  : 0,
+              extractedText: p.extractedText || '',
+              language: p.language || 'Auto-detected',
+              contrast: typeof p.contrast === 'number' ? p.contrast : 1.12,
+              brightness: typeof p.brightness === 'number' ? p.brightness : 0,
+              pageScale: p.pageScale ?? 100,
+              extracting: false,
+              loadedSynced: Boolean(p.loadedSynced),
+            }))
+          );
           setActivePageIndex(Math.max(0, Math.min(d.pages.length - 1, d.activePageIndex || 0)));
           setTitle(d.title || 'Scanned Document');
           setTitleEditedManually(Boolean(d.titleEditedManually));
@@ -320,16 +331,13 @@ export function DocumentStudio({
       id: makePageId(),
       rawImage: editingJob.frontImageData,
       enhancedImage: editingJob.frontImageData,
-      layoutBlocks: [],
-      regeneratedImage: null,
-      pageSourceMode: 'photo',
       quad: null,
       boundingBox: { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
       uprightRotation: 0,
       extractedText: editingJob.extractedText,
       language: editingJob.language,
-      contrast: 1.18,
-      brightness: 2,
+      contrast: 1.12,
+      brightness: 0,
       pageScale: savedScales?.[0] ?? 100,
       extracting: false,
       loadedSynced: true,
@@ -348,16 +356,13 @@ export function DocumentStudio({
                 id: sp.id || makePageId(),
                 rawImage: sp.imageData,
                 enhancedImage: sp.imageData,
-                layoutBlocks: [],
-                regeneratedImage: null,
-                pageSourceMode: 'photo',
                 quad: null,
                 boundingBox: { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
                 uprightRotation: 0,
                 extractedText: sp.extractedText,
                 language: sp.language || editingJob.language,
-                contrast: 1.18,
-                brightness: 2,
+                contrast: 1.12,
+                brightness: 0,
                 pageScale: savedScales?.[idx] ?? 100,
                 extracting: false,
                 loadedSynced: true,
@@ -381,80 +386,80 @@ export function DocumentStudio({
     };
   }, [editingJob, user]);
 
+  const updatePageById = useCallback((pageId: string, updater: (prev: DocumentPageState) => DocumentPageState) => {
+    setPages((prev) => prev.map((p) => (p.id === pageId ? updater(p) : p)));
+  }, []);
+
+  useEffect(() => {
+    const timers = sliderTimerRef.current;
+    return () => {
+      for (const id of Object.values(timers)) {
+        window.clearTimeout(id);
+      }
+    };
+  }, []);
+
   // Re-render all pages cleanly whenever global colorMode switches
   const prevColorModeRef = useRef<ColorMode>(colorMode);
   useEffect(() => {
     if (prevColorModeRef.current === colorMode) return;
     prevColorModeRef.current = colorMode;
-    if (pages.length === 0) return;
+    const snapshot = liveStateRef.current.pages;
+    if (snapshot.length === 0) return;
 
     let cancelled = false;
-    void (async () => {
-      const updated = await Promise.all(
-        pages.map(async (p) => {
-          const nextEnhanced = await processAndEnhanceScan(p.rawImage, {
-            quad: p.quad,
-            boundingBox: p.boundingBox,
-            uprightRotation: p.uprightRotation,
-            disableAutoTurn: true,
-            colorMode,
-            scanType: 'document',
-            contrast: p.contrast,
-            brightness: p.brightness,
-          });
-          const nextWhitePage = await regenerateDetailedPlainDocument(
-            nextEnhanced,
-            colorMode,
-            p.contrast,
-            p.brightness
-          );
-          return {
-            ...p,
+    const seqById: Record<string, number> = {};
+    for (const p of snapshot) {
+      const nextSeq = (reprocessSeqRef.current[p.id] ?? 0) + 1;
+      reprocessSeqRef.current[p.id] = nextSeq;
+      seqById[p.id] = nextSeq;
+    }
+
+    void Promise.all(
+      snapshot.map(async (p) => {
+        const nextEnhanced = await processAndEnhanceScan(p.rawImage, {
+          quad: p.quad,
+          boundingBox: p.boundingBox,
+          uprightRotation: p.uprightRotation,
+          disableAutoTurn: true,
+          colorMode,
+          scanType: 'document',
+          contrast: p.contrast,
+          brightness: p.brightness,
+        });
+        if (!cancelled && reprocessSeqRef.current[p.id] === seqById[p.id]) {
+          updatePageById(p.id, (curr) => ({
+            ...curr,
             enhancedImage: nextEnhanced,
-            regeneratedImage: nextWhitePage,
-            pageSourceMode: p.pageSourceMode,
             loadedSynced: false,
-          };
-        })
-      );
-      if (!cancelled) {
-        setPages(updated);
-      }
-    })();
+          }));
+        }
+      })
+    );
 
     return () => {
       cancelled = true;
     };
-  }, [colorMode, pages]);
-
-  const updatePageById = useCallback((pageId: string, updater: (prev: DocumentPageState) => DocumentPageState) => {
-    setPages((prev) => prev.map((p) => (p.id === pageId ? updater(p) : p)));
-  }, []);
+  }, [colorMode, updatePageById]);
 
   const reprocessPageImage = useCallback(
     async (page: DocumentPageState) => {
-      const activeMode = colorModeRef.current;
+      const seq = (reprocessSeqRef.current[page.id] ?? 0) + 1;
+      reprocessSeqRef.current[page.id] = seq;
       const nextEnhanced = await processAndEnhanceScan(page.rawImage, {
         quad: page.quad,
         boundingBox: page.boundingBox,
         uprightRotation: page.uprightRotation,
         disableAutoTurn: true,
-        colorMode: activeMode,
+        colorMode: colorModeRef.current,
         scanType: 'document',
         contrast: page.contrast,
         brightness: page.brightness,
       });
-      const nextWhitePage = await regenerateDetailedPlainDocument(
-        nextEnhanced,
-        activeMode,
-        page.contrast,
-        page.brightness
-      );
+      if (reprocessSeqRef.current[page.id] !== seq) return;
       updatePageById(page.id, (curr) => ({
         ...curr,
         enhancedImage: nextEnhanced,
-        regeneratedImage: nextWhitePage,
-        pageSourceMode: curr.pageSourceMode,
         loadedSynced: false,
       }));
     },
@@ -492,16 +497,13 @@ export function DocumentStudio({
       id: pageId,
       rawImage: dataUrl,
       enhancedImage: null,
-      layoutBlocks: [],
-      regeneratedImage: null,
-      pageSourceMode: 'regenerated',
       quad: detectedQuad,
       boundingBox: fullBox,
       uprightRotation: initialOrient,
       extractedText: immediateText,
       language: 'Auto-detected',
-      contrast: 1.18,
-      brightness: 2,
+      contrast: 1.12,
+      brightness: 0,
       pageScale: 100,
       extracting: Boolean(user),
       loadedSynced: false,
@@ -548,8 +550,15 @@ export function DocumentStudio({
       draftExpiresAtRef.current = exp;
     });
 
+    if (sliderTimerRef.current[pageId]) {
+      window.clearTimeout(sliderTimerRef.current[pageId]);
+      delete sliderTimerRef.current[pageId];
+    }
+    const seq = (reprocessSeqRef.current[pageId] ?? 0) + 1;
+    reprocessSeqRef.current[pageId] = seq;
+
     try {
-      // Stage 1: Straighten perspective & crop outer background with crisp edge check
+      // Straighten perspective, remove background, and whiten paper while preserving text & images
       const resolvedQuad = detectedQuad ?? (await detectQuadFromImageUrl(dataUrl, 'document'));
       const enhanced = await processAndEnhanceScan(dataUrl, {
         quad: resolvedQuad,
@@ -558,51 +567,31 @@ export function DocumentStudio({
         disableAutoTurn: true,
         colorMode: colorModeRef.current,
         scanType: 'document',
-        contrast: 1.18,
-        brightness: 2,
+        contrast: 1.12,
+        brightness: 0,
       });
-      // Stage 2: Extract paper contents cleanly without paper onto pure #ffffff white page
-      const whitePage = await regenerateDetailedPlainDocument(
-        enhanced,
-        colorModeRef.current,
-        1.18,
-        2
-      );
+
+      if (reprocessSeqRef.current[pageId] !== seq) return;
 
       updatePageById(pageId, (curr) => ({
         ...curr,
         quad: resolvedQuad,
         uprightRotation: initialOrient,
         enhancedImage: enhanced,
-        regeneratedImage: whitePage,
-        pageSourceMode: 'regenerated',
         loadedSynced: false,
       }));
-      setStatusMessage('Document captured, edges cleaned, and contents placed on pure white page.');
+      setStatusMessage(
+        user ? 'Paper cropped and whitened. Reading text...' : 'Document scanned and ready.'
+      );
 
       // Flush crisp single-pass page to draft store immediately
       const nextPagesSnapshot = retakeTargetId
         ? pages.map((p) =>
             p.id === retakeTargetId
-              ? {
-                  ...basePage,
-                  quad: resolvedQuad,
-                  enhancedImage: enhanced,
-                  regeneratedImage: whitePage,
-                  pageSourceMode: 'regenerated' as const,
-                }
+              ? { ...basePage, quad: resolvedQuad, enhancedImage: enhanced }
               : p
           )
-        : [
-            ...pages,
-            {
-              ...basePage,
-              quad: resolvedQuad,
-              enhancedImage: enhanced,
-              regeneratedImage: whitePage,
-              pageSourceMode: 'regenerated' as const,
-            },
-          ];
+        : [...pages, { ...basePage, quad: resolvedQuad, enhancedImage: enhanced }];
       void saveStudioDraft(
         'document',
         {
@@ -664,39 +653,22 @@ export function DocumentStudio({
                   : 0;
               const totalOrient = ((initialOrient + deltaOrient) % 360) as 0 | 90 | 180 | 270;
 
-              let finalQuad = resolvedQuad;
-              let trimmedByAi = false;
-              if (resolvedQuad && data.boundingBox) {
-                const b = data.boundingBox;
-                const trimsEdge = b.ymin >= 25 || b.xmin >= 25 || b.ymax <= 975 || b.xmax <= 975;
-                const saneSpan = b.xmax - b.xmin >= 600 && b.ymax - b.ymin >= 600;
-                if (trimsEdge && saneSpan) {
-                  finalQuad = refineQuadWithBoundingBox(resolvedQuad, b, initialOrient, false);
-                  trimmedByAi = true;
-                }
-              }
-
-              const nextBox = !finalQuad && data.boundingBox ? data.boundingBox : fullBox;
+              const nextBox = !resolvedQuad && data.boundingBox ? data.boundingBox : fullBox;
+              const needsReprocess =
+                deltaOrient !== 0 || (!resolvedQuad && Boolean(data.boundingBox));
 
               let finalEnhanced = enhanced;
-              let finalWhitePage = whitePage;
-              if ((!finalQuad && data.boundingBox) || trimmedByAi || deltaOrient !== 0) {
+              if (needsReprocess && reprocessSeqRef.current[pageId] === seq) {
                 finalEnhanced = await processAndEnhanceScan(dataUrl, {
-                  quad: finalQuad,
+                  quad: resolvedQuad,
                   boundingBox: nextBox,
                   uprightRotation: totalOrient,
                   disableAutoTurn: true,
                   colorMode: colorModeRef.current,
                   scanType: 'document',
-                  contrast: 1.15,
-                  brightness: 4,
+                  contrast: 1.12,
+                  brightness: 0,
                 });
-                finalWhitePage = await regenerateDetailedPlainDocument(
-                  finalEnhanced,
-                  colorModeRef.current,
-                  1.15,
-                  4
-                );
               }
 
               const extractedName =
@@ -710,25 +682,31 @@ export function DocumentStudio({
                 }
               }
 
-              const nextBlocks = Array.isArray(data.blocks) ? data.blocks : [];
               const nextText = data.extractedText || immediateText;
 
-              updatePageById(pageId, (curr) => ({
-                ...curr,
-                quad: finalQuad,
-                boundingBox: nextBox,
-                uprightRotation: totalOrient,
-                enhancedImage: finalEnhanced,
-                regeneratedImage: finalWhitePage,
-                pageSourceMode: curr.pageSourceMode,
-                language: data.detectedLanguage || curr.language,
-                extractedText: nextText,
-                layoutBlocks: nextBlocks,
-                extracting: false,
-                loadedSynced: false,
-              }));
+              updatePageById(pageId, (curr) => {
+                const canUpdateImage =
+                  needsReprocess &&
+                  curr.quad === resolvedQuad &&
+                  curr.uprightRotation === initialOrient &&
+                  reprocessSeqRef.current[pageId] === seq;
+                return {
+                  ...curr,
+                  ...(canUpdateImage
+                    ? {
+                        boundingBox: nextBox,
+                        uprightRotation: totalOrient,
+                        enhancedImage: finalEnhanced,
+                        loadedSynced: false,
+                      }
+                    : {}),
+                  language: data.detectedLanguage || curr.language,
+                  extractedText: nextText,
+                  extracting: false,
+                };
+              });
 
-              setStatusMessage(`Ready · Clean white A4 page (${data.detectedLanguage}).`);
+              setStatusMessage('Document ready.');
             } else {
               updatePageById(pageId, (curr) => ({ ...curr, extracting: false }));
             }
@@ -745,45 +723,45 @@ export function DocumentStudio({
 
   const handleApplyCornerAdjust = async (pageId: string, nextQuad: QuadPoints) => {
     setAdjustingPageId(null);
-    const target = pages.find((p) => p.id === pageId);
+    const target = liveStateRef.current.pages.find((p) => p.id === pageId) ?? pages.find((p) => p.id === pageId);
     if (!target) return;
+    if (sliderTimerRef.current[pageId]) {
+      window.clearTimeout(sliderTimerRef.current[pageId]);
+      delete sliderTimerRef.current[pageId];
+    }
+    const seq = (reprocessSeqRef.current[pageId] ?? 0) + 1;
+    reprocessSeqRef.current[pageId] = seq;
     const enhanced = await processAndEnhanceScan(target.rawImage, {
       quad: nextQuad,
       uprightRotation: target.uprightRotation,
       disableAutoTurn: true,
-      colorMode,
+      colorMode: colorModeRef.current,
       scanType: 'document',
       contrast: target.contrast,
       brightness: target.brightness,
     });
-    const whitePage = await regenerateDetailedPlainDocument(
-      enhanced,
-      colorMode,
-      target.contrast,
-      target.brightness
-    );
+    if (reprocessSeqRef.current[pageId] !== seq) return;
     updatePageById(pageId, (curr) => ({
       ...curr,
       quad: nextQuad,
       enhancedImage: enhanced,
-      regeneratedImage: whitePage,
-      pageSourceMode: 'regenerated',
       loadedSynced: false,
     }));
-    setStatusMessage('Perspective corners applied · Placed on white A4.');
+    setStatusMessage('Corners updated.');
   };
 
   const getPageSheetImage = (page: DocumentPageState | null): string | null => {
-    if (!page) return null;
-    return page.pageSourceMode === 'regenerated' && page.regeneratedImage
-      ? page.regeneratedImage
-      : page.enhancedImage;
+    return page?.enhancedImage ?? null;
   };
 
   const activeSheetImage = getPageSheetImage(activePage);
 
   const handleRotateActivePage = async () => {
     if (!activePage) return;
+    if (sliderTimerRef.current[activePage.id]) {
+      window.clearTimeout(sliderTimerRef.current[activePage.id]);
+      delete sliderTimerRef.current[activePage.id];
+    }
     const nextRot = ((activePage.uprightRotation + 90) % 360) as 0 | 90 | 180 | 270;
     const updatedPage: DocumentPageState = {
       ...activePage,
@@ -795,6 +773,19 @@ export function DocumentStudio({
     await reprocessPageImage(updatedPage);
   };
 
+  const scheduleSliderReprocess = (updatedPage: DocumentPageState) => {
+    const pageId = updatedPage.id;
+    reprocessSeqRef.current[pageId] = (reprocessSeqRef.current[pageId] ?? 0) + 1;
+    if (sliderTimerRef.current[pageId]) {
+      window.clearTimeout(sliderTimerRef.current[pageId]);
+    }
+    sliderTimerRef.current[pageId] = window.setTimeout(() => {
+      delete sliderTimerRef.current[pageId];
+      const latest = liveStateRef.current.pages.find((p) => p.id === pageId) ?? updatedPage;
+      void reprocessPageImage(latest);
+    }, 120);
+  };
+
   const handleContrastChange = (nextContrast: number) => {
     if (!activePage) return;
     const updatedPage: DocumentPageState = {
@@ -803,7 +794,7 @@ export function DocumentStudio({
       loadedSynced: false,
     };
     updatePageById(activePage.id, () => updatedPage);
-    void reprocessPageImage(updatedPage);
+    scheduleSliderReprocess(updatedPage);
   };
 
   const handleBrightnessChange = (nextBrightness: number) => {
@@ -814,7 +805,7 @@ export function DocumentStudio({
       loadedSynced: false,
     };
     updatePageById(activePage.id, () => updatedPage);
-    void reprocessPageImage(updatedPage);
+    scheduleSliderReprocess(updatedPage);
   };
 
   const handlePageScaleChange = (nextScale: number) => {
@@ -850,44 +841,6 @@ export function DocumentStudio({
     setStatusMessage('Page removed from document.');
   };
 
-  const handleRegeneratePage = async () => {
-    if (!activePage) return;
-    const baseClean =
-      activePage.enhancedImage ||
-      (await processAndEnhanceScan(activePage.rawImage, {
-        quad: activePage.quad,
-        boundingBox: activePage.boundingBox,
-        uprightRotation: activePage.uprightRotation,
-        disableAutoTurn: true,
-        colorMode,
-        scanType: 'document',
-        contrast: activePage.contrast,
-        brightness: activePage.brightness,
-      }));
-    const regen =
-      activePage.layoutBlocks.length > 0 || activePage.extractedText.trim().length > 0
-        ? renderStructuredDocumentImage(
-            activePage.layoutBlocks,
-            colorMode,
-            activePage.extractedText
-          )
-        : await regenerateDetailedPlainDocument(
-            baseClean,
-            colorMode,
-            activePage.contrast,
-            activePage.brightness
-          );
-    updatePageById(activePage.id, (curr) => ({
-      ...curr,
-      enhancedImage: baseClean,
-      regeneratedImage: regen,
-      pageSourceMode: 'regenerated',
-      loadedSynced: false,
-    }));
-    setPreviewTab('scan');
-    setStatusMessage(`Generated crisp typeset A4 Page ${activePageIndex + 1}.`);
-  };
-
   const getPdfPageInputs = () =>
     pages
       .map((p) => ({
@@ -900,15 +853,12 @@ export function DocumentStudio({
   // Real-time automatic Google account sync whenever pages or settings update
   useEffect(() => {
     if (!draftHydrated || !user || pages.length === 0) return;
-    const readyPages = pages.every((p) => Boolean(p.regeneratedImage || p.enhancedImage));
+    const readyPages = pages.every((p) => Boolean(p.enhancedImage));
     if (!readyPages) return;
 
     const allLoadedSynced = pages.every((p) => p.loadedSynced);
     const sig = `${user.uid}|${savedId || ''}|${pages
-      .map(
-        (p) =>
-          `${p.id}:${p.enhancedImage?.length || 0}:${p.regeneratedImage?.length || 0}:${p.pageSourceMode}:${p.extractedText.length}`
-      )
+      .map((p) => `${p.id}:${p.enhancedImage?.length || 0}:${p.extractedText.length}`)
       .join(',')}|${title}|${colorMode}|${exportMode}|${fontSize}|${lineHeight}|${textAlign}|${copies}`;
 
     if (allLoadedSynced) {
@@ -922,10 +872,7 @@ export function DocumentStudio({
         try {
           const compressedPages = await Promise.all(
             pages.map(async (p) => {
-              const img =
-                p.pageSourceMode === 'regenerated' && p.regeneratedImage
-                  ? p.regeneratedImage
-                  : p.enhancedImage || p.rawImage;
+              const img = p.enhancedImage || p.rawImage;
               const compressed = await compressForCloudSync(img);
               return {
                 imageData: compressed,
@@ -1022,10 +969,7 @@ export function DocumentStudio({
       if (snap.pages.length === 0) return;
       const compressedPages = await Promise.all(
         snap.pages.map(async (p) => {
-          const img =
-            p.pageSourceMode === 'regenerated' && p.regeneratedImage
-              ? p.regeneratedImage
-              : p.enhancedImage || p.rawImage;
+          const img = p.enhancedImage || p.rawImage;
           const compressed = await compressForCloudSync(img);
           return {
             imageData: compressed,
@@ -1354,7 +1298,7 @@ export function DocumentStudio({
               A4 Page {activePageIndex + 1} of {pages.length}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {colorMode === 'bw' ? 'Black & White' : 'Full Color'} · Pure White Paper · Photos &amp; Text Safe
+              {colorMode === 'bw' ? 'Black & White' : 'Full Color'}
             </p>
           </div>
 
@@ -1403,38 +1347,16 @@ export function DocumentStudio({
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
-            {activePage?.regeneratedImage && (
-              <button
-                type="button"
-                onClick={() => {
-                  updatePageById(activePage.id, (curr) => ({ ...curr, pageSourceMode: 'regenerated' }));
-                  setPreviewTab('scan');
-                }}
-                className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap inline-flex items-center gap-1 cursor-pointer ${
-                  previewTab === 'scan' && activePage.pageSourceMode === 'regenerated'
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                <Sparkles className="w-3 h-3 text-blue-600" />
-                <span>White Page</span>
-              </button>
-            )}
             <button
               type="button"
-              onClick={() => {
-                if (activePage) {
-                  updatePageById(activePage.id, (curr) => ({ ...curr, pageSourceMode: 'photo' }));
-                }
-                setPreviewTab('scan');
-              }}
+              onClick={() => setPreviewTab('scan')}
               className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                previewTab === 'scan' && (!activePage?.regeneratedImage || activePage.pageSourceMode === 'photo')
+                previewTab === 'scan'
                   ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
                   : 'text-slate-600 dark:text-slate-400'
               }`}
             >
-              Cleaned Photo
+              Scanned Page
             </button>
             <button
               type="button"
@@ -1445,7 +1367,7 @@ export function DocumentStudio({
                   : 'text-slate-600 dark:text-slate-400'
               }`}
             >
-              Typeset Text
+              Extracted Text
             </button>
           </div>
 
@@ -1726,21 +1648,9 @@ export function DocumentStudio({
             <label htmlFor="doc-text-editor" className="font-medium">
               Page {activePageIndex + 1} Text (Editable · Any Language)
             </label>
-            <div className="flex items-center gap-2.5">
-              {activePage && (activePage.enhancedImage || activePage.rawImage) && (
-                <button
-                  type="button"
-                  onClick={() => void handleRegeneratePage()}
-                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40 transition-colors cursor-pointer"
-                >
-                  <Sparkles className="w-3 h-3" />
-                  <span>Regenerate Page</span>
-                </button>
-              )}
-              <span className="font-mono tabular-nums text-slate-400">
-                {(activePage?.extractedText.length ?? 0).toLocaleString()} chars
-              </span>
-            </div>
+            <span className="font-mono tabular-nums text-slate-400">
+              {(activePage?.extractedText.length ?? 0).toLocaleString()} chars
+            </span>
           </div>
           <textarea
             id="doc-text-editor"

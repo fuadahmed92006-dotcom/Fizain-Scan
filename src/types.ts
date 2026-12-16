@@ -83,12 +83,6 @@ export interface NidAnalyzeResponse {
   detectedName?: string;
 }
 
-export interface DocumentBlock {
-  type: 'heading' | 'subheading' | 'paragraph' | 'bullet';
-  text: string;
-  align?: 'left' | 'center' | 'right';
-}
-
 export interface DocumentExtractResponse {
   detectedLanguage: string;
   suggestedTitle: string;
@@ -96,24 +90,16 @@ export interface DocumentExtractResponse {
   extractedText: string;
   boundingBox: BoundingBox;
   orientationDegrees?: 0 | 90 | 180 | 270;
-  blocks?: DocumentBlock[];
 }
 
 export interface LiveVisionResponse {
   objectType: string;
-  visibleObjects?: string[];
-  avoidObjects?: string[];
-  targetSummary?: string;
   isDocument: boolean;
   angleOk?: boolean;
   placementOk?: boolean;
-  poseReady?: boolean;
-  meshVerified?: boolean;
-  textAnchoredA4?: boolean;
+  hasPlasticSleeve?: boolean;
   orientationDegrees?: 0 | 90 | 180 | 270;
   guidance?: string;
-  liveText: string;
-  detectedName: string;
   corners: Array<{ x: number; y: number }> | null; // 4 corners [TL, TR, BR, BL] normalized 0..1000
 }
 

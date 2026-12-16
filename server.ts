@@ -287,14 +287,13 @@ async function startServer() {
                 'CRITICAL RULES: Do NOT translate, paraphrase, summarize, fix spelling, or alter any text. Preserve line breaks and paragraph structure faithfully. ' +
                 'Inspect text baselines and headers carefully to return orientationDegrees (0, 90, 180, or 270 clockwise rotation needed to turn THIS image upright right-side-up: 0 = already upright, 90 = turn 90° CW, 180 = upside-down, 270 = turn 270° CW). ' +
                 'If the document contains a Name field in ANY language (e.g. Name:, Full Name:, Applicant Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, Nama:, 姓名:, etc. — ignoring Father/Mother/Guardian fields), put that person\'s exact name in detectedName (empty string if none). ' +
-                'Also return blocks (ordered array of {type: "heading" | "subheading" | "paragraph" | "bullet", text, align: "left" | "center" | "right"}) reproducing the document layout verbatim so it can be rendered onto a crisp white A4 page. ' +
-                'Look closely at all 4 borders of this image: detect the EXACT opaque paper page bounding box (ymin, xmin, ymax, xmax from 0 to 1000) tightly hugging ONLY the physical paper edges — strictly EXCLUDE any clear/frosted lamination plastic pouch rim, sealed sleeve flap, cast fold shadow, finger, or dark desk sliver (return 0,0,1000,1000 ONLY if pure clean paper fills the image edge-to-edge without any background or plastic border). Identify the primary language name, and provide suggestedTitle (use detectedName if present, otherwise a short 3-6 word document title).',
+                'Look closely at all 4 borders of this image: detect the full physical paper sheet bounding box (ymin, xmin, ymax, xmax from 0 to 1000) INCLUDING all white margins, headers, images, photos, and printed designs — exclude only remaining outer desk background, fingers, or lamination plastic rim (return 0,0,1000,1000 if clean paper already fills the image edge-to-edge). Identify the primary language name, and provide suggestedTitle (use detectedName if present, otherwise a short 3-6 word document title).',
             },
           ],
         },
         config: {
           systemInstruction:
-            'You are a Triple-AI high-accuracy multilingual optical character recognition and document boundary engine combining Gemini Vision with Google Cloud Vision OCR and Google Drive OCR. Never alter, translate, or omit source text. Output exact verbatim transcription, layout blocks, and tight paper-only bounds excluding lamination plastic or desk background.',
+            'You are a high-accuracy multilingual OCR engine combining Gemini Vision with Google Cloud Vision OCR and Google Drive OCR. Never alter, translate, or omit source text. Output exact verbatim transcription and full physical paper bounds excluding outer desk background or lamination plastic.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
@@ -305,25 +304,12 @@ async function startServer() {
               suggestedTitle: { type: Type.STRING, description: 'detectedName if present, else short 3-6 word title' },
               orientationDegrees: { type: Type.INTEGER, description: '0, 90, 180, or 270 clockwise rotation needed to read upright' },
               extractedText: { type: Type.STRING, description: 'Exact verbatim text preserving line breaks' },
-              blocks: {
-                type: Type.ARRAY,
-                description: 'Ordered layout blocks reproducing headings, paragraphs, and bullets verbatim',
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    type: { type: Type.STRING, description: 'heading, subheading, paragraph, or bullet' },
-                    text: { type: Type.STRING, description: 'Exact verbatim text of this block' },
-                    align: { type: Type.STRING, description: 'left, center, or right' },
-                  },
-                  required: ['type', 'text'],
-                },
-              },
               ymin: { type: Type.INTEGER, description: 'Document top edge 0-1000' },
               xmin: { type: Type.INTEGER, description: 'Document left edge 0-1000' },
               ymax: { type: Type.INTEGER, description: 'Document bottom edge 0-1000' },
               xmax: { type: Type.INTEGER, description: 'Document right edge 0-1000' },
             },
-            required: ['detectedLanguage', 'detectedName', 'suggestedTitle', 'orientationDegrees', 'extractedText', 'blocks', 'ymin', 'xmin', 'ymax', 'xmax'],
+            required: ['detectedLanguage', 'detectedName', 'suggestedTitle', 'orientationDegrees', 'extractedText', 'ymin', 'xmin', 'ymax', 'xmax'],
           },
         },
       });
@@ -334,34 +320,18 @@ async function startServer() {
         suggestedTitle?: string;
         orientationDegrees?: number;
         extractedText?: string;
-        blocks?: Array<{ type?: string; text?: string; align?: string }>;
         ymin?: number;
         xmin?: number;
         ymax?: number;
         xmax?: number;
       };
 
-      const ymin = Math.max(0, Math.min(900, Number(parsed.ymin ?? 20)));
-      const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? 20)));
-      const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 980)));
-      const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 980)));
+      const ymin = Math.max(0, Math.min(900, Number(parsed.ymin ?? 0)));
+      const xmin = Math.max(0, Math.min(900, Number(parsed.xmin ?? 0)));
+      const ymax = Math.max(ymin + 50, Math.min(1000, Number(parsed.ymax ?? 1000)));
+      const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 1000)));
       const detectedName = typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '';
       const rawTitle = typeof parsed.suggestedTitle === 'string' ? parsed.suggestedTitle.trim() : '';
-
-      const blocks = Array.isArray(parsed.blocks)
-        ? parsed.blocks
-            .filter((b) => typeof b?.text === 'string' && b.text.trim().length > 0)
-            .slice(0, 120)
-            .map((b) => ({
-              type:
-                b.type === 'heading' || b.type === 'subheading' || b.type === 'bullet'
-                  ? b.type
-                  : ('paragraph' as const),
-              text: String(b.text).trim(),
-              align:
-                b.align === 'center' || b.align === 'right' ? b.align : ('left' as const),
-            }))
-        : [];
 
       const rawOrient = Number(parsed.orientationDegrees ?? 0);
       let orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
@@ -387,7 +357,6 @@ async function startServer() {
         orientationDegrees,
         extractedText: mergedExtractedText,
         boundingBox: { ymin, xmin, ymax, xmax },
-        blocks,
       });
     } catch (err) {
       const formatted = formatGeminiError(err);
@@ -407,22 +376,6 @@ async function startServer() {
 
     try {
       const ai = getGeminiClient();
-      const driveToken =
-        mode !== 'passport'
-          ? resolveDriveAccessTokenHeader(req.headers['x-drive-access-token'])
-          : null;
-      const [vision, driveOcr] = await Promise.all([
-        analyzeWithCloudVision(
-          validated.imageBase64,
-          mode === 'passport'
-            ? ['DOCUMENT_TEXT_DETECTION', 'OBJECT_LOCALIZATION', 'FACE_DETECTION', 'LABEL_DETECTION']
-            : ['DOCUMENT_TEXT_DETECTION', 'OBJECT_LOCALIZATION', 'LABEL_DETECTION'],
-          resolveCloudVisionApiKey(),
-          1600
-        ),
-        extractTextWithGoogleDriveOcr(validated.imageBase64, validated.mimeType, driveToken, 1900),
-      ]);
-      const fusedGrounding = buildFusedGroundingPrompt(vision, driveOcr);
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: {
@@ -435,81 +388,54 @@ async function startServer() {
             },
             {
               text:
-                `Analyze this live camera frame with a sharp, careful HUMAN VISUAL BRAIN (active scan mode: ${
+                `Detect the exact 4 outer physical boundary corners of the target in this live camera frame (mode: ${
                   mode === 'nid'
-                    ? 'NID / National ID / Smart Card'
+                    ? 'NID / National ID Card'
                     : mode === 'passport'
-                      ? 'Passport Studio Portrait'
-                      : 'Paper Document / Text Sheet'
-                }).${fusedGrounding}\nThink step-by-step like a real human inspector before placing any warp mesh:\n\n` +
-                `STEP 1 — SEE EVERY OBJECT IN THE SCENE:\n` +
-                `• Scan the entire image top-to-bottom and list ALL distinct objects in visibleObjects (e.g., ["White NID Card Back", "Green Plastic Lamination Pouch", "Black Keyboard", "Wooden Desk", "White Table", "Barcode", "Hand"]).\n\n` +
-                `STEP 2 — STRICTLY IDENTIFY WHAT TO AVOID (avoidObjects — NEVER WRAP THESE INSIDE CORNERS):\n` +
-                `• PLASTIC & POLYTHENE ("POLITIN") OBJECTS: Clear lamination plastic pouches, green/blue/yellow/cloudy/frosted lamination sheets, sealed plastic borders sticking out around an ID card, polythene bags/covers, glossy cellophane, plastic sleeves, binder pockets, tape, or shiny plastic glare.\n` +
-                `• ELECTRONICS & DESK CLUTTER: Keyboards, black/silver keycaps, laptops, monitors, mice, phones, cables, pens, coins, rulers.\n` +
-                `• SURFACES & FURNITURE: Wooden desks, dark/colored/glass tables, blank white tables without printed document text, marble/tiles, cloth, bedsheets, walls, floors.\n` +
-                `• HANDS & SHADOWS: Fingers, thumbs holding corners, cast phone/hand shadows.\n` +
-                `• CRITICAL WHITE-PAPER ONLY RULE: NEVER place warp corners on any region where a genuine white paper sheet or opaque white/neutral printed ID card with text/content is NOT clearly visible!\n` +
-                `• WHITE-ON-WHITE TABLE RULE: When the desk/table behind a white paper sheet is ALSO white or cream so paper outer borders fade into the table, use the printed/handwritten TEXT layout and project an accurate A4-proportioned (1:1.414 or 1.414:1) perspective rectangle centered tightly around the paper page margins — NEVER wrap the whole empty white tabletop!\n` +
-                `• CRITICAL PLASTIC RULE: When a white ID card or document is sealed inside a green, colored, cloudy, or clear lamination plastic pouch or polythene cover, the outer rectangle is PLASTIC — NOT the card! Look THROUGH the plastic rim and lock ONLY onto the INNER OPAQUE WHITE PRINTED CARD / PAPER edge!\n\n` +
-                `STEP 3 — FIND THE TRUE WHITE TEXT-BEARING TARGET (targetSummary & corners):\n` +
-                `• Look specifically for the WHITE or light-neutral opaque paper/card area that actually contains printed or handwritten TEXT, numbers, lines, boxes, portrait photo, national emblem, signature, or barcode.\n` +
-                `• If the white card/paper has a thin printed black inner border frame, hug the tight outer edge of that white printed card/paper (preserving its thin black printed frame) and EXCLUDE 100% of any green/clear/cloudy plastic border extending outside it!\n` +
-                `• MODE ACCEPTANCE RULES (STRICT isDocument & guidance):\n` +
-                `  - NID MODE: ACCEPT official Government National IDs, Smart NIDs, Voter IDs, Driver's Licenses, Aadhaar/PAN/Emirates/Resident ID cards (front or back showing official header/emblem, portrait, ID number, address, or barcode/MRZ). REJECT (isDocument=false) A4 letters, handwritten notes, receipts, blank sheets, desks, keyboards, hands, or plastic covers alone.\n` +
-                `  - DOCUMENT MODE: ACCEPT all genuine printed or handwritten white-paper documents — letters, declarations, applications, contracts, receipts, invoices, exam papers, bills, certificates, notebook/book pages, or printed sheets lying flat (locking STRICTLY onto the inner white printed paper borders without outer desk, screen frame, or gray cast shadow). REJECT (isDocument=false) empty desks, blank paper/tables without text, bare keyboards/laptops, hands alone, or walls.\n` +
-                `  - PASSPORT MODE: ACCEPT a clear real human head-and-shoulders portrait with unobstructed face/eyes ready for passport framing; REJECT (isDocument=false) empty walls, paper documents without a person, keyboards, or extreme blur.\n\n` +
-                `STEP 4 — MESH SELF-CHECK, IMMEDIATE WARP READINESS & MULTILINGUAL LIVE TEXT:\n` +
-                `• orientationDegrees: Exact clockwise rotation (0, 90, 180, or 270) needed so the subject text & face read upright right-side-up.\n` +
-                `• angleOk: true when camera angle is reasonably flat overhead.\n` +
-                `• placementOk: true when ALL 4 corners of the INNER WHITE PRINTED CARD/PAPER (ignoring any overhanging plastic sleeve!) fit inside the frame.\n` +
-                `• meshVerified: Self-check — set true ONLY if you visually confirm your 4 corners align accurately on the valid white paper/card edges for this mode with 0% desk/plastic/keyboard clutter.\n` +
-                `• poseReady: true IMMEDIATELY when isDocument && angleOk && placementOk && meshVerified.\n` +
-                `• guidance: Concise 2-5 word actionable guidance (e.g., "Mesh aligned · Ready", "Avoid plastic — hold steady", "Not an ID card", "Move slightly back", "Hold flat above card").\n` +
-                `• corners: Exact 4 corners [TL, TR, BR, BL] normalized 0..1000 hugging ONLY the inner white printed card/paper rectangle (or A4 text-anchored page rectangle on white table; 0% plastic/polythene/desk/keyboard inside corners). Return [] if isDocument=false.\n` +
-                `• liveText: Immediately transcribe all clearly readable visible text verbatim in its EXACT original language and script (Bengali, Arabic, Hindi/Devanagari, English, Urdu, CJK, Cyrillic, etc.) without translating or changing anything. Also set detectedName if a Name field is visible.`,
+                      ? 'Passport Portrait'
+                      : 'Physical Paper Sheet / Document'
+                }).\n\n` +
+                (mode === 'nid'
+                  ? 'RULES:\n' +
+                    '- isDocument=true ONLY if an official opaque ID/NID/smart/voter/driver/resident card is visible. Reject loose A4 paper, desks, keyboards, hands, or empty sleeves.\n' +
+                    '- hasPlasticSleeve=true if the card is inside a clear, cloudy, or colored lamination plastic pouch or sleeve with an overhanging rim.\n' +
+                    '- corners: Return the 4 outer corners [TL, TR, BR, BL] (0..1000) of the INNER OPAQUE ID CARD itself, excluding any protruding clear/colored lamination plastic rim, desk, keyboard, or fingers.\n'
+                  : mode === 'passport'
+                    ? 'RULES:\n' +
+                      '- isDocument=true ONLY if a clear human head-and-shoulders portrait with unobstructed face/eyes is visible. Reject empty walls, paper documents without a person, or extreme blur.\n' +
+                      '- hasPlasticSleeve=false.\n' +
+                      '- corners: Return [].\n'
+                    : 'RULES:\n' +
+                      '- isDocument=true ONLY if a real physical paper sheet/document/page/receipt/certificate/book page with visible physical edges is present. Reject empty desks, keyboards, hands alone, walls, screens/monitors showing text, or extreme close-ups of text with no visible paper edges.\n' +
+                      '- corners: Return the 4 OUTER PHYSICAL PAPER EDGES [TL, TR, BR, BL] (0..1000) of the entire sheet — INCLUDE ALL white margins, blank edges, headers, logos, embedded photos, charts, borders, and colored designs. Exclude the surrounding desk, table, keyboard, floor, hands outside the sheet, and cast shadows.\n' +
+                      '- CRITICAL: NEVER shrink corners inward onto a paragraph, text block, heading, table, barcode, or embedded image inside the page. NEVER place corners around loose text without visible physical paper borders. Return [] if isDocument=false or if the physical paper edges cannot be seen.\n' +
+                      '- hasPlasticSleeve=true only if the sheet is visibly inside a protruding clear/colored plastic sleeve.\n') +
+                '- orientationDegrees: Exact clockwise rotation (0, 90, 180, or 270) needed to read upright.\n' +
+                '- angleOk: true when camera angle is reasonably flat above the subject (mild tilt is fine).\n' +
+                '- placementOk: true when all 4 corners fit cleanly inside the frame.\n' +
+                '- objectType: Short 1-3 word label (e.g. "Paper document", "ID card", "Desk").\n' +
+                '- guidance: Concise 2-4 word hint (e.g. "Hold steady", "Move slightly back", "Fit all 4 corners", "Point at document").',
             },
           ],
         },
         config: {
           systemInstruction:
-            'You are an ultra-accurate Triple-AI human-like visual document intelligence brain pairing Gemini vision with Google Cloud Vision detections and Google Drive OCR. You understand accepted vs rejected subjects in every scan mode (NID card, Document sheet, Passport portrait), strictly exclude all lamination plastic pouches, polythene ("politin") sleeves, keyboards, desks, hands, and shadows, and lock 4 tight perspective corners exclusively onto the white opaque card or paper area containing printed/handwritten text.',
+            'You are a fast, precise document corner detector like a mobile document scanner. Return ONLY the 4 outer physical corners of the full paper sheet or opaque ID card, never text blocks or inner content boxes.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
             properties: {
-              visibleObjects: {
-                type: Type.ARRAY,
-                description: 'All distinct objects seen in the camera frame (document, plastic sleeve, keyboard, desk, hand, barcode, etc.)',
-                items: { type: Type.STRING },
-              },
-              avoidObjects: {
-                type: Type.ARRAY,
-                description: 'Objects in frame being strictly avoided/excluded from corners (e.g. Green Plastic Sleeve, Polythene, Keyboard, Wooden Desk)',
-                items: { type: Type.STRING },
-              },
-              sceneReasoning: {
-                type: Type.STRING,
-                description: 'Brief human-eye explanation separating outer plastic/politin/desk clutter from the inner white text-bearing area and confirming mode fit',
-              },
-              targetSummary: {
-                type: Type.STRING,
-                description: 'Short label of the exact locked target area (e.g. White A4 Paper with English Text)',
-              },
-              objectType: { type: Type.STRING, description: 'Simple primary target object name' },
-              isDocument: { type: Type.BOOLEAN, description: 'True ONLY if an accepted subject for the active scan mode with real content is clearly visible' },
-              orientationDegrees: { type: Type.INTEGER, description: 'Clockwise rotation (0, 90, 180, or 270) needed so subject reads upright' },
-              angleOk: { type: Type.BOOLEAN, description: 'True when camera angle is flat above the subject' },
-              placementOk: { type: Type.BOOLEAN, description: 'True when all 4 corners of the inner white text area fit cleanly in frame' },
-              meshVerified: { type: Type.BOOLEAN, description: 'Self-check true ONLY if corners sit accurately on valid white paper/card edges without desk/plastic clutter' },
-              poseReady: { type: Type.BOOLEAN, description: 'True immediately when isDocument && angleOk && placementOk && meshVerified' },
-              guidance: { type: Type.STRING, description: 'Short subtitle on camera angle and placement' },
-              liveText: { type: Type.STRING, description: 'Immediate verbatim visible text in any language/script' },
-              detectedName: { type: Type.STRING, description: 'Name found in Name field, or empty string' },
+              objectType: { type: Type.STRING, description: 'Short 1-3 word label of the primary subject' },
+              isDocument: { type: Type.BOOLEAN, description: 'True only if a valid target for the active scan mode is visible' },
+              hasPlasticSleeve: { type: Type.BOOLEAN, description: 'True if an overhanging lamination plastic pouch or sleeve surrounds the card/sheet' },
+              orientationDegrees: { type: Type.INTEGER, description: 'Clockwise rotation (0, 90, 180, or 270) needed to read upright' },
+              angleOk: { type: Type.BOOLEAN, description: 'True when camera angle is reasonably flat above the subject' },
+              placementOk: { type: Type.BOOLEAN, description: 'True when all 4 outer physical corners fit inside the frame' },
+              guidance: { type: Type.STRING, description: 'Short 2-4 word camera hint' },
               corners: {
                 type: Type.ARRAY,
-                description: '4 corners [TL, TR, BR, BL] normalized 0-1000 hugging ONLY the inner white printed text area, avoiding all plastic/politin/desk',
+                description: '4 outer physical corners [TL, TR, BR, BL] normalized 0-1000 of the full sheet or opaque card, or [] if none',
                 items: {
                   type: Type.OBJECT,
                   properties: {
@@ -521,20 +447,13 @@ async function startServer() {
               },
             },
             required: [
-              'visibleObjects',
-              'avoidObjects',
-              'sceneReasoning',
-              'targetSummary',
               'objectType',
               'isDocument',
+              'hasPlasticSleeve',
               'orientationDegrees',
               'angleOk',
               'placementOk',
-              'meshVerified',
-              'poseReady',
               'guidance',
-              'liveText',
-              'detectedName',
               'corners',
             ],
           },
@@ -543,119 +462,35 @@ async function startServer() {
 
       const parsed = JSON.parse((response.text ?? '{}').trim()) as {
         objectType?: string;
-        visibleObjects?: unknown[];
-        avoidObjects?: unknown[];
-        targetSummary?: string;
         isDocument?: boolean;
+        hasPlasticSleeve?: boolean;
         orientationDegrees?: number;
         angleOk?: boolean;
         placementOk?: boolean;
-        meshVerified?: boolean;
-        poseReady?: boolean;
         guidance?: string;
-        liveText?: string;
-        detectedName?: string;
         corners?: Array<{ x?: number; y?: number }>;
       };
 
+      const isDocument = Boolean(parsed.isDocument);
       let corners: Array<{ x: number; y: number }> | null = null;
-      let textAnchoredA4 = false;
-      if (parsed.isDocument && Array.isArray(parsed.corners) && parsed.corners.length === 4) {
+      if (isDocument && Array.isArray(parsed.corners) && parsed.corners.length === 4) {
         corners = parsed.corners.map((pt) => ({
-          x: Math.max(10, Math.min(990, Number(pt?.x ?? 500))),
-          y: Math.max(10, Math.min(990, Number(pt?.y ?? 500))),
+          x: Math.max(8, Math.min(992, Number(pt?.x ?? 500))),
+          y: Math.max(8, Math.min(992, Number(pt?.y ?? 500))),
         }));
       }
 
-      if (parsed.isDocument && mode === 'document' && vision?.textRegionBox) {
-        const tb = vision.textRegionBox;
-        const tbW = Math.max(10, tb.xmax - tb.xmin);
-        const tbH = Math.max(10, tb.ymax - tb.ymin);
-        const cornersOversized = corners
-          ? Math.max(...corners.map((c) => c.x)) - Math.min(...corners.map((c) => c.x)) > 930 &&
-            Math.max(...corners.map((c) => c.y)) - Math.min(...corners.map((c) => c.y)) > 930 &&
-            tbW < 820 &&
-            tbH < 820
-          : false;
-        if (!corners || cornersOversized) {
-          const cx = (tb.xmin + tb.xmax) * 0.5;
-          const cy = (tb.ymin + tb.ymax) * 0.5;
-          const isLandscapeText = tbW > tbH * 1.1;
-          const a4Ratio = isLandscapeText ? 1.414 : 1 / 1.414;
-          let wSpan = Math.max(tbW * 1.24, tbH * 1.22 * a4Ratio);
-          let hSpan = wSpan / a4Ratio;
-          if (hSpan < tbH * 1.22) {
-            hSpan = tbH * 1.22;
-            wSpan = hSpan * a4Ratio;
-          }
-          if (wSpan > 920) {
-            const s = 920 / wSpan;
-            wSpan *= s;
-            hSpan *= s;
-          }
-          if (hSpan > 920) {
-            const s = 920 / hSpan;
-            wSpan *= s;
-            hSpan *= s;
-          }
-          const x0 = Math.round(Math.max(20, Math.min(980 - wSpan, cx - wSpan * 0.5)));
-          const y0 = Math.round(Math.max(20, Math.min(980 - hSpan, cy - hSpan * 0.5)));
-          const x1 = Math.round(Math.min(980, x0 + wSpan));
-          const y1 = Math.round(Math.min(980, y0 + hSpan));
-          corners = [
-            { x: x0, y: y0 },
-            { x: x1, y: y0 },
-            { x: x1, y: y1 },
-            { x: x0, y: y1 },
-          ];
-          textAnchoredA4 = true;
-        }
-      }
-
-      const geminiVisible = Array.isArray(parsed.visibleObjects)
-        ? parsed.visibleObjects
-            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-            .map((item) => item.trim().slice(0, 32))
-        : [];
-      const visionVisible = vision?.localizedObjects.map((o) => o.name.slice(0, 32)) ?? [];
-      const visibleObjects = Array.from(new Set([...geminiVisible, ...visionVisible])).slice(0, 8);
-
-      const avoidObjects = Array.isArray(parsed.avoidObjects)
-        ? parsed.avoidObjects
-            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-            .map((item) => item.trim().slice(0, 32))
-            .slice(0, 6)
-        : [];
-
       const rawOrient = Number(parsed.orientationDegrees ?? 0);
       const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
-      const geminiLiveText = typeof parsed.liveText === 'string' ? parsed.liveText.trim() : '';
-      const mergedLiveText = geminiLiveText || vision?.ocrText || driveOcr?.ocrText || '';
-      const angleOk = parsed.angleOk !== undefined ? Boolean(parsed.angleOk) : Boolean(parsed.poseReady);
-      const placementOk = parsed.placementOk !== undefined ? Boolean(parsed.placementOk) : Boolean(parsed.poseReady);
-      const meshVerified = Boolean(
-        parsed.isDocument &&
-          angleOk &&
-          placementOk &&
-          (parsed.meshVerified !== undefined ? Boolean(parsed.meshVerified) : true) &&
-          (mode === 'passport' || (corners && corners.length === 4))
-      );
 
       res.json({
-        objectType: typeof parsed.objectType === 'string' && parsed.objectType ? parsed.objectType.slice(0, 60) : 'Scanning...',
-        visibleObjects,
-        avoidObjects,
-        targetSummary: typeof parsed.targetSummary === 'string' ? parsed.targetSummary.trim().slice(0, 80) : '',
-        isDocument: Boolean(parsed.isDocument),
+        objectType: typeof parsed.objectType === 'string' && parsed.objectType ? parsed.objectType.slice(0, 60) : 'Scanning',
+        isDocument,
+        hasPlasticSleeve: Boolean(parsed.hasPlasticSleeve),
         orientationDegrees,
-        angleOk,
-        placementOk,
-        meshVerified,
-        textAnchoredA4,
-        poseReady: Boolean(parsed.poseReady) && meshVerified,
-        guidance: typeof parsed.guidance === 'string' ? parsed.guidance.slice(0, 80) : '',
-        liveText: mergedLiveText.slice(0, 2000),
-        detectedName: typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '',
+        angleOk: parsed.angleOk !== undefined ? Boolean(parsed.angleOk) : isDocument,
+        placementOk: parsed.placementOk !== undefined ? Boolean(parsed.placementOk) : isDocument,
+        guidance: typeof parsed.guidance === 'string' ? parsed.guidance.trim().slice(0, 80) : '',
         corners,
       });
     } catch (err) {
