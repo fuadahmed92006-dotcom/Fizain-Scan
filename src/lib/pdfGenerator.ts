@@ -1,5 +1,5 @@
 import { jsPDF } from 'jspdf';
-import type { ColorMode, ExportMode, PassportSizeId, TextAlignMode } from '../types';
+import type { ColorMode, ExportMode, PassportSizeId, PdfPaperFormat, TextAlignMode } from '../types';
 import { loadImageElement } from './imageProcessor';
 
 export interface NidPdfOptions {
@@ -30,6 +30,7 @@ export interface DocumentPdfOptions {
   colorMode: ColorMode;
   pickupCode: string;
   pageScale?: number;
+  paperFormat?: PdfPaperFormat;
 }
 
 export interface GeneratedPdfResult {
@@ -127,17 +128,18 @@ export async function generateNidA4Pdf(opts: NidPdfOptions): Promise<GeneratedPd
 }
 
 /**
- * Renders multilingual text onto high-DPI (200 DPI) A4 canvas pages so any script
- * exports faithfully to A4 PDF with zero extra watermarks.
+ * Renders multilingual text onto high-DPI (200 DPI) A4/Letter canvas pages so any script
+ * exports faithfully to PDF with zero extra watermarks.
  */
-function renderMultilingualTextToA4Canvases(
+function renderMultilingualTextToPdfCanvases(
   text: string,
   fontSizePt: number,
   lineHeightMult: number,
-  align: TextAlignMode
+  align: TextAlignMode,
+  paperFormat: PdfPaperFormat = 'a4'
 ): string[] {
-  const W = 1654;
-  const H = 2339;
+  const W = paperFormat === 'letter' ? 1700 : 1654;
+  const H = paperFormat === 'letter' ? 2200 : 2339;
   const marginX = 140;
   const marginY = 140;
   const contentW = W - marginX * 2;
@@ -237,36 +239,38 @@ function renderMultilingualTextToA4Canvases(
   }
 
   pages.push(canvas.toDataURL('image/jpeg', 0.92));
+  canvas.width = 0;
+  canvas.height = 0;
   return pages;
 }
 
 /**
- * Generates clean A4 PDF for documents with zero extra labels or footers.
+ * Generates clean A4 or US Letter PDF for multi-page documents while preserving aspect ratio and legibility.
  */
 export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<GeneratedPdfResult> {
-  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-  const pageW = 210;
-  const pageH = 297;
+  const paperFormat: PdfPaperFormat = opts.paperFormat === 'letter' ? 'letter' : 'a4';
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: paperFormat });
+  const pageW = paperFormat === 'letter' ? 215.9 : 210;
+  const pageH = paperFormat === 'letter' ? 279.4 : 297;
   let pageCount = 0;
 
   const addScannedPage = async (imgData: string, scalePercent = 100) => {
     if (!imgData) return;
-    if (pageCount > 0) doc.addPage('a4', 'portrait');
+    if (pageCount > 0) doc.addPage(paperFormat, 'portrait');
     pageCount += 1;
     doc.setFillColor(255, 255, 255);
     doc.rect(0, 0, pageW, pageH, 'F');
 
     const img = await loadImageElement(imgData);
     const ratio = (img.naturalWidth || 1000) / (img.naturalHeight || 1414);
-    // 0mm space on all 4 sides at Full (100%); user can scale smaller (50%..100%) if desired
     const scaleFactor = Math.max(45, Math.min(100, Number(scalePercent) || 100)) / 100;
     const maxW = pageW * scaleFactor;
     const maxH = pageH * scaleFactor;
-    const a4Ratio = pageW / pageH;
+    const pageRatio = pageW / pageH;
 
     let drawW = maxW;
     let drawH = drawW / ratio;
-    if (scaleFactor >= 0.999 && Math.abs(ratio - a4Ratio) <= 0.015) {
+    if (scaleFactor >= 0.999 && Math.abs(ratio - pageRatio) <= 0.015) {
       drawW = pageW;
       drawH = pageH;
     } else if (drawH > maxH) {
@@ -279,14 +283,15 @@ export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<G
   };
 
   const addTextPages = (text: string) => {
-    const renderedPages = renderMultilingualTextToA4Canvases(
+    const renderedPages = renderMultilingualTextToPdfCanvases(
       text,
       opts.fontSize,
       opts.lineHeight,
-      opts.textAlign
+      opts.textAlign,
+      paperFormat
     );
     for (const pageImg of renderedPages) {
-      if (pageCount > 0) doc.addPage('a4', 'portrait');
+      if (pageCount > 0) doc.addPage(paperFormat, 'portrait');
       pageCount += 1;
       doc.addImage(pageImg, 'JPEG', 0, 0, pageW, pageH);
     }
@@ -324,13 +329,16 @@ export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<G
 
   const blob = doc.output('blob');
   const dataUri = doc.output('datauristring');
+  const suffix = paperFormat === 'letter' ? 'Letter' : 'A4';
   return {
     blob,
-    filename: `${sanitizeFilename(opts.title)}_A4.pdf`,
+    filename: `${sanitizeFilename(opts.title)}_${suffix}.pdf`,
     dataUri,
     pageCount,
   };
 }
+
+export const generateDocumentPdf = generateDocumentA4Pdf;
 
 export interface PassportPdfOptions {
   title: string;

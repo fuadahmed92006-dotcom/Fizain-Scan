@@ -1,4 +1,6 @@
 export type ColorMode = 'color' | 'bw';
+export type ScanFilterMode = 'clean' | 'original' | 'bw';
+export type PdfPaperFormat = 'a4' | 'letter';
 export type ScanType = 'nid' | 'document' | 'passport';
 export type WorkspaceMode = ScanType;
 export type ExportMode = 'image' | 'text' | 'both';

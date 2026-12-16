@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
   CloudUpload,
+  Copy,
   Crop,
   Download,
   FilePlus2,
@@ -15,6 +17,7 @@ import {
   RotateCw,
   Share2,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import type {
@@ -22,6 +25,8 @@ import type {
   ColorMode,
   DocumentExtractResponse,
   ExportMode,
+  PdfPaperFormat,
+  ScanFilterMode,
   ScanJob,
   TextAlignMode,
 } from '../types';
@@ -81,6 +86,7 @@ interface DocumentPageState {
   quad: QuadPoints | null;
   boundingBox: BoundingBox;
   uprightRotation: 0 | 90 | 180 | 270;
+  filterMode?: ScanFilterMode;
   extractedText: string;
   language: string;
   contrast: number;
@@ -123,6 +129,7 @@ interface DocumentDraftPayload {
   title: string;
   titleEditedManually: boolean;
   colorMode?: ColorMode;
+  paperFormat?: PdfPaperFormat;
   exportMode: ExportMode;
   fontSize: number;
   lineHeight: number;
@@ -157,6 +164,9 @@ export function DocumentStudio({
   const [title, setTitle] = useState('Scanned Document');
   const [titleEditedManually, setTitleEditedManually] = useState(false);
   const [copies, setCopies] = useState(1);
+  const [paperFormat, setPaperFormat] = useState<PdfPaperFormat>('a4');
+  const [exportMode, setExportMode] = useState<ExportMode>(DEFAULT_EXPORT_MODE);
+  const [ocrCopied, setOcrCopied] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -232,6 +242,7 @@ export function DocumentStudio({
               p.uprightRotation === 90 || p.uprightRotation === 180 || p.uprightRotation === 270
                 ? p.uprightRotation
                 : 0,
+            filterMode: p.filterMode ?? (d.colorMode === 'bw' ? 'bw' : 'clean'),
             extractedText: p.extractedText || '',
             language: p.language || 'Auto-detected',
             contrast: typeof p.contrast === 'number' ? p.contrast : DEFAULT_DOC_CONTRAST,
@@ -244,6 +255,8 @@ export function DocumentStudio({
         setActivePageIndex(Math.max(0, Math.min(d.pages.length - 1, d.activePageIndex || 0)));
         setTitle(d.title || 'Scanned Document');
         setTitleEditedManually(Boolean(d.titleEditedManually));
+        if (d.paperFormat === 'a4' || d.paperFormat === 'letter') setPaperFormat(d.paperFormat);
+        if (d.exportMode) setExportMode(d.exportMode);
         setCopies(d.copies || 1);
         setPickupCode(d.pickupCode || makePickupCode());
         setSavedId(d.savedId || null);
@@ -271,6 +284,7 @@ export function DocumentStudio({
                 p.uprightRotation === 90 || p.uprightRotation === 180 || p.uprightRotation === 270
                   ? p.uprightRotation
                   : 0,
+              filterMode: p.filterMode ?? (d.colorMode === 'bw' ? 'bw' : 'clean'),
               extractedText: p.extractedText || '',
               language: p.language || 'Auto-detected',
               contrast: typeof p.contrast === 'number' ? p.contrast : DEFAULT_DOC_CONTRAST,
@@ -283,6 +297,8 @@ export function DocumentStudio({
           setActivePageIndex(Math.max(0, Math.min(d.pages.length - 1, d.activePageIndex || 0)));
           setTitle(d.title || 'Scanned Document');
           setTitleEditedManually(Boolean(d.titleEditedManually));
+          if (d.paperFormat === 'a4' || d.paperFormat === 'letter') setPaperFormat(d.paperFormat);
+          if (d.exportMode) setExportMode(d.exportMode);
           setCopies(d.copies || 1);
           setPickupCode(d.pickupCode || makePickupCode());
           setSavedId(d.savedId || null);
@@ -306,7 +322,8 @@ export function DocumentStudio({
         title,
         titleEditedManually,
         colorMode,
-        exportMode: DEFAULT_EXPORT_MODE,
+        paperFormat,
+        exportMode,
         fontSize: DEFAULT_FONT_SIZE,
         lineHeight: DEFAULT_LINE_HEIGHT,
         textAlign: DEFAULT_TEXT_ALIGN,
@@ -327,6 +344,8 @@ export function DocumentStudio({
     title,
     titleEditedManually,
     colorMode,
+    paperFormat,
+    exportMode,
     copies,
     pickupCode,
     savedId,
@@ -445,12 +464,15 @@ export function DocumentStudio({
 
     void Promise.all(
       snapshot.map(async (p) => {
+        const nextFilter: ScanFilterMode =
+          colorMode === 'bw' ? 'bw' : p.filterMode === 'original' ? 'original' : 'clean';
         const nextEnhanced = await processAndEnhanceScan(p.rawImage, {
           quad: p.quad,
           boundingBox: p.boundingBox,
           uprightRotation: p.uprightRotation,
           disableAutoTurn: true,
           colorMode,
+          filterMode: nextFilter,
           scanType: 'document',
           contrast: p.contrast,
           brightness: p.brightness,
@@ -458,6 +480,7 @@ export function DocumentStudio({
         if (!cancelled && reprocessSeqRef.current[p.id] === seqById[p.id]) {
           updatePageById(p.id, (curr) => ({
             ...curr,
+            filterMode: nextFilter,
             enhancedImage: nextEnhanced,
             loadedSynced: false,
           }));
@@ -474,12 +497,16 @@ export function DocumentStudio({
     async (page: DocumentPageState) => {
       const seq = (reprocessSeqRef.current[page.id] ?? 0) + 1;
       reprocessSeqRef.current[page.id] = seq;
+      const effectiveFilter: ScanFilterMode =
+        page.filterMode ?? (colorModeRef.current === 'bw' ? 'bw' : 'clean');
+      const effectiveColorMode: ColorMode = effectiveFilter === 'bw' ? 'bw' : 'color';
       const nextEnhanced = await processAndEnhanceScan(page.rawImage, {
         quad: page.quad,
         boundingBox: page.boundingBox,
         uprightRotation: page.uprightRotation,
         disableAutoTurn: true,
-        colorMode: colorModeRef.current,
+        colorMode: effectiveColorMode,
+        filterMode: effectiveFilter,
         scanType: 'document',
         contrast: page.contrast,
         brightness: page.brightness,
@@ -521,6 +548,7 @@ export function DocumentStudio({
       setTitle(immediateName);
     }
 
+    const initialFilter: ScanFilterMode = colorModeRef.current === 'bw' ? 'bw' : 'clean';
     const basePage: DocumentPageState = {
       id: pageId,
       rawImage: dataUrl,
@@ -528,6 +556,7 @@ export function DocumentStudio({
       quad: detectedQuad,
       boundingBox: fullBox,
       uprightRotation: initialOrient,
+      filterMode: initialFilter,
       extractedText: immediateText,
       language: 'Auto-detected',
       contrast: DEFAULT_DOC_CONTRAST,
@@ -563,7 +592,8 @@ export function DocumentStudio({
         title,
         titleEditedManually,
         colorMode: colorModeRef.current,
-        exportMode: DEFAULT_EXPORT_MODE,
+        paperFormat,
+        exportMode,
         fontSize: DEFAULT_FONT_SIZE,
         lineHeight: DEFAULT_LINE_HEIGHT,
         textAlign: DEFAULT_TEXT_ALIGN,
@@ -593,6 +623,7 @@ export function DocumentStudio({
         uprightRotation: initialOrient,
         disableAutoTurn: true,
         colorMode: colorModeRef.current,
+        filterMode: initialFilter,
         scanType: 'document',
         contrast: DEFAULT_DOC_CONTRAST,
         brightness: DEFAULT_DOC_BRIGHTNESS,
@@ -754,11 +785,14 @@ export function DocumentStudio({
     }
     const seq = (reprocessSeqRef.current[pageId] ?? 0) + 1;
     reprocessSeqRef.current[pageId] = seq;
+    const effectiveFilter: ScanFilterMode =
+      target.filterMode ?? (colorModeRef.current === 'bw' ? 'bw' : 'clean');
     const enhanced = await processAndEnhanceScan(target.rawImage, {
       quad: nextQuad,
       uprightRotation: target.uprightRotation,
       disableAutoTurn: true,
-      colorMode: colorModeRef.current,
+      colorMode: effectiveFilter === 'bw' ? 'bw' : 'color',
+      filterMode: effectiveFilter,
       scanType: 'document',
       contrast: target.contrast,
       brightness: target.brightness,
@@ -778,19 +812,44 @@ export function DocumentStudio({
   };
 
   const activeSheetImage = getPageSheetImage(activePage);
+  const activeFilterMode: ScanFilterMode =
+    activePage?.filterMode ?? (colorMode === 'bw' ? 'bw' : 'clean');
 
-  const handleRotateActivePage = async () => {
+  const handleFilterModeSelect = async (nextFilter: ScanFilterMode) => {
+    if (!activePage) return;
+    const mappedColor: ColorMode = nextFilter === 'bw' ? 'bw' : 'color';
+    if (mappedColor !== colorMode) {
+      prevColorModeRef.current = mappedColor;
+      onColorModeChange(mappedColor);
+    }
+    const updatedPage: DocumentPageState = {
+      ...activePage,
+      filterMode: nextFilter,
+      loadedSynced: false,
+    };
+    updatePageById(activePage.id, () => updatedPage);
+    await reprocessPageImage(updatedPage);
+    setStatusMessage(
+      nextFilter === 'clean'
+        ? 'Applied Clean Document mode.'
+        : nextFilter === 'original'
+          ? 'Applied Color Original mode.'
+          : 'Applied High-Contrast B&W mode.'
+    );
+  };
+
+  const handleRotateActivePage = async (deltaDeg: 90 | 270 = 90) => {
     if (!activePage) return;
     if (sliderTimerRef.current[activePage.id]) {
       window.clearTimeout(sliderTimerRef.current[activePage.id]);
       delete sliderTimerRef.current[activePage.id];
     }
-    const nextRot = ((activePage.uprightRotation + 90) % 360) as 0 | 90 | 180 | 270;
+    const nextRot = ((activePage.uprightRotation + deltaDeg) % 360) as 0 | 90 | 180 | 270;
     const seq = (reprocessSeqRef.current[activePage.id] ?? 0) + 1;
     reprocessSeqRef.current[activePage.id] = seq;
     const currentEnhanced = activePage.enhancedImage;
     if (currentEnhanced) {
-      const rotated = await rotateImageDataUrl(currentEnhanced, 90);
+      const rotated = await rotateImageDataUrl(currentEnhanced, deltaDeg);
       if (reprocessSeqRef.current[activePage.id] !== seq) return;
       updatePageById(activePage.id, (curr) => ({
         ...curr,
@@ -807,6 +866,85 @@ export function DocumentStudio({
     };
     updatePageById(activePage.id, () => updatedPage);
     await reprocessPageImage(updatedPage);
+  };
+
+  const handleExtractActivePageOcr = async () => {
+    if (!activePage || !activeSheetImage) return;
+    if (!user) {
+      setErrorMessage('Sign in with Google to extract text (OCR) with Gemini.');
+      await onRequestLogin();
+      return;
+    }
+    const pageId = activePage.id;
+    updatePageById(pageId, (curr) => ({ ...curr, extracting: true }));
+    setErrorMessage(null);
+    setStatusMessage('Extracting text and checking document title...');
+    try {
+      const payloadImage = await compressForCloudSync(activeSheetImage, 360_000, 1400);
+      const token = await user.getIdToken();
+      const mimeMatch = payloadImage.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
+      const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 15000);
+      const res = await fetch('/api/scan/extract-document', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ imageBase64: payloadImage, mimeType, metaOnly: false }),
+      });
+      window.clearTimeout(timer);
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        const errBody = contentType.includes('application/json')
+          ? ((await res.json()) as { error?: string }).error
+          : undefined;
+        throw new Error(errBody || 'OCR service returned an unexpected response.');
+      }
+
+      const data = (await res.json()) as DocumentExtractResponse;
+      const suggested =
+        data.detectedName?.trim() ||
+        extractNameFromText(data.extractedText || '') ||
+        data.suggestedTitle?.trim();
+      if (suggested && !titleEditedRef.current) {
+        setTitle(suggested);
+        if (savedIdRef.current) {
+          void updateScanJobFields(user.uid, savedIdRef.current, { title: suggested }).catch(() => {});
+        }
+      }
+
+      updatePageById(pageId, (curr) => ({
+        ...curr,
+        extractedText: data.extractedText?.trim() || curr.extractedText,
+        language: data.detectedLanguage || curr.language,
+        extracting: false,
+        loadedSynced: false,
+      }));
+      setStatusMessage(
+        data.extractedText?.trim()
+          ? 'Text extracted cleanly.'
+          : 'No legible text detected on this page.'
+      );
+    } catch (err) {
+      updatePageById(pageId, (curr) => ({ ...curr, extracting: false }));
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to extract OCR text.');
+    }
+  };
+
+  const handleCopyActiveOcr = async () => {
+    if (!activePage?.extractedText.trim()) return;
+    try {
+      await navigator.clipboard.writeText(activePage.extractedText);
+      setOcrCopied(true);
+      window.setTimeout(() => setOcrCopied(false), 1800);
+    } catch {
+      setErrorMessage('Clipboard access was blocked by the browser.');
+    }
   };
 
   const scheduleSliderReprocess = (updatedPage: DocumentPageState) => {
@@ -869,7 +1007,11 @@ export function DocumentStudio({
   };
 
   const handleDeleteActivePage = () => {
-    if (pages.length <= 1 || !activePage) return;
+    if (!activePage) return;
+    if (pages.length <= 1) {
+      handleReset();
+      return;
+    }
     setPages((prev) =>
       prev.filter((p) => p.id !== activePage.id).map((p) => ({ ...p, loadedSynced: false }))
     );
@@ -1231,16 +1373,18 @@ export function DocumentStudio({
     if (pdfInputs.length === 0) return;
     setExporting(true);
     setErrorMessage(null);
+    const formatLabel = paperFormat === 'letter' ? 'Letter' : 'A4';
     try {
       const pdf = await generateDocumentA4Pdf({
         title,
         pages: pdfInputs,
-        exportMode: DEFAULT_EXPORT_MODE,
+        exportMode,
         fontSize: DEFAULT_FONT_SIZE,
         lineHeight: DEFAULT_LINE_HEIGHT,
         textAlign: DEFAULT_TEXT_ALIGN,
         colorMode,
         pickupCode,
+        paperFormat,
       });
       const url = URL.createObjectURL(pdf.blob);
       const anchor = document.createElement('a');
@@ -1251,10 +1395,10 @@ export function DocumentStudio({
       anchor.remove();
       URL.revokeObjectURL(url);
       setStatusMessage(
-        `Exported ${pdf.filename} (${pdf.pageCount} A4 ${pdf.pageCount === 1 ? 'page' : 'pages'}).`
+        `Exported ${pdf.filename} (${pdf.pageCount} ${formatLabel} ${pdf.pageCount === 1 ? 'page' : 'pages'}).`
       );
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Failed to generate A4 PDF.');
+      setErrorMessage(err instanceof Error ? err.message : `Failed to generate ${formatLabel} PDF.`);
     } finally {
       setExporting(false);
     }
@@ -1265,28 +1409,30 @@ export function DocumentStudio({
     if (pdfInputs.length === 0) return;
     setExporting(true);
     setErrorMessage(null);
+    const formatLabel = paperFormat === 'letter' ? 'Letter' : 'A4';
     try {
       const pdf = await generateDocumentA4Pdf({
         title,
         pages: pdfInputs,
-        exportMode: DEFAULT_EXPORT_MODE,
+        exportMode,
         fontSize: DEFAULT_FONT_SIZE,
         lineHeight: DEFAULT_LINE_HEIGHT,
         textAlign: DEFAULT_TEXT_ALIGN,
         colorMode,
         pickupCode,
+        paperFormat,
       });
       const file = new File([pdf.blob], pdf.filename, { type: 'application/pdf' });
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
         await navigator.share({
-          title: `${title} (A4 PDF)`,
+          title: `${title} (${formatLabel} PDF)`,
           text: `Print Reference: ${pickupCode} · ${copies} ${copies === 1 ? 'copy' : 'copies'} · ${pdf.pageCount} ${pdf.pageCount === 1 ? 'page' : 'pages'}`,
           files: [file],
         });
-        setStatusMessage('Shared A4 PDF.');
+        setStatusMessage(`Shared ${formatLabel} PDF.`);
       } else if (navigator.clipboard) {
         await navigator.clipboard.writeText(
-          `${title} — A4 PDF (${pdf.pageCount} pages) · Print Ref: ${pickupCode} · ${copies} ${copies === 1 ? 'copy' : 'copies'}`
+          `${title} — ${formatLabel} PDF (${pdf.pageCount} pages) · Print Ref: ${pickupCode} · ${copies} ${copies === 1 ? 'copy' : 'copies'}`
         );
         const url = URL.createObjectURL(pdf.blob);
         const anchor = document.createElement('a');
@@ -1368,14 +1514,18 @@ export function DocumentStudio({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              A4 Page {activePageIndex + 1} of {pages.length}
+              {paperFormat === 'letter' ? 'Letter' : 'A4'} Page {activePageIndex + 1} of {pages.length}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {colorMode === 'bw' ? 'Black & White' : 'Full Color'}
+              {activeFilterMode === 'bw'
+                ? 'High-Contrast B&W'
+                : activeFilterMode === 'original'
+                  ? 'Color Original'
+                  : 'Clean Document'}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               disabled={pages.length >= 30}
@@ -1394,16 +1544,29 @@ export function DocumentStudio({
                   className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
                 >
                   <Crop className="w-3.5 h-3.5" />
-                  <span>Adjust Corners</span>
+                  <span>Corners</span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => void handleRotateActivePage()}
+                  title="Rotate left 90°"
+                  aria-label="Rotate left 90 degrees"
+                  onClick={() => void handleRotateActivePage(270)}
+                  className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Left</span>
+                </button>
+
+                <button
+                  type="button"
+                  title="Rotate right 90°"
+                  aria-label="Rotate right 90 degrees"
+                  onClick={() => void handleRotateActivePage(90)}
                   className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
                 >
                   <RotateCw className="w-3.5 h-3.5" />
-                  <span>Rotate 90°</span>
+                  <span className="hidden sm:inline">Right</span>
                 </button>
 
                 <button
@@ -1418,42 +1581,74 @@ export function DocumentStudio({
           </div>
         </div>
 
-        {pages.length > 1 && (
-          <div className="flex items-center justify-end gap-1">
-            <button
-              type="button"
-              disabled={activePageIndex === 0}
-              onClick={() => handleMovePage(-1)}
-              title="Move page earlier"
-              aria-label="Move page earlier"
-              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 cursor-pointer"
-            >
-              <ChevronLeft className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              disabled={activePageIndex >= pages.length - 1}
-              onClick={() => handleMovePage(1)}
-              title="Move page later"
-              aria-label="Move page later"
-              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 cursor-pointer"
-            >
-              <ChevronRight className="w-3.5 h-3.5" />
-            </button>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {/* 3 Cleanup Filter Modes */}
+          <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg text-xs">
+            {(
+              [
+                { id: 'clean', label: 'Clean Doc' },
+                { id: 'original', label: 'Color Original' },
+                { id: 'bw', label: 'High-Contrast B&W' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => void handleFilterModeSelect(opt.id)}
+                className={`px-2.5 py-1.5 font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                  activeFilterMode === opt.id
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1">
+            {pages.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  disabled={activePageIndex === 0}
+                  onClick={() => handleMovePage(-1)}
+                  title="Move page earlier"
+                  aria-label="Move page earlier"
+                  className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={activePageIndex >= pages.length - 1}
+                  onClick={() => handleMovePage(1)}
+                  title="Move page later"
+                  aria-label="Move page later"
+                  className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 cursor-pointer"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={handleDeleteActivePage}
-              title="Remove this page"
-              aria-label="Remove this page"
+              title={pages.length > 1 ? 'Delete this page' : 'Discard page and scan again'}
+              aria-label="Delete page"
               className="p-1.5 rounded-lg border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
           </div>
-        )}
+        </div>
 
         <div className="bg-slate-100 dark:bg-slate-950 rounded-xl p-3 sm:p-4 flex justify-center">
-          <div className="w-full max-w-[430px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 p-0 flex items-center justify-center overflow-hidden">
+          <div
+            className={`w-full max-w-[430px] ${
+              paperFormat === 'letter' ? 'aspect-[215.9/279.4]' : 'aspect-[210/297]'
+            } bg-white rounded-md shadow-sm border border-slate-200 p-0 flex items-center justify-center overflow-hidden`}
+          >
             {activeSheetImage ? (
               <div
                 className="flex items-center justify-center transition-all duration-150"
@@ -1530,7 +1725,7 @@ export function DocumentStudio({
               <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">
                 <span className="inline-flex items-center gap-1.5">
                   <Maximize2 className="w-3.5 h-3.5" />
-                  Size on A4
+                  Page Fill
                 </span>
                 <span className="font-mono tabular-nums">
                   {(activePage.pageScale ?? 100) >= 99 ? 'Full (100%)' : `${activePage.pageScale}%`}
@@ -1594,7 +1789,7 @@ export function DocumentStudio({
               Document Details & Export
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {pages.length} {pages.length === 1 ? 'page' : 'pages'} ready · A4 PDF
+              {pages.length} {pages.length === 1 ? 'page' : 'pages'} ready · {paperFormat === 'letter' ? 'US Letter' : 'A4'} PDF
             </p>
           </div>
 
@@ -1627,29 +1822,29 @@ export function DocumentStudio({
           </div>
 
           <div className="space-y-1">
-            <span className="block text-xs font-medium text-slate-600 dark:text-slate-300">Color Type</span>
+            <span className="block text-xs font-medium text-slate-600 dark:text-slate-300">Paper Size</span>
             <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
               <button
                 type="button"
-                onClick={() => onColorModeChange('color')}
+                onClick={() => setPaperFormat('a4')}
                 className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                  colorMode === 'color'
+                  paperFormat === 'a4'
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
                     : 'text-slate-500 dark:text-slate-400'
                 }`}
               >
-                Color
+                A4
               </button>
               <button
                 type="button"
-                onClick={() => onColorModeChange('bw')}
+                onClick={() => setPaperFormat('letter')}
                 className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                  colorMode === 'bw'
+                  paperFormat === 'letter'
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
                     : 'text-slate-500 dark:text-slate-400'
                 }`}
               >
-                B&W
+                Letter
               </button>
             </div>
           </div>
@@ -1670,6 +1865,95 @@ export function DocumentStudio({
           </div>
         </div>
 
+        {/* On-Demand Server OCR & Smart Content Section */}
+        {activePage && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  OCR Text & Smart Naming
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {activePage.language && activePage.language !== 'Auto-detected'
+                    ? `Detected: ${activePage.language}`
+                    : 'Extract text on demand from this scanned page'}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {activePage.extractedText.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyActiveOcr()}
+                    className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    {ocrCopied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{ocrCopied ? 'Copied' : 'Copy'}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={!activeSheetImage || activePage.extracting}
+                  onClick={() => void handleExtractActivePageOcr()}
+                  className="px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {activePage.extracting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  <span>{activePage.extractedText.trim() ? 'Re-extract OCR' : 'Extract Text (OCR)'}</span>
+                </button>
+              </div>
+            </div>
+
+            {(activePage.extractedText.trim() || exportMode !== 'image') && (
+              <div className="space-y-2">
+                <textarea
+                  rows={4}
+                  value={activePage.extractedText}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    updatePageById(activePage.id, (curr) => ({
+                      ...curr,
+                      extractedText: nextVal,
+                      loadedSynced: false,
+                    }));
+                  }}
+                  placeholder="Extracted OCR text will appear here..."
+                  className="w-full px-3 py-2 text-xs leading-relaxed rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600 resize-y"
+                />
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-slate-500 dark:text-slate-400">PDF Includes:</span>
+                  <div className="grid grid-cols-3 gap-1 p-0.5 bg-slate-200/70 dark:bg-slate-800 rounded-lg">
+                    {(
+                      [
+                        { id: 'image', label: 'Pages Only' },
+                        { id: 'both', label: 'Pages + OCR' },
+                        { id: 'text', label: 'OCR Only' },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setExportMode(m.id)}
+                        className={`px-2 py-1 text-[11px] font-medium rounded-md transition-colors cursor-pointer ${
+                          exportMode === m.id
+                            ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {errorMessage && (
           <p className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
@@ -1714,7 +1998,10 @@ export function DocumentStudio({
               className="min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 transition-opacity inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Download className="w-4 h-4" />
-              <span>Export A4 PDF{pages.length > 1 ? ` (${pages.length}p)` : ''}</span>
+              <span>
+                Export {paperFormat === 'letter' ? 'Letter' : 'A4'} PDF
+                {pages.length > 1 ? ` (${pages.length}p)` : ''}
+              </span>
             </button>
 
             <button

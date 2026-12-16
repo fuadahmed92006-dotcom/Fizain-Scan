@@ -1,4 +1,4 @@
-import type { BoundingBox, ColorMode, ScanType } from '../types';
+import type { BoundingBox, ColorMode, ScanFilterMode, ScanType } from '../types';
 import {
   detectDocumentQuad,
   estimatePerspectiveAspectRatio,
@@ -60,6 +60,7 @@ export interface EnhanceOptions {
   rotationDegrees?: number;
   uprightRotation?: 0 | 90 | 180 | 270;
   colorMode: ColorMode;
+  filterMode?: ScanFilterMode;
   scanType: ScanType;
   contrast?: number;
   brightness?: number;
@@ -2722,6 +2723,33 @@ export async function processAndEnhanceScan(
 
   const isDoc = options.scanType === 'document';
   const isNid = options.scanType === 'nid';
+  const effectiveFilterMode: ScanFilterMode =
+    options.filterMode ?? (options.colorMode === 'bw' ? 'bw' : 'clean');
+  const isOriginalColor = isDoc && effectiveFilterMode === 'original';
+
+  if (isOriginalColor) {
+    // Color Original: preserve natural colors & paper tones from the perspective-warped & desk-trimmed sheet,
+    // applying only subtle user-slider exposure adjustments around the baseline without artificial whitening.
+    const contrastOffset = (options.contrast ?? DEFAULT_DOC_CONTRAST) - DEFAULT_DOC_CONTRAST;
+    const brightOffset = (options.brightness ?? DEFAULT_DOC_BRIGHTNESS) - DEFAULT_DOC_BRIGHTNESS;
+    const origContrast = Math.max(0.8, Math.min(1.35, 1.0 + contrastOffset * 0.45));
+    const origBright = Math.max(-35, Math.min(35, brightOffset * 0.7));
+    if (Math.abs(origContrast - 1.0) > 0.01 || Math.abs(origBright) > 0.5) {
+      for (let i = 0; i < data.length; i += 4) {
+        const r = (data[i] - 128) * origContrast + 128 + origBright;
+        const g = (data[i + 1] - 128) * origContrast + 128 + origBright;
+        const b = (data[i + 2] - 128) * origContrast + 128 + origBright;
+        data[i] = r <= 0 ? 0 : r >= 255 ? 255 : (r + 0.5) | 0;
+        data[i + 1] = g <= 0 ? 0 : g >= 255 ? 255 : (g + 0.5) | 0;
+        data[i + 2] = b <= 0 ? 0 : b >= 255 ? 255 : (b + 0.5) | 0;
+      }
+      ctx.putImageData(imageData, 0, 0);
+    }
+    const origUrl = outCanvas.toDataURL('image/jpeg', 0.96);
+    outCanvas.width = 0;
+    outCanvas.height = 0;
+    return origUrl;
+  }
 
   // Coarse RGB paper white-balance field prevents portraits/graphics from distorting local lighting
   const bgDs = isNid ? 14 : Math.max(30, Math.round(Math.min(outW, outH) * 0.022));
@@ -2731,7 +2759,7 @@ export async function processAndEnhanceScan(
 
   const contrast = options.contrast ?? (isDoc ? DEFAULT_DOC_CONTRAST : DEFAULT_NID_CONTRAST);
   const brightness = options.brightness ?? (isDoc ? DEFAULT_DOC_BRIGHTNESS : DEFAULT_NID_BRIGHTNESS);
-  const isBw = options.colorMode === 'bw';
+  const isBw = effectiveFilterMode === 'bw' || options.colorMode === 'bw';
   const minBg = isDoc ? 88 : 102;
   const wbBlend = 0.99;
   const invWbBlend = 0.01;
@@ -3192,7 +3220,10 @@ export async function processAndEnhanceScan(
     }
   }
 
-  return outCanvas.toDataURL('image/jpeg', 0.96);
+  const outDataUrl = outCanvas.toDataURL('image/jpeg', 0.96);
+  outCanvas.width = 0;
+  outCanvas.height = 0;
+  return outDataUrl;
 }
 
 /**

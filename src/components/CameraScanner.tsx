@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowLeft, Camera, Crop, Maximize2, Minimize2, RefreshCw, Upload } from 'lucide-react';
-import type { LiveVisionResponse, PassportBgColor, WorkspaceMode } from '../types';
+import type { PassportBgColor, WorkspaceMode } from '../types';
 import {
   detectQuadFromImageUrl,
   fileToDataUrl,
@@ -15,7 +15,6 @@ import {
   detectDocumentQuadDetailed,
   evaluatePerspectiveQuad,
   orderQuadPoints,
-  quadArea,
   type QuadPoints,
 } from '../lib/perspectiveScanner';
 
@@ -44,14 +43,12 @@ interface ImageCaptureLike {
   getPhotoCapabilities?: () => Promise<{ imageWidth?: { max?: number }; imageHeight?: { max?: number } }>;
 }
 
-interface AiLiveStatus {
-  isDocument: boolean;
-  angleOk: boolean;
-  placementOk: boolean;
-  hasPlasticSleeve: boolean;
-  guidance: string;
-  at: number;
-}
+const DEFAULT_MANUAL_QUAD: QuadPoints = [
+  { x: 0.1, y: 0.1 },
+  { x: 0.9, y: 0.1 },
+  { x: 0.9, y: 0.9 },
+  { x: 0.1, y: 0.9 },
+];
 
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -92,12 +89,12 @@ export function CameraScanner({
   label,
   onCapture,
   onCancel,
-  getAuthToken,
   disabled,
 }: CameraScannerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const scannerRootRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const liveStageRef = useRef<HTMLDivElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -114,15 +111,12 @@ export function CameraScanner({
   const latestMotionMadRef = useRef(0);
   const missedFramesRef = useRef(0);
   const blurGraceRef = useRef(0);
+  const isDetectingRef = useRef(false);
+  const lowLightWarnedRef = useRef(false);
   const photoSettingsRef = useRef<{ imageWidth?: number; imageHeight?: number } | undefined | null>(null);
   const capturedLockRef = useRef(false);
-  const aiCornersRef = useRef<{ quad: QuadPoints; at: number } | null>(null);
-  const aiStatusRef = useRef<AiLiveStatus | null>(null);
   const liveMetaRef = useRef<LiveCaptureMeta>({});
   const preferredQuarterTurnRef = useRef<90 | 270 | null>(null);
-  const geminiStateRef = useRef<'off' | 'scanning' | 'active' | 'unavailable'>(
-    getAuthToken ? 'scanning' : 'off'
-  );
 
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [cameraActive, setCameraActive] = useState(false);
@@ -130,10 +124,15 @@ export function CameraScanner({
   const [starting, setStarting] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [autoCapture, setAutoCapture] = useState(true);
+  const [manualMode, setManualMode] = useState(false);
+  const [draggingCornerIdx, setDraggingCornerIdx] = useState<number | null>(null);
+  const manualModeRef = useRef(false);
+  const draggingCornerIdxRef = useRef<number | null>(null);
+
   const [liveQuad, setLiveQuad] = useState<QuadPoints | null>(null);
   const [alignState, setAlignState] = useState<'searching' | 'aligning' | 'blurry' | 'locked'>('searching');
   const [subtitleText, setSubtitleText] = useState<string>(
-    mode === 'nid' ? 'Place ID card flat inside view' : 'Place document flat inside view'
+    mode === 'nid' ? 'Place ID card inside view' : 'Searching for document...'
   );
   const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>(() => ({
     w: typeof window !== 'undefined' ? window.innerWidth : 1080,
@@ -154,9 +153,6 @@ export function CameraScanner({
   const [isFullscreen, setIsFullscreen] = useState<boolean>(
     () => typeof document !== 'undefined' && Boolean(document.fullscreenElement)
   );
-  const [geminiState, setGeminiState] = useState<'off' | 'scanning' | 'active' | 'unavailable'>(
-    getAuthToken ? 'scanning' : 'off'
-  );
 
   const isHorizontalReady = isLandscapeViewport || physicalHorizontal;
   const isHorizontalReadyRef = useRef<boolean>(isHorizontalReady);
@@ -164,12 +160,16 @@ export function CameraScanner({
     isHorizontalReadyRef.current = isHorizontalReady;
   }, [isHorizontalReady]);
 
-  const lastLandscapeRef = useRef<boolean>(window.innerWidth >= window.innerHeight);
-  const startCameraRef = useRef<((requestedFacing: 'environment' | 'user') => Promise<void>) | null>(null);
+  useEffect(() => {
+    manualModeRef.current = manualMode;
+  }, [manualMode]);
 
   useEffect(() => {
-    geminiStateRef.current = geminiState;
-  }, [geminiState]);
+    draggingCornerIdxRef.current = draggingCornerIdx;
+  }, [draggingCornerIdx]);
+
+  const lastLandscapeRef = useRef<boolean>(window.innerWidth >= window.innerHeight);
+  const startCameraRef = useRef<((requestedFacing: 'environment' | 'user') => Promise<void>) | null>(null);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -262,19 +262,26 @@ export function CameraScanner({
   }, [mode]);
 
   const stopStream = useCallback(() => {
+    if (videoRef.current) {
+      videoRef.current.pause();
+      videoRef.current.srcObject = null;
+    }
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) {
         track.stop();
       }
       streamRef.current = null;
     }
+    isDetectingRef.current = false;
     setCameraActive(false);
   }, []);
 
   const startCamera = useCallback(
     async (requestedFacing: 'environment' | 'user') => {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        setCameraError('Live camera is unavailable in this browser. Upload a photo instead.');
+        const msg = 'Live camera is unavailable in this browser. Upload a photo instead.';
+        console.warn('[CameraScanner] navigator.mediaDevices.getUserMedia is not available.');
+        setCameraError(msg);
         return;
       }
       stopStream();
@@ -288,24 +295,24 @@ export function CameraScanner({
       latestMotionMadRef.current = 0;
       missedFramesRef.current = 0;
       blurGraceRef.current = 0;
+      isDetectingRef.current = false;
+      lowLightWarnedRef.current = false;
       photoSettingsRef.current = null;
       outlierTicksRef.current = 0;
       smoothQuadRef.current = null;
       targetQuadRef.current = null;
       prevProbeLumaRef.current = null;
-      aiCornersRef.current = null;
-      aiStatusRef.current = null;
       liveMetaRef.current = {};
+      manualModeRef.current = false;
+      setManualMode(false);
+      setDraggingCornerIdx(null);
       setLiveQuad(null);
       setAlignState('searching');
       setSubtitleText(
-        mode === 'nid' ? 'Place ID card flat inside view' : 'Place document flat inside view'
+        mode === 'nid' ? 'Place ID card inside view' : 'Searching for document...'
       );
       setManualPending(null);
       setVideoDims(null);
-      const initialAiState = getAuthToken ? 'scanning' : 'off';
-      geminiStateRef.current = initialAiState;
-      setGeminiState(initialAiState);
       setStarting(true);
       setCameraError(null);
 
@@ -461,6 +468,7 @@ export function CameraScanner({
         setCameraActive(true);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        console.error('[CameraScanner] Failed to start camera:', err);
         if (msg.toLowerCase().includes('denied') || msg.toLowerCase().includes('permission')) {
           setCameraError('Camera permission was blocked. Allow camera access or upload an image file below.');
         } else {
@@ -471,7 +479,7 @@ export function CameraScanner({
         setStarting(false);
       }
     },
-    [getAuthToken, mode, stopStream]
+    [mode, stopStream]
   );
 
   useEffect(() => {
@@ -547,7 +555,11 @@ export function CameraScanner({
   );
 
   const captureHighResPhoto = useCallback(
-    async (detectedViewportQuad: QuadPoints | null, openManualEditor = false) => {
+    async (
+      detectedViewportQuad: QuadPoints | null,
+      openManualEditor = false,
+      skipSnapRefine = false
+    ) => {
       if (capturedLockRef.current || disabled) return;
       const video = videoRef.current;
       if (!video || !cameraActive) return;
@@ -622,6 +634,8 @@ export function CameraScanner({
                       cropRegion.sh
                     );
                     capturedUrl = cropCanvas.toDataURL('image/jpeg', 0.99);
+                    cropCanvas.width = 0;
+                    cropCanvas.height = 0;
                     photoW = cropRegion.sw;
                     photoH = cropRegion.sh;
                     alreadyCroppedToViewport = true;
@@ -643,7 +657,8 @@ export function CameraScanner({
                 }
               }
             }
-          } catch {
+          } catch (err) {
+            console.warn('[CameraScanner] Hardware ImageCapture failed, falling back to video frame:', err);
             capturedUrl = null;
           }
         }
@@ -654,7 +669,11 @@ export function CameraScanner({
           canvas.width = region.sw;
           canvas.height = region.sh;
           const ctx = canvas.getContext('2d', { willReadFrequently: true });
-          if (!ctx) return;
+          if (!ctx) {
+            setCameraError('Could not access 2D canvas context for capture.');
+            capturedLockRef.current = false;
+            return;
+          }
 
           const grabSharpFrame = () => {
             ctx.drawImage(video, region.sx, region.sy, region.sw, region.sh, 0, 0, region.sw, region.sh);
@@ -680,6 +699,8 @@ export function CameraScanner({
             ctx.putImageData(bestData, 0, 0);
           }
           capturedUrl = canvas.toDataURL('image/jpeg', 0.99);
+          canvas.width = 0;
+          canvas.height = 0;
           photoW = region.sw;
           photoH = region.sh;
           alreadyCroppedToViewport = true;
@@ -687,10 +708,11 @@ export function CameraScanner({
 
         let sensorQuad: QuadPoints | null = null;
         if (detectedViewportQuad) {
+          const orderedVp = orderQuadPoints(detectedViewportQuad);
           if (alreadyCroppedToViewport) {
-            sensorQuad = detectedViewportQuad;
+            sensorQuad = orderedVp;
           } else {
-            const vpMapped = mapViewportQuadToSensorQuad(detectedViewportQuad, vW, vH);
+            const vpMapped = mapViewportQuadToSensorQuad(orderedVp, vW, vH);
             sensorQuad = vpMapped.map((p) => ({
               x: Math.max(0.005, Math.min(0.995, fovOffsetX + p.x * fovScaleX)),
               y: Math.max(0.005, Math.min(0.995, fovOffsetY + p.y * fovScaleY)),
@@ -699,32 +721,22 @@ export function CameraScanner({
         }
 
         const scanTypeMode = mode === 'nid' ? 'nid' : 'document';
-        if (sensorQuad && !openManualEditor) {
+        if (sensorQuad && !openManualEditor && !skipSnapRefine) {
           // Re-snap live corners pixel-accurately onto the frozen high-res photo's inner paper/card edge
           sensorQuad = await refineQuadOnImageUrl(capturedUrl, sensorQuad, scanTypeMode);
         }
 
         const rawMeta = liveMetaRef.current;
-        const orientFresh =
-          typeof rawMeta.orientationAt === 'number' &&
-          Date.now() - rawMeta.orientationAt <= 2400 &&
-          (rawMeta.orientationDegrees === 0 ||
-            rawMeta.orientationDegrees === 90 ||
-            rawMeta.orientationDegrees === 180 ||
-            rawMeta.orientationDegrees === 270);
         const meta: LiveCaptureMeta = {
           liveText: rawMeta.liveText,
           detectedName: rawMeta.detectedName,
           objectType: rawMeta.objectType,
-          ...(orientFresh
-            ? { orientationDegrees: rawMeta.orientationDegrees, orientationAt: rawMeta.orientationAt }
-            : {}),
           ...(preferredQuarterTurnRef.current
             ? { preferredQuarterTurn: preferredQuarterTurnRef.current }
             : {}),
         };
 
-        // Strictly require 4 corners before leaving camera: if manual requested or 4 corners not locked yet,
+        // Require 4 corners before leaving camera: if manual modal requested or no quad found yet,
         // open the draggable 4-corner perspective selector on the full frame
         if (openManualEditor || !sensorQuad) {
           const fallbackQuad: QuadPoints = sensorQuad ??
@@ -741,6 +753,10 @@ export function CameraScanner({
 
         stopStream();
         onCapture(capturedUrl, sensorQuad, meta);
+      } catch (err) {
+        console.error('[CameraScanner] Capture failed:', err);
+        setCameraError('Could not capture photo cleanly. Try again or upload a file.');
+        capturedLockRef.current = false;
       } finally {
         setCapturing(false);
       }
@@ -748,12 +764,57 @@ export function CameraScanner({
     [cameraActive, disabled, getVisibleSourceRegion, mapViewportQuadToSensorQuad, mode, onCapture, stopStream]
   );
 
+  const toggleManualCornerMode = useCallback(() => {
+    setManualMode((prev) => {
+      const next = !prev;
+      manualModeRef.current = next;
+      if (next) {
+        const seed = orderQuadPoints(
+          smoothQuadRef.current ?? targetQuadRef.current ?? DEFAULT_MANUAL_QUAD
+        );
+        targetQuadRef.current = seed;
+        smoothQuadRef.current = seed;
+        setLiveQuad(seed);
+        setAlignState('locked');
+        setSubtitleText('Drag corners to adjust, then tap shutter');
+      } else {
+        steadyTicksRef.current = 0;
+        steadySinceRef.current = 0;
+        prevLockedQuadRef.current = null;
+        setAlignState('searching');
+        setSubtitleText(
+          mode === 'nid' ? 'Place ID card inside view' : 'Searching for document...'
+        );
+      }
+      return next;
+    });
+  }, [mode]);
+
+  const updateManualCornerFromPointer = useCallback((clientX: number, clientY: number, index: number) => {
+    const stageEl = liveStageRef.current;
+    if (!stageEl) return;
+    const rect = stageEl.getBoundingClientRect();
+    if (rect.width <= 1 || rect.height <= 1) return;
+    const nx = Math.max(0.015, Math.min(0.985, (clientX - rect.left) / rect.width));
+    const ny = Math.max(0.015, Math.min(0.985, (clientY - rect.top) / rect.height));
+    const base = smoothQuadRef.current ?? targetQuadRef.current ?? DEFAULT_MANUAL_QUAD;
+    const next = [...base] as QuadPoints;
+    next[index] = { x: nx, y: ny };
+    targetQuadRef.current = next;
+    smoothQuadRef.current = next;
+    setLiveQuad(next);
+  }, []);
+
   // 1) 60fps corner interpolation for clean, jitter-free perspective brackets
   useEffect(() => {
     if (!cameraActive || disabled) return;
     let rafId = 0;
 
     const tickSmooth = () => {
+      if (manualModeRef.current || draggingCornerIdxRef.current !== null) {
+        rafId = window.requestAnimationFrame(tickSmooth);
+        return;
+      }
       const target = targetQuadRef.current;
       if (target) {
         const cur = smoothQuadRef.current;
@@ -763,7 +824,7 @@ export function CameraScanner({
         } else {
           const dist = maxCornerMove(cur, target);
           if (dist > 0.0008) {
-            const alpha = dist < 0.015 ? 0.48 : dist < 0.05 ? 0.72 : 0.92;
+            const alpha = dist < 0.015 ? 0.36 : dist < 0.05 ? 0.6 : 0.85;
             const next = lerpQuad(cur, target, alpha);
             smoothQuadRef.current = next;
             setLiveQuad(next);
@@ -780,13 +841,17 @@ export function CameraScanner({
     return () => window.cancelAnimationFrame(rafId);
   }, [cameraActive, disabled]);
 
-  // 2) Fast 50ms perspective + 1:1 native sharpness + steady-frame auto-capture loop
+  // 2) Throttled (~11 FPS / 90ms) downscaled local CV edge detection with strict in-flight skip guard
+  //    (zero per-frame Gemini/server calls during live preview)
   useEffect(() => {
     if (!cameraActive || disabled) return;
 
     const probeCanvas = document.createElement('canvas');
     const probeCtx = probeCanvas.getContext('2d', { willReadFrequently: true });
-    if (!probeCtx) return;
+    if (!probeCtx) {
+      setCameraError('2D canvas is unavailable for live edge detection.');
+      return;
+    }
 
     const sharpCanvas = document.createElement('canvas');
     sharpCanvas.width = 240;
@@ -796,452 +861,259 @@ export function CameraScanner({
     const scanMode = mode === 'nid' ? 'nid' : 'document';
 
     const timer = window.setInterval(() => {
-      if (capturedLockRef.current) return;
+      if (isDetectingRef.current || capturedLockRef.current || manualModeRef.current) {
+        return;
+      }
       const video = videoRef.current;
       if (!video || !video.videoWidth || !video.videoHeight) return;
 
-      // Skip duplicate video frames so motion & steady-hold counts only measure genuine fresh camera frames
-      if (video.currentTime === lastVideoTimeRef.current && staleTimeTicksRef.current < 3) {
+      // Skip duplicate video frames so motion & steady-hold counts only measure genuine fresh frames
+      if (video.currentTime === lastVideoTimeRef.current && staleTimeTicksRef.current < 2) {
         staleTimeTicksRef.current += 1;
         return;
       }
       lastVideoTimeRef.current = video.currentTime;
       staleTimeTicksRef.current = 0;
 
-      const { sx, sy, sw, sh, cw, ch } = getVisibleSourceRegion(video.videoWidth, video.videoHeight);
-      const maxProbe = 320;
-      const pw = cw >= ch ? maxProbe : Math.max(120, Math.round((cw / ch) * maxProbe));
-      const ph = ch >= cw ? maxProbe : Math.max(120, Math.round((ch / cw) * maxProbe));
-      if (probeCanvas.width !== pw || probeCanvas.height !== ph) {
-        probeCanvas.width = pw;
-        probeCanvas.height = ph;
-        prevProbeLumaRef.current = null;
-      }
-
-      probeCtx.drawImage(video, sx, sy, sw, sh, 0, 0, pw, ph);
-      const rgba = probeCtx.getImageData(0, 0, pw, ph).data;
-
-      // Measure frame-to-frame motion solely to catch hand panning smear
-      const lumaGrid = new Uint8Array(Math.ceil((pw * ph) / 4));
-      let li = 0;
-      let motionSum = 0;
-      const prevLuma = prevProbeLumaRef.current;
-      for (let i = 0; i < pw * ph; i += 4) {
-        const p = i * 4;
-        const l = (0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]) | 0;
-        lumaGrid[li] = l;
-        if (prevLuma && li < prevLuma.length) {
-          motionSum += Math.abs(l - prevLuma[li]);
-        }
-        li++;
-      }
-      const motionMad = prevLuma && li > 0 ? motionSum / li : 0;
-      latestMotionMadRef.current = motionMad;
-      prevProbeLumaRef.current = lumaGrid;
-
-      const now = Date.now();
-      const freshAiStatus =
-        aiStatusRef.current && now - aiStatusRef.current.at < 1800 ? aiStatusRef.current : null;
-      const localResult = detectDocumentQuadDetailed(rgba, pw, ph, scanMode);
-      const localQuad = localResult?.quad ?? null;
-      const localStrong = Boolean(
-        localResult &&
-          (scanMode === 'nid'
-            ? localResult.hasBlackBorder || localResult.score >= 88
-            : localResult.score >= 88)
-      );
-
-      // Clear false desk/wall perspective only when live vision recently rejected frame AND local detection is weak
-      if (
-        freshAiStatus &&
-        !freshAiStatus.isDocument &&
-        now - freshAiStatus.at < 800 &&
-        motionMad < 6 &&
-        (localResult?.score ?? 0) < 70
-      ) {
-        targetQuadRef.current = null;
-        smoothQuadRef.current = null;
-        setLiveQuad(null);
-        steadyTicksRef.current = 0;
-        steadySinceRef.current = 0;
-        prevLockedQuadRef.current = null;
-        setAlignState('searching');
-        setSubtitleText(
-          freshAiStatus.guidance ||
-            (scanMode === 'nid' ? 'Place ID card flat inside view' : 'Place document flat inside view')
-        );
-        return;
-      }
-
-      const freshAi =
-        aiCornersRef.current && now - aiCornersRef.current.at < 1600
-          ? aiCornersRef.current.quad
-          : null;
-
-      let detected: QuadPoints | null = null;
-      if (localQuad && freshAi) {
-        const diverge = maxCornerMove(localQuad, freshAi);
-        const aiTighterSleeve =
-          Boolean(freshAiStatus?.hasPlasticSleeve) &&
-          !localResult?.hasBlackBorder &&
-          quadArea(freshAi) < quadArea(localQuad) * 0.92;
-        const aiIsFullSize = quadArea(freshAi) >= quadArea(localQuad) * 0.72;
-        if (localResult?.hasBlackBorder) {
-          detected = diverge <= 0.045 ? lerpQuad(localQuad, freshAi, 0.2) : localQuad;
-        } else if (aiTighterSleeve && quadArea(freshAi) >= 0.08) {
-          detected = freshAi;
-        } else if (aiIsFullSize && diverge <= 0.06) {
-          // Keep blending subtle once steady so AI expiry does not cause a corner jump
-          const blendAlpha = steadyTicksRef.current >= 1 ? 0.16 : 0.28;
-          detected = lerpQuad(localQuad, freshAi, blendAlpha);
-        } else {
-          detected = localStrong || !aiIsFullSize ? localQuad : freshAi;
-        }
-      } else if (localQuad) {
-        detected =
-          freshAiStatus?.hasPlasticSleeve &&
-          !localResult?.hasBlackBorder &&
-          aiCornersRef.current &&
-          now - aiCornersRef.current.at < 1300 &&
-          quadArea(aiCornersRef.current.quad) >= 0.08 &&
-          quadArea(localQuad) > quadArea(aiCornersRef.current.quad) * 1.18
-            ? aiCornersRef.current.quad
-            : localQuad;
-      } else if (freshAi) {
-        detected = freshAi;
-      }
-
-      if (detected) {
-        const prevTarget = targetQuadRef.current;
-        if (
-          prevTarget &&
-          !localResult?.hasBlackBorder &&
-          maxCornerMove(prevTarget, detected) > 0.34 &&
-          outlierTicksRef.current < 1
-        ) {
-          outlierTicksRef.current += 1;
-          return;
-        }
-        outlierTicksRef.current = 0;
-        missedFramesRef.current = 0;
-        targetQuadRef.current = detected;
-
-        const persp = evaluatePerspectiveQuad(detected, scanMode, pw, ph);
-        const allCornersInside = detected.every(
-          (p) => p.x >= 0.015 && p.x <= 0.985 && p.y >= 0.015 && p.y <= 0.985
-        );
-        const geometryConfident =
-          persp.ok && allCornersInside && ((localResult?.score ?? 0) >= 62 || Boolean(freshAi));
-        const aiFreshForGate = freshAiStatus && now - freshAiStatus.at < 950;
-        const localConfident = localStrong || geometryConfident;
-        const aiAngleBad = aiFreshForGate && !localConfident ? !freshAiStatus.angleOk : false;
-        const aiPlaceBad = aiFreshForGate && !localConfident ? !freshAiStatus.placementOk : false;
-
-        if (!persp.ok) {
-          steadyTicksRef.current = 0;
-          steadySinceRef.current = 0;
-          blurGraceRef.current = 0;
-          peakNativeSharpRef.current = 0;
-          prevLockedQuadRef.current = null;
-          setAlignState('aligning');
-          setSubtitleText(persp.subtitle);
-          return;
+      isDetectingRef.current = true;
+      try {
+        const { sx, sy, sw, sh, cw, ch } = getVisibleSourceRegion(video.videoWidth, video.videoHeight);
+        // Downscaled probe canvas (360-480px range) for smooth real-time contour detection
+        const maxProbe = 400;
+        const pw = cw >= ch ? maxProbe : Math.max(180, Math.round((cw / ch) * maxProbe));
+        const ph = ch >= cw ? maxProbe : Math.max(180, Math.round((ch / cw) * maxProbe));
+        if (probeCanvas.width !== pw || probeCanvas.height !== ph) {
+          probeCanvas.width = pw;
+          probeCanvas.height = ph;
+          prevProbeLumaRef.current = null;
         }
 
-        if (aiAngleBad || aiPlaceBad) {
-          steadyTicksRef.current = 0;
-          steadySinceRef.current = 0;
-          blurGraceRef.current = 0;
-          peakNativeSharpRef.current = 0;
-          prevLockedQuadRef.current = null;
-          setAlignState('aligning');
-          setSubtitleText(
-            freshAiStatus?.guidance ||
-              (aiAngleBad ? 'Hold camera flatter above page' : 'Move back — show full page')
-          );
-          return;
-        }
+        probeCtx.drawImage(video, sx, sy, sw, sh, 0, 0, pw, ph);
+        const rgba = probeCtx.getImageData(0, 0, pw, ph).data;
 
-        // Measure 1:1 native optical focus across multiple interior & border zones inside the quad
-        // (eliminates false "no edges" bypass when center is blank white, and strictly blocks defocused frames)
-        const sharpness = computeSharpnessScore(rgba, pw, ph, detected);
-        let nativeSharp = { score: 0, edgeCount: 0 };
-        if (sharpCtx && sw >= 320 && sh >= 240) {
-          const patchW = 240;
-          const patchH = 160;
-          const sampleQuadPoint = (u: number, v: number) => {
-            const topX = detected[0].x + (detected[1].x - detected[0].x) * u;
-            const topY = detected[0].y + (detected[1].y - detected[0].y) * u;
-            const botX = detected[3].x + (detected[2].x - detected[3].x) * u;
-            const botY = detected[3].y + (detected[2].y - detected[3].y) * u;
-            return {
-              x: topX + (botX - topX) * v,
-              y: topY + (botY - topY) * v,
-            };
-          };
-          const probeZones: Array<[number, number]> = [
-            [0.5, 0.5],
-            [0.3, 0.34],
-            [0.7, 0.34],
-            [0.3, 0.66],
-            [0.7, 0.66],
-            [0.5, 0.03],
-          ];
-          for (const [zu, zv] of probeZones) {
-            const pt = sampleQuadPoint(zu, zv);
-            const cropX = Math.max(
-              0,
-              Math.min(video.videoWidth - patchW, Math.round(sx + pt.x * sw - patchW * 0.5))
-            );
-            const cropY = Math.max(
-              0,
-              Math.min(video.videoHeight - patchH, Math.round(sy + pt.y * sh - patchH * 0.5))
-            );
-            sharpCtx.drawImage(video, cropX, cropY, patchW, patchH, 0, 0, patchW, patchH);
-            const res = computeNativeSharpnessScore(
-              sharpCtx.getImageData(0, 0, patchW, patchH).data,
-              patchW,
-              patchH
-            );
-            if (res.score > nativeSharp.score || (res.score >= nativeSharp.score - 1 && res.edgeCount > nativeSharp.edgeCount)) {
-              nativeSharp = res;
-            }
-            if (nativeSharp.edgeCount >= 28 && nativeSharp.score >= 16) break;
+        // Measure frame-to-frame motion + ambient scene brightness
+        const lumaGrid = new Uint8Array(Math.ceil((pw * ph) / 4));
+        let li = 0;
+        let motionSum = 0;
+        let lumTotal = 0;
+        const prevLuma = prevProbeLumaRef.current;
+        for (let i = 0; i < pw * ph; i += 4) {
+          const p = i * 4;
+          const l = (0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]) | 0;
+          lumaGrid[li] = l;
+          lumTotal += l;
+          if (prevLuma && li < prevLuma.length) {
+            motionSum += Math.abs(l - prevLuma[li]);
           }
+          li++;
         }
+        const motionMad = prevLuma && li > 0 ? motionSum / li : 0;
+        const meanLuminance = li > 0 ? lumTotal / li : 128;
+        latestMotionMadRef.current = motionMad;
+        prevProbeLumaRef.current = lumaGrid;
 
-        const isStill = motionMad < (scanMode === 'nid' ? 4.4 : 4.8);
-        const minNativeSharp = scanMode === 'nid' ? 10.5 : 9.0;
-        const hasNativeEdges = nativeSharp.edgeCount >= 10;
-        const focusStable =
-          !hasNativeEdges ||
-          peakNativeSharpRef.current < minNativeSharp ||
-          nativeSharp.score >= peakNativeSharpRef.current * 0.8;
-        const isOpticallySharp = hasNativeEdges
-          ? nativeSharp.score >= minNativeSharp && sharpness >= 5.8 && focusStable
-          : sharpness >= 8.5;
-        const isFrameClear = isStill && isOpticallySharp;
+        const now = Date.now();
+        let localResult: ReturnType<typeof detectDocumentQuadDetailed> = null;
+        try {
+          localResult = detectDocumentQuadDetailed(rgba, pw, ph, scanMode);
+        } catch (err) {
+          console.error('[CameraScanner] Local CV quad detection error:', err);
+        }
+        const detected = localResult?.quad ?? null;
 
-        if (!isFrameClear) {
-          const isSevereBlurOrMotion =
-            motionMad >= 6.0 || (hasNativeEdges && nativeSharp.score < minNativeSharp * 0.76);
-          if (!isSevereBlurOrMotion && steadyTicksRef.current >= 1 && blurGraceRef.current < 1) {
-            blurGraceRef.current += 1;
+        if (detected) {
+          lowLightWarnedRef.current = false;
+          const prevTarget = targetQuadRef.current;
+          if (
+            prevTarget &&
+            !localResult?.hasBlackBorder &&
+            maxCornerMove(prevTarget, detected) > 0.34 &&
+            outlierTicksRef.current < 1
+          ) {
+            outlierTicksRef.current += 1;
+            return;
+          }
+          outlierTicksRef.current = 0;
+          missedFramesRef.current = 0;
+          targetQuadRef.current = detected;
+
+          const persp = evaluatePerspectiveQuad(detected, scanMode, pw, ph);
+          if (!persp.ok) {
+            steadyTicksRef.current = 0;
+            steadySinceRef.current = 0;
+            blurGraceRef.current = 0;
+            peakNativeSharpRef.current = 0;
+            prevLockedQuadRef.current = null;
+            setAlignState('aligning');
+            setSubtitleText(persp.subtitle);
+            return;
+          }
+
+          // Measure 1:1 native optical focus across interior & border zones inside the quad
+          const sharpness = computeSharpnessScore(rgba, pw, ph, detected);
+          let nativeSharp = { score: 0, edgeCount: 0 };
+          if (sharpCtx && sw >= 320 && sh >= 240) {
+            const patchW = 240;
+            const patchH = 160;
+            const sampleQuadPoint = (u: number, v: number) => {
+              const topX = detected[0].x + (detected[1].x - detected[0].x) * u;
+              const topY = detected[0].y + (detected[1].y - detected[0].y) * u;
+              const botX = detected[3].x + (detected[2].x - detected[3].x) * u;
+              const botY = detected[3].y + (detected[2].y - detected[3].y) * u;
+              return {
+                x: topX + (botX - topX) * v,
+                y: topY + (botY - topY) * v,
+              };
+            };
+            const probeZones: Array<[number, number]> = [
+              [0.5, 0.5],
+              [0.3, 0.34],
+              [0.7, 0.34],
+              [0.3, 0.66],
+              [0.7, 0.66],
+              [0.5, 0.03],
+            ];
+            for (const [zu, zv] of probeZones) {
+              const pt = sampleQuadPoint(zu, zv);
+              const cropX = Math.max(
+                0,
+                Math.min(video.videoWidth - patchW, Math.round(sx + pt.x * sw - patchW * 0.5))
+              );
+              const cropY = Math.max(
+                0,
+                Math.min(video.videoHeight - patchH, Math.round(sy + pt.y * sh - patchH * 0.5))
+              );
+              sharpCtx.drawImage(video, cropX, cropY, patchW, patchH, 0, 0, patchW, patchH);
+              const res = computeNativeSharpnessScore(
+                sharpCtx.getImageData(0, 0, patchW, patchH).data,
+                patchW,
+                patchH
+              );
+              if (
+                res.score > nativeSharp.score ||
+                (res.score >= nativeSharp.score - 1 && res.edgeCount > nativeSharp.edgeCount)
+              ) {
+                nativeSharp = res;
+              }
+              if (nativeSharp.edgeCount >= 28 && nativeSharp.score >= 16) break;
+            }
+          }
+
+          const isStill = motionMad < (scanMode === 'nid' ? 4.4 : 4.8);
+          const minNativeSharp = scanMode === 'nid' ? 10.5 : 9.0;
+          const hasNativeEdges = nativeSharp.edgeCount >= 10;
+          const focusStable =
+            !hasNativeEdges ||
+            peakNativeSharpRef.current < minNativeSharp ||
+            nativeSharp.score >= peakNativeSharpRef.current * 0.8;
+          const isOpticallySharp = hasNativeEdges
+            ? nativeSharp.score >= minNativeSharp && sharpness >= 5.8 && focusStable
+            : sharpness >= 8.5;
+          const isFrameClear = isStill && isOpticallySharp;
+
+          if (!isFrameClear) {
+            const isSevereBlurOrMotion =
+              motionMad >= 6.0 || (hasNativeEdges && nativeSharp.score < minNativeSharp * 0.76);
+            if (!isSevereBlurOrMotion && steadyTicksRef.current >= 1 && blurGraceRef.current < 1) {
+              blurGraceRef.current += 1;
+              return;
+            }
+            blurGraceRef.current = 0;
+            steadyTicksRef.current = 0;
+            steadySinceRef.current = 0;
+            if (!isStill) peakNativeSharpRef.current = 0;
+            prevLockedQuadRef.current = null;
+            setAlignState('blurry');
+            setSubtitleText('Hold steady...');
             return;
           }
           blurGraceRef.current = 0;
-          steadyTicksRef.current = 0;
-          steadySinceRef.current = 0;
-          if (!isStill) peakNativeSharpRef.current = 0;
-          prevLockedQuadRef.current = null;
-          setAlignState('blurry');
-          setSubtitleText(!isStill ? 'Hold steady...' : 'Focusing...');
-          return;
-        }
-        blurGraceRef.current = 0;
 
-        if (hasNativeEdges && nativeSharp.score > peakNativeSharpRef.current) {
-          peakNativeSharpRef.current = nativeSharp.score;
-        }
+          if (hasNativeEdges && nativeSharp.score > peakNativeSharpRef.current) {
+            peakNativeSharpRef.current = nativeSharp.score;
+          }
 
-        const steadyTol = scanMode === 'nid' ? 0.032 : 0.03;
-        const moveDist = prevLockedQuadRef.current ? maxCornerMove(prevLockedQuadRef.current, detected) : 1;
-        if (prevLockedQuadRef.current && moveDist < steadyTol) {
-          steadyTicksRef.current += 1;
-          if (!steadySinceRef.current) steadySinceRef.current = now;
-          prevLockedQuadRef.current = lerpQuad(prevLockedQuadRef.current, detected, 0.45);
-        } else {
-          steadyTicksRef.current = 1;
-          steadySinceRef.current = now;
-          peakNativeSharpRef.current = hasNativeEdges ? nativeSharp.score : 0;
-          prevLockedQuadRef.current = detected;
-        }
+          const steadyTol = scanMode === 'nid' ? 0.032 : 0.03;
+          const moveDist = prevLockedQuadRef.current ? maxCornerMove(prevLockedQuadRef.current, detected) : 1;
+          if (prevLockedQuadRef.current && moveDist < steadyTol) {
+            steadyTicksRef.current += 1;
+            if (!steadySinceRef.current) steadySinceRef.current = now;
+            prevLockedQuadRef.current = lerpQuad(prevLockedQuadRef.current, detected, 0.45);
+          } else {
+            steadyTicksRef.current = 1;
+            steadySinceRef.current = now;
+            peakNativeSharpRef.current = hasNativeEdges ? nativeSharp.score : 0;
+            prevLockedQuadRef.current = detected;
+          }
 
-        const holdMs = steadySinceRef.current ? now - steadySinceRef.current : 0;
-        const aiConfirmed = Boolean(freshAiStatus?.isDocument);
-        const localScore = localResult?.score ?? 0;
-        const hasBlackBorder = Boolean(localResult?.hasBlackBorder);
-        let readyToSnap = false;
-        if (scanMode === 'nid') {
-          // Capture immediately once NID has sharp corners and steady hold
-          readyToSnap =
-            (hasBlackBorder && steadyTicksRef.current >= 2 && holdMs >= 40) ||
-            ((aiConfirmed || localScore >= 66) && steadyTicksRef.current >= 2 && holdMs >= 55) ||
-            (Boolean(detected) && !freshAiStatus?.hasPlasticSleeve && steadyTicksRef.current >= 2 && holdMs >= 80);
-        } else {
-          // Capture immediately once all 4 sharp corners of the document lock cleanly
-          readyToSnap =
-            (localScore >= 68 &&
-              steadyTicksRef.current >= 2 &&
-              holdMs >= 40 &&
-              motionMad < 4.5 &&
-              (!hasNativeEdges || nativeSharp.score >= 9.0)) ||
-            ((aiConfirmed || localScore >= 62) && steadyTicksRef.current >= 2 && holdMs >= 65) ||
-            (Boolean(detected) && steadyTicksRef.current >= 2 && holdMs >= 95);
-        }
+          const holdMs = steadySinceRef.current ? now - steadySinceRef.current : 0;
+          const localScore = localResult?.score ?? 0;
+          const hasBlackBorder = Boolean(localResult?.hasBlackBorder);
+          let readyToSnap = false;
+          if (scanMode === 'nid') {
+            readyToSnap =
+              (hasBlackBorder && steadyTicksRef.current >= 2 && holdMs >= 160) ||
+              (localScore >= 66 && steadyTicksRef.current >= 3 && holdMs >= 240);
+          } else {
+            readyToSnap =
+              (localScore >= 72 &&
+                steadyTicksRef.current >= 3 &&
+                holdMs >= 240 &&
+                motionMad < 4.5 &&
+                (!hasNativeEdges || nativeSharp.score >= 9.0)) ||
+              (localScore >= 62 && steadyTicksRef.current >= 4 && holdMs >= 340);
+          }
 
-        if (autoCapture) {
-          if (readyToSnap) {
+          if (autoCapture) {
             setAlignState('locked');
-            setSubtitleText(hasBlackBorder ? 'Card detected · Capturing...' : 'Capturing...');
-            void captureHighResPhoto(targetQuadRef.current ?? smoothQuadRef.current ?? detected, false);
+            if (readyToSnap) {
+              setSubtitleText('Edges locked · Capturing...');
+              void captureHighResPhoto(targetQuadRef.current ?? smoothQuadRef.current ?? detected, false);
+            } else {
+              setSubtitleText('Hold steady...');
+            }
           } else {
             setAlignState('locked');
-            setSubtitleText(scanMode === 'nid' ? 'Card locked · Capturing...' : 'Page locked · Hold steady...');
+            setSubtitleText('Edges locked');
           }
         } else {
-          setAlignState('locked');
-          setSubtitleText('Ready to capture');
-        }
-      } else {
-        missedFramesRef.current += 1;
-        if (missedFramesRef.current > 2) {
-          targetQuadRef.current = null;
-          steadyTicksRef.current = 0;
-          steadySinceRef.current = 0;
-          blurGraceRef.current = 0;
-          peakNativeSharpRef.current = 0;
-          prevLockedQuadRef.current = null;
-          setAlignState('searching');
-          setSubtitleText(
-            freshAiStatus?.guidance ||
-              (scanMode === 'nid' ? 'Place ID card flat inside view' : 'Place document flat inside view')
-          );
-        }
-      }
-    }, 50);
-
-    return () => window.clearInterval(timer);
-  }, [autoCapture, cameraActive, captureHighResPhoto, disabled, getAuthToken, getVisibleSourceRegion, mode]);
-
-  // 3) Fast strict AI object & edge detector loop
-  useEffect(() => {
-    if (!cameraActive || disabled || !getAuthToken) {
-      const next = getAuthToken ? 'scanning' : 'off';
-      geminiStateRef.current = next;
-      setGeminiState(next);
-      return;
-    }
-    let cancelled = false;
-
-    const visionCanvas = document.createElement('canvas');
-    const vCtx = visionCanvas.getContext('2d');
-    if (!vCtx) return;
-
-    const runSequentialVision = async () => {
-      while (!cancelled && !capturedLockRef.current) {
-        const video = videoRef.current;
-        if (!video || !video.videoWidth || !video.videoHeight) {
-          await new Promise((r) => window.setTimeout(r, 60));
-          continue;
-        }
-
-        const token = await getAuthToken().catch(() => null);
-        if (!token || cancelled) {
-          geminiStateRef.current = 'off';
-          setGeminiState('off');
-          break;
-        }
-
-        try {
-          const sentAt = Date.now();
-          const { sx, sy, sw, sh, cw, ch } = getVisibleSourceRegion(video.videoWidth, video.videoHeight);
-          const maxVis = 768;
-          const vwOut = cw >= ch ? maxVis : Math.max(160, Math.round((cw / ch) * maxVis));
-          const vhOut = ch >= cw ? maxVis : Math.max(160, Math.round((ch / cw) * maxVis));
-          if (visionCanvas.width !== vwOut || visionCanvas.height !== vhOut) {
-            visionCanvas.width = vwOut;
-            visionCanvas.height = vhOut;
-          }
-
-          vCtx.drawImage(video, sx, sy, sw, sh, 0, 0, vwOut, vhOut);
-          const frameDataUrl = visionCanvas.toDataURL('image/jpeg', 0.85);
-
-          const controller = new AbortController();
-          const timeout = window.setTimeout(() => controller.abort(), 5000);
-          const res = await fetch('/api/scan/live-vision', {
-            method: 'POST',
-            signal: controller.signal,
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({
-              imageBase64: frameDataUrl,
-              mimeType: 'image/jpeg',
-              mode,
-            }),
-          });
-          window.clearTimeout(timeout);
-
-          const cType = res.headers.get('content-type') || '';
-          if (!cancelled && res.ok && cType.includes('application/json')) {
-            geminiStateRef.current = 'active';
-            setGeminiState('active');
-            const data = (await res.json()) as LiveVisionResponse;
-
-            const isDoc = Boolean(data.isDocument);
-            const angleOk = data.angleOk !== undefined ? Boolean(data.angleOk) : isDoc;
-            const placementOk = data.placementOk !== undefined ? Boolean(data.placementOk) : isDoc;
-            const hasPlasticSleeve = Boolean(data.hasPlasticSleeve);
-
-            aiStatusRef.current = {
-              isDocument: isDoc,
-              angleOk,
-              placementOk,
-              hasPlasticSleeve,
-              guidance: (data.guidance || '').trim(),
-              at: sentAt,
-            };
-
-            if (isDoc) {
-              if (data.objectType) {
-                liveMetaRef.current.objectType = data.objectType;
+          missedFramesRef.current += 1;
+          if (missedFramesRef.current > 2) {
+            targetQuadRef.current = null;
+            steadyTicksRef.current = 0;
+            steadySinceRef.current = 0;
+            blurGraceRef.current = 0;
+            peakNativeSharpRef.current = 0;
+            prevLockedQuadRef.current = null;
+            setAlignState('searching');
+            if (meanLuminance < 44) {
+              if (!lowLightWarnedRef.current) {
+                lowLightWarnedRef.current = true;
+                console.warn('[CameraScanner] Low light detected during live document scan (meanLum=', Math.round(meanLuminance), ')');
               }
-              const orientDeg = data.orientationDegrees;
-              if (orientDeg === 0 || orientDeg === 90 || orientDeg === 180 || orientDeg === 270) {
-                liveMetaRef.current.orientationDegrees = orientDeg;
-                liveMetaRef.current.orientationAt = sentAt;
-              }
+              setSubtitleText('Low light — improve lighting or tap Manual');
             } else {
-              delete liveMetaRef.current.orientationDegrees;
-              delete liveMetaRef.current.orientationAt;
-            }
-
-            if (isDoc && Array.isArray(data.corners) && data.corners.length === 4) {
-              const quad = orderQuadPoints(
-                data.corners.map((pt) => ({
-                  x: Math.max(0.005, Math.min(0.995, pt.x / 1000)),
-                  y: Math.max(0.005, Math.min(0.995, pt.y / 1000)),
-                }))
+              lowLightWarnedRef.current = false;
+              setSubtitleText(
+                scanMode === 'nid' ? 'Searching for ID card...' : 'Searching for document...'
               );
-              if (quadArea(quad) >= 0.04) {
-                aiCornersRef.current = { quad, at: sentAt };
-              }
-            } else {
-              aiCornersRef.current = null;
             }
-          } else if (!cancelled && (res.status === 404 || res.status === 503)) {
-            geminiStateRef.current = 'unavailable';
-            setGeminiState('unavailable');
-            break;
           }
-        } catch {
-          // Transient timeout/network error; keep looping
         }
-
-        if (!cancelled) {
-          await new Promise((r) => window.setTimeout(r, 40));
-        }
+      } finally {
+        isDetectingRef.current = false;
       }
-    };
-
-    void runSequentialVision();
+    }, 90);
 
     return () => {
-      cancelled = true;
+      window.clearInterval(timer);
+      isDetectingRef.current = false;
+      probeCanvas.width = 0;
+      probeCanvas.height = 0;
+      sharpCanvas.width = 0;
+      sharpCanvas.height = 0;
     };
-  }, [cameraActive, disabled, getAuthToken, getVisibleSourceRegion, mode]);
+  }, [autoCapture, cameraActive, captureHighResPhoto, disabled, getVisibleSourceRegion, mode]);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1290,8 +1162,13 @@ export function CameraScanner({
     return { w, h, pts, cutoutPath, polyPoints, bracketPaths };
   }, [liveQuad, videoDisplayLayout]);
 
-  const strokeColor =
-    alignState === 'locked' ? '#10b981' : alignState === 'blurry' ? '#f59e0b' : '#3b82f6';
+  const strokeColor = manualMode
+    ? '#38bdf8'
+    : alignState === 'locked'
+      ? '#10b981'
+      : alignState === 'blurry'
+        ? '#f59e0b'
+        : '#3b82f6';
 
   if (manualPending) {
     return (
@@ -1341,9 +1218,29 @@ export function CameraScanner({
   const viewfinderEl = (
     <div
       ref={containerRef}
+      onPointerMove={(e) => {
+        if (draggingCornerIdxRef.current === null) return;
+        updateManualCornerFromPointer(e.clientX, e.clientY, draggingCornerIdxRef.current);
+      }}
+      onPointerUp={() => {
+        if (draggingCornerIdxRef.current !== null) {
+          setDraggingCornerIdx(null);
+          const cur = smoothQuadRef.current;
+          if (cur) {
+            const ordered = orderQuadPoints(cur);
+            targetQuadRef.current = ordered;
+            smoothQuadRef.current = ordered;
+            setLiveQuad(ordered);
+          }
+        }
+      }}
+      onPointerCancel={() => {
+        setDraggingCornerIdx(null);
+      }}
       className="absolute inset-0 h-full w-full overflow-hidden flex items-center justify-center bg-black"
     >
       <div
+        ref={liveStageRef}
         className="relative flex items-center justify-center overflow-hidden ring-1 ring-white/15"
         style={{ width: `${videoDisplayLayout.w}px`, height: `${videoDisplayLayout.h}px` }}
       >
@@ -1368,44 +1265,69 @@ export function CameraScanner({
           }`}
         />
 
-        {/* Live Paper Edge Overlay */}
+        {/* Live Paper Edge Overlay & Interactive Corner Handles */}
         {cameraActive && overlayGeometry && (
-          <svg
-            viewBox={`0 0 ${overlayGeometry.w} ${overlayGeometry.h}`}
-            className="pointer-events-none absolute inset-0 w-full h-full"
-          >
-            <path d={overlayGeometry.cutoutPath} fill="rgba(0, 0, 0, 0.34)" fillRule="evenodd" />
-            <polygon
-              points={overlayGeometry.polyPoints}
-              fill={strokeColor}
-              fillOpacity={alignState === 'locked' ? 0.12 : 0.07}
-              stroke={strokeColor}
-              strokeOpacity="0.9"
-              strokeWidth="2.2"
-            />
-            {overlayGeometry.bracketPaths.map((d, idx) => (
-              <path
-                key={idx}
-                d={d}
-                fill="none"
-                stroke={strokeColor}
-                strokeWidth="3.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            ))}
-            {overlayGeometry.pts.map((pt, idx) => (
-              <circle
-                key={`node-${idx}`}
-                cx={pt.x.toFixed(1)}
-                cy={pt.y.toFixed(1)}
-                r="4.5"
+          <>
+            <svg
+              viewBox={`0 0 ${overlayGeometry.w} ${overlayGeometry.h}`}
+              className="pointer-events-none absolute inset-0 w-full h-full"
+            >
+              <path d={overlayGeometry.cutoutPath} fill="rgba(0, 0, 0, 0.34)" fillRule="evenodd" />
+              <polygon
+                points={overlayGeometry.polyPoints}
                 fill={strokeColor}
-                stroke="#ffffff"
-                strokeWidth="1.6"
+                fillOpacity={manualMode ? 0.14 : alignState === 'locked' ? 0.12 : 0.07}
+                stroke={strokeColor}
+                strokeOpacity="0.95"
+                strokeWidth="2.4"
               />
+              {overlayGeometry.bracketPaths.map((d, idx) => (
+                <path
+                  key={idx}
+                  d={d}
+                  fill="none"
+                  stroke={strokeColor}
+                  strokeWidth="3.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              ))}
+            </svg>
+
+            {liveQuad?.map((pt, idx) => (
+              <button
+                key={`live-handle-${idx}`}
+                type="button"
+                aria-label={`Drag corner ${idx + 1}`}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  if (!manualModeRef.current) {
+                    manualModeRef.current = true;
+                    setManualMode(true);
+                    setAlignState('locked');
+                    setSubtitleText('Drag corners to adjust, then tap shutter');
+                  }
+                  setDraggingCornerIdx(idx);
+                }}
+                style={{
+                  left: `${pt.x * 100}%`,
+                  top: `${pt.y * 100}%`,
+                }}
+                className="absolute -translate-x-1/2 -translate-y-1/2 w-11 h-11 touch-none flex items-center justify-center cursor-grab active:cursor-grabbing z-10"
+              >
+                <span
+                  className={`rounded-full border-2 border-white shadow-md transition-transform ${
+                    draggingCornerIdx === idx
+                      ? 'w-5 h-5 scale-125 bg-sky-400'
+                      : manualMode
+                        ? 'w-4 h-4 bg-sky-500'
+                        : 'w-3 h-3 bg-emerald-400/90'
+                  }`}
+                />
+              </button>
             ))}
-          </svg>
+          </>
         )}
 
         {targetGuideEl}
@@ -1436,19 +1358,19 @@ export function CameraScanner({
   const statusPillEl = cameraActive ? (
     <p
       className={`px-3.5 py-1.5 rounded-lg text-xs font-medium text-center shadow-md backdrop-blur-md transition-colors max-w-[90vw] truncate ${
-        alignState === 'locked'
-          ? 'bg-emerald-950/85 text-emerald-100 border border-emerald-400/50'
-          : alignState === 'blurry'
-            ? 'bg-amber-950/85 text-amber-100 border border-amber-400/50'
-            : 'bg-black/65 text-slate-100 border border-white/20'
+        manualMode
+          ? 'bg-sky-950/85 text-sky-100 border border-sky-400/50'
+          : alignState === 'locked'
+            ? 'bg-emerald-950/85 text-emerald-100 border border-emerald-400/50'
+            : alignState === 'blurry'
+              ? 'bg-amber-950/85 text-amber-100 border border-amber-400/50'
+              : 'bg-black/65 text-slate-100 border border-white/20'
       }`}
     >
       {capturing
         ? 'Capturing...'
-        : !liveQuad && alignState === 'searching'
-          ? mode === 'nid'
-            ? 'Fit full ID card inside view'
-            : 'Fit all 4 paper corners inside view'
+        : manualMode
+          ? 'Manual corners · Drag handles, then tap shutter'
           : subtitleText}
     </p>
   ) : null;
@@ -1510,15 +1432,18 @@ export function CameraScanner({
               <div className="flex flex-col items-center gap-1.5 w-full">
                 <button
                   type="button"
-                  onClick={() => setAutoCapture((prev) => !prev)}
+                  onClick={() => {
+                    if (manualMode) toggleManualCornerMode();
+                    else setAutoCapture((prev) => !prev);
+                  }}
                   title="Toggle auto capture"
                   className={`min-h-[38px] w-full px-1.5 py-1.5 text-[10px] sm:text-[11px] font-medium rounded-xl border backdrop-blur-md transition-colors cursor-pointer ${
-                    autoCapture
+                    !manualMode && autoCapture
                       ? 'border-emerald-400/75 bg-emerald-500/30 text-emerald-100'
                       : 'border-white/25 bg-black/45 text-slate-200'
                   }`}
                 >
-                  {autoCapture ? 'Auto' : 'Man'}
+                  {manualMode ? 'Auto' : autoCapture ? 'Auto' : 'Hold'}
                 </button>
 
                 {canFullscreen && (
@@ -1555,7 +1480,7 @@ export function CameraScanner({
           {/* Horizontal / Full-Screen Mode: Top Floating Label & Bottom Floating Status */}
           <div className="pointer-events-none absolute top-3 inset-x-24 z-20 flex justify-center">
             <span className="px-3 py-1 rounded-lg bg-black/50 backdrop-blur-md border border-white/15 text-xs font-medium text-white truncate max-w-xs">
-              {label} · {mode === 'nid' ? 'ID Card' : 'Auto Scan'}
+              {label} · {mode === 'nid' ? 'ID Card' : manualMode ? 'Manual Edges' : 'Auto Scan'}
             </span>
           </div>
           {statusPillEl && (
@@ -1579,13 +1504,15 @@ export function CameraScanner({
 
               <button
                 type="button"
-                onClick={() => void captureHighResPhoto(liveQuad, !liveQuad)}
+                onClick={() => void captureHighResPhoto(liveQuad, !liveQuad, manualMode)}
                 disabled={!cameraActive || disabled || capturing}
                 aria-label="Capture document"
                 className={`w-16 h-16 sm:w-[68px] sm:h-[68px] shrink-0 rounded-full flex items-center justify-center ring-4 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shadow-xl ${
-                  alignState === 'locked'
-                    ? 'bg-emerald-500 text-white ring-emerald-300/45 hover:bg-emerald-400'
-                    : 'bg-white text-slate-900 ring-white/35 hover:bg-slate-100'
+                  manualMode
+                    ? 'bg-sky-500 text-white ring-sky-300/45 hover:bg-sky-400'
+                    : alignState === 'locked'
+                      ? 'bg-emerald-500 text-white ring-emerald-300/45 hover:bg-emerald-400'
+                      : 'bg-white text-slate-900 ring-white/35 hover:bg-slate-100'
                 }`}
               >
                 <span className="w-12 h-12 sm:w-13 sm:h-13 rounded-full border-2 border-current/20 flex items-center justify-center">
@@ -1595,12 +1522,16 @@ export function CameraScanner({
 
               <button
                 type="button"
-                onClick={() => void captureHighResPhoto(liveQuad, true)}
+                onClick={toggleManualCornerMode}
                 disabled={!cameraActive || disabled || capturing}
-                className="min-h-[42px] w-full px-2 py-1.5 text-[11px] font-medium rounded-xl border border-white/25 bg-black/45 backdrop-blur-md text-white hover:bg-black/65 transition-colors inline-flex flex-col items-center justify-center gap-0.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                className={`min-h-[42px] w-full px-2 py-1.5 text-[11px] font-medium rounded-xl border backdrop-blur-md transition-colors inline-flex flex-col items-center justify-center gap-0.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                  manualMode
+                    ? 'border-sky-400/75 bg-sky-500/35 text-sky-100'
+                    : 'border-white/25 bg-black/45 text-white hover:bg-black/65'
+                }`}
               >
                 <Crop className="w-4 h-4 shrink-0" />
-                <span className="truncate max-w-full">Manual</span>
+                <span className="truncate max-w-full">{manualMode ? 'Auto' : 'Manual'}</span>
               </button>
             </div>
           </div>
@@ -1627,7 +1558,11 @@ export function CameraScanner({
               <div className="min-w-0 drop-shadow-sm">
                 <p className="text-xs sm:text-sm font-semibold text-white truncate">{label}</p>
                 <p className="text-[11px] text-slate-200 truncate">
-                  {mode === 'nid' ? 'Point at ID card' : 'Auto-detecting edges'}
+                  {manualMode
+                    ? 'Manual corner adjust'
+                    : mode === 'nid'
+                      ? 'Point at ID card'
+                      : 'Auto-detecting edges'}
                 </p>
               </div>
             </div>
@@ -1650,14 +1585,17 @@ export function CameraScanner({
 
               <button
                 type="button"
-                onClick={() => setAutoCapture((prev) => !prev)}
+                onClick={() => {
+                  if (manualMode) toggleManualCornerMode();
+                  else setAutoCapture((prev) => !prev);
+                }}
                 className={`min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-xl border backdrop-blur-md transition-colors whitespace-nowrap cursor-pointer ${
-                  autoCapture
+                  !manualMode && autoCapture
                     ? 'border-emerald-400/75 bg-emerald-500/30 text-emerald-100'
                     : 'border-white/25 bg-black/45 text-slate-200'
                 }`}
               >
-                Auto {autoCapture ? 'On' : 'Off'}
+                {manualMode ? 'Auto Off' : `Auto ${autoCapture ? 'On' : 'Off'}`}
               </button>
 
               {canFullscreen && (
@@ -1708,13 +1646,15 @@ export function CameraScanner({
               <div className="flex justify-center">
                 <button
                   type="button"
-                  onClick={() => void captureHighResPhoto(liveQuad, !liveQuad)}
+                  onClick={() => void captureHighResPhoto(liveQuad, !liveQuad, manualMode)}
                   disabled={!cameraActive || disabled || capturing}
                   aria-label="Capture document"
                   className={`w-16 h-16 sm:w-[68px] sm:h-[68px] shrink-0 rounded-full flex items-center justify-center ring-4 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shadow-xl ${
-                    alignState === 'locked'
-                      ? 'bg-emerald-500 text-white ring-emerald-300/45 hover:bg-emerald-400'
-                      : 'bg-white text-slate-900 ring-white/35 hover:bg-slate-100'
+                    manualMode
+                      ? 'bg-sky-500 text-white ring-sky-300/45 hover:bg-sky-400'
+                      : alignState === 'locked'
+                        ? 'bg-emerald-500 text-white ring-emerald-300/45 hover:bg-emerald-400'
+                        : 'bg-white text-slate-900 ring-white/35 hover:bg-slate-100'
                   }`}
                 >
                   <span className="w-12 h-12 sm:w-13 sm:h-13 rounded-full border-2 border-current/20 flex items-center justify-center">
@@ -1726,12 +1666,16 @@ export function CameraScanner({
               <div className="flex justify-end">
                 <button
                   type="button"
-                  onClick={() => void captureHighResPhoto(liveQuad, true)}
+                  onClick={toggleManualCornerMode}
                   disabled={!cameraActive || disabled || capturing}
-                  className="min-h-[44px] px-3 py-2 text-xs sm:text-sm font-medium rounded-xl border border-white/25 bg-black/45 backdrop-blur-md text-white hover:bg-black/65 transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  className={`min-h-[44px] px-3 py-2 text-xs sm:text-sm font-medium rounded-xl border backdrop-blur-md transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                    manualMode
+                      ? 'border-sky-400/75 bg-sky-500/35 text-sky-100'
+                      : 'border-white/25 bg-black/45 text-white hover:bg-black/65'
+                  }`}
                 >
                   <Crop className="w-4 h-4 shrink-0" />
-                  <span className="truncate">Manual</span>
+                  <span className="truncate">{manualMode ? 'Auto' : 'Manual'}</span>
                 </button>
               </div>
             </div>
