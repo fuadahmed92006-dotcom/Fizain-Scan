@@ -33,6 +33,8 @@ import { CameraScanner, type LiveCaptureMeta } from './CameraScanner';
 import { CornerAdjustModal } from './CornerAdjustModal';
 import {
   compressForCloudSync,
+  DEFAULT_DOC_BRIGHTNESS,
+  DEFAULT_DOC_CONTRAST,
   detectQuadFromImageUrl,
   processAndEnhanceScan,
 } from '../lib/imageProcessor';
@@ -234,8 +236,8 @@ export function DocumentStudio({
                   : 0,
               extractedText: p.extractedText || '',
               language: p.language || 'Auto-detected',
-              contrast: typeof p.contrast === 'number' ? p.contrast : 1.12,
-              brightness: typeof p.brightness === 'number' ? p.brightness : 0,
+              contrast: typeof p.contrast === 'number' ? p.contrast : DEFAULT_DOC_CONTRAST,
+              brightness: typeof p.brightness === 'number' ? p.brightness : DEFAULT_DOC_BRIGHTNESS,
               pageScale: p.pageScale ?? 100,
               extracting: false,
               loadedSynced: Boolean(p.loadedSynced),
@@ -336,8 +338,8 @@ export function DocumentStudio({
       uprightRotation: 0,
       extractedText: editingJob.extractedText,
       language: editingJob.language,
-      contrast: 1.12,
-      brightness: 0,
+      contrast: DEFAULT_DOC_CONTRAST,
+      brightness: DEFAULT_DOC_BRIGHTNESS,
       pageScale: savedScales?.[0] ?? 100,
       extracting: false,
       loadedSynced: true,
@@ -361,8 +363,8 @@ export function DocumentStudio({
                 uprightRotation: 0,
                 extractedText: sp.extractedText,
                 language: sp.language || editingJob.language,
-                contrast: 1.12,
-                brightness: 0,
+                contrast: DEFAULT_DOC_CONTRAST,
+                brightness: DEFAULT_DOC_BRIGHTNESS,
                 pageScale: savedScales?.[idx] ?? 100,
                 extracting: false,
                 loadedSynced: true,
@@ -502,8 +504,8 @@ export function DocumentStudio({
       uprightRotation: initialOrient,
       extractedText: immediateText,
       language: 'Auto-detected',
-      contrast: 1.12,
-      brightness: 0,
+      contrast: DEFAULT_DOC_CONTRAST,
+      brightness: DEFAULT_DOC_BRIGHTNESS,
       pageScale: 100,
       extracting: Boolean(user),
       loadedSynced: false,
@@ -567,8 +569,8 @@ export function DocumentStudio({
         disableAutoTurn: true,
         colorMode: colorModeRef.current,
         scanType: 'document',
-        contrast: 1.12,
-        brightness: 0,
+        contrast: DEFAULT_DOC_CONTRAST,
+        brightness: DEFAULT_DOC_BRIGHTNESS,
       });
 
       if (reprocessSeqRef.current[pageId] !== seq) return;
@@ -666,8 +668,8 @@ export function DocumentStudio({
                   disableAutoTurn: true,
                   colorMode: colorModeRef.current,
                   scanType: 'document',
-                  contrast: 1.12,
-                  brightness: 0,
+                  contrast: DEFAULT_DOC_CONTRAST,
+                  brightness: DEFAULT_DOC_BRIGHTNESS,
                 });
               }
 
@@ -1547,7 +1549,7 @@ export function DocumentStudio({
               <input
                 type="range"
                 min={-20}
-                max={45}
+                max={44}
                 step={2}
                 value={activePage.brightness}
                 onChange={(e) => handleBrightnessChange(Number(e.target.value))}
