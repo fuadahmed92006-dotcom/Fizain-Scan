@@ -135,7 +135,10 @@ export function CameraScanner({
   const [subtitleText, setSubtitleText] = useState<string>(
     mode === 'nid' ? 'Place ID card flat inside view' : 'Place document flat inside view'
   );
-  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 1000, h: 1000 });
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>(() => ({
+    w: typeof window !== 'undefined' ? window.innerWidth : 1080,
+    h: typeof window !== 'undefined' ? window.innerHeight : 1920,
+  }));
   const [videoDims, setVideoDims] = useState<{ w: number; h: number } | null>(null);
   const [manualPending, setManualPending] = useState<{
     url: string;
@@ -334,17 +337,33 @@ export function CameraScanner({
 
       try {
         const isPortraitScreen = window.innerHeight >= window.innerWidth;
+        const targetRatio = isPortraitScreen ? 9 / 16 : 16 / 9;
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: requestedFacing },
-            width: { ideal: isPortraitScreen ? 1080 : 1920 },
-            height: { ideal: isPortraitScreen ? 1920 : 1080 },
-            aspectRatio: { ideal: isPortraitScreen ? 9 / 16 : 16 / 9 },
+            width: { ideal: isPortraitScreen ? 1440 : 2560 },
+            height: { ideal: isPortraitScreen ? 2560 : 1440 },
+            aspectRatio: { ideal: targetRatio },
           },
           audio: false,
         });
 
         const videoTrack = stream.getVideoTracks()[0];
+        if (videoTrack && typeof videoTrack.getSettings === 'function' && typeof videoTrack.applyConstraints === 'function') {
+          const curSet = videoTrack.getSettings();
+          if (curSet.width && curSet.height) {
+            const curRatio = curSet.width / curSet.height;
+            if (Math.abs(curRatio - targetRatio) > 0.1) {
+              await videoTrack
+                .applyConstraints({
+                  aspectRatio: { ideal: targetRatio },
+                  width: { ideal: isPortraitScreen ? 1080 : 1920 },
+                  height: { ideal: isPortraitScreen ? 1920 : 1080 },
+                })
+                .catch(() => {});
+            }
+          }
+        }
         if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
           try {
             const caps = videoTrack.getCapabilities() as MediaTrackCapabilities & {
@@ -458,7 +477,7 @@ export function CameraScanner({
     };
   }, [facingMode, startCamera, stopStream]);
 
-  // Display edge-to-edge full screen when stream & screen ratios closely match; otherwise contain uncropped 9:16 / 16:9
+  // Fill full screen edge-to-edge in 9:16 portrait / 16:9 horizontal when orientations align without heavy zoom crop
   const videoDisplayLayout = useMemo(() => {
     const cw = Math.max(100, viewportSize.w);
     const ch = Math.max(100, viewportSize.h);
@@ -467,7 +486,9 @@ export function CameraScanner({
     }
     const vRatio = videoDims.w / videoDims.h;
     const cRatio = cw / ch;
-    if (Math.abs(vRatio - cRatio) <= 0.11) {
+    const sameOrientation = (videoDims.w >= videoDims.h) === (cw >= ch);
+    const ratioStretch = Math.max(vRatio / cRatio, cRatio / vRatio);
+    if (sameOrientation && ratioStretch <= 1.38) {
       return { w: cw, h: ch, isCover: true };
     }
     const containScale = Math.min(cw / videoDims.w, ch / videoDims.h);
@@ -753,9 +774,9 @@ export function CameraScanner({
       staleTimeTicksRef.current = 0;
 
       const { sx, sy, sw, sh, cw, ch } = getVisibleSourceRegion(video.videoWidth, video.videoHeight);
-      const maxProbe = scanMode === 'nid' ? 288 : 256;
-      const pw = cw >= ch ? maxProbe : Math.max(152, Math.round((cw / ch) * maxProbe));
-      const ph = ch >= cw ? maxProbe : Math.max(152, Math.round((ch / cw) * maxProbe));
+      const maxProbe = 320;
+      const pw = cw >= ch ? maxProbe : Math.max(120, Math.round((cw / ch) * maxProbe));
+      const ph = ch >= cw ? maxProbe : Math.max(120, Math.round((ch / cw) * maxProbe));
       if (probeCanvas.width !== pw || probeCanvas.height !== ph) {
         probeCanvas.width = pw;
         probeCanvas.height = ph;
@@ -818,7 +839,7 @@ export function CameraScanner({
       }
 
       const freshAi =
-        aiCornersRef.current && now - aiCornersRef.current.at < 1100
+        aiCornersRef.current && now - aiCornersRef.current.at < 1600
           ? aiCornersRef.current.quad
           : null;
 
@@ -874,7 +895,8 @@ export function CameraScanner({
         const allCornersInside = detected.every(
           (p) => p.x >= 0.015 && p.x <= 0.985 && p.y >= 0.015 && p.y <= 0.985
         );
-        const geometryConfident = persp.ok && allCornersInside && (localResult?.score ?? 0) >= 64;
+        const geometryConfident =
+          persp.ok && allCornersInside && ((localResult?.score ?? 0) >= 62 || Boolean(freshAi));
         const aiFreshForGate = freshAiStatus && now - freshAiStatus.at < 950;
         const localConfident = localStrong || geometryConfident;
         const aiAngleBad = aiFreshForGate && !localConfident ? !freshAiStatus.angleOk : false;
@@ -1008,19 +1030,19 @@ export function CameraScanner({
         if (scanMode === 'nid') {
           // Capture immediately once NID has sharp corners and steady hold
           readyToSnap =
-            (hasBlackBorder && steadyTicksRef.current >= 2 && holdMs >= 45) ||
-            ((aiConfirmed || localScore >= 68) && steadyTicksRef.current >= 2 && holdMs >= 70) ||
-            (Boolean(localQuad) && !freshAiStatus?.hasPlasticSleeve && steadyTicksRef.current >= 2 && holdMs >= 100);
+            (hasBlackBorder && steadyTicksRef.current >= 2 && holdMs >= 40) ||
+            ((aiConfirmed || localScore >= 66) && steadyTicksRef.current >= 2 && holdMs >= 55) ||
+            (Boolean(detected) && !freshAiStatus?.hasPlasticSleeve && steadyTicksRef.current >= 2 && holdMs >= 80);
         } else {
-          // Capture immediately once full white document has flat sharp corners
+          // Capture immediately once all 4 sharp corners of the document lock cleanly
           readyToSnap =
-            (localScore >= 70 &&
+            (localScore >= 68 &&
               steadyTicksRef.current >= 2 &&
-              holdMs >= 45 &&
-              motionMad < 4.4 &&
-              (!hasNativeEdges || nativeSharp.score >= 9.5)) ||
-            ((aiConfirmed || localScore >= 64) && steadyTicksRef.current >= 2 && holdMs >= 80) ||
-            (Boolean(localQuad) && steadyTicksRef.current >= 2 && holdMs >= 120);
+              holdMs >= 40 &&
+              motionMad < 4.5 &&
+              (!hasNativeEdges || nativeSharp.score >= 9.0)) ||
+            ((aiConfirmed || localScore >= 62) && steadyTicksRef.current >= 2 && holdMs >= 65) ||
+            (Boolean(detected) && steadyTicksRef.current >= 2 && holdMs >= 95);
         }
 
         if (autoCapture) {
@@ -1089,16 +1111,16 @@ export function CameraScanner({
         try {
           const sentAt = Date.now();
           const { sx, sy, sw, sh, cw, ch } = getVisibleSourceRegion(video.videoWidth, video.videoHeight);
-          const maxVis = 448;
-          const vwOut = cw >= ch ? maxVis : Math.max(280, Math.round((cw / ch) * maxVis));
-          const vhOut = ch >= cw ? maxVis : Math.max(280, Math.round((ch / cw) * maxVis));
+          const maxVis = 768;
+          const vwOut = cw >= ch ? maxVis : Math.max(160, Math.round((cw / ch) * maxVis));
+          const vhOut = ch >= cw ? maxVis : Math.max(160, Math.round((ch / cw) * maxVis));
           if (visionCanvas.width !== vwOut || visionCanvas.height !== vhOut) {
             visionCanvas.width = vwOut;
             visionCanvas.height = vhOut;
           }
 
           vCtx.drawImage(video, sx, sy, sw, sh, 0, 0, vwOut, vhOut);
-          const frameDataUrl = visionCanvas.toDataURL('image/jpeg', 0.72);
+          const frameDataUrl = visionCanvas.toDataURL('image/jpeg', 0.85);
 
           const controller = new AbortController();
           const timeout = window.setTimeout(() => controller.abort(), 5000);

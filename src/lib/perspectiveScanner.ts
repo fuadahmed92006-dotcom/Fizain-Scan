@@ -1268,9 +1268,14 @@ function scoreQuadCandidate(
     faintSideSupports >= 4 &&
     faintSupportRatio >= 0.56;
 
-  // Strictly require all 4 edges & corners to have real physical boundary support
-  if (sideSupports < 4 && !isWhiteOnWhiteCandidate) return { score: -1, hasBlackBorder: false };
-  const minScoreRectFill = isDoc ? 0.6 : 0.7;
+  const hasStrongAndFaintSupport =
+    isDoc && sideSupports >= 3 && faintSideSupports >= 4 && faintSupportRatio >= 0.48;
+
+  // Require real physical boundary support on all 4 sides (3 strong + 4 faint allowed for shaded/white-on-white seams)
+  if (sideSupports < 4 && !isWhiteOnWhiteCandidate && !hasStrongAndFaintSupport) {
+    return { score: -1, hasBlackBorder: false };
+  }
+  const minScoreRectFill = isDoc ? 0.58 : 0.7;
   if (rectFill < minScoreRectFill) return { score: -1, hasBlackBorder: false };
 
   // Reject darker regions surrounded by bright white paper (text blocks, paragraphs, tables, embedded photos)
@@ -1341,18 +1346,22 @@ function scoreQuadCandidate(
     if (Math.abs(insideMeanLum - outsideMeanLum) < 5 && contrastRatio < 0.24 && textInkRatio < 0.02) {
       return { score: -1, hasBlackBorder: false };
     }
-    if (contrastRatio < 0.14 && edgeSupportRatio < 0.42 && !isWhiteOnWhiteCandidate) {
+    if (contrastRatio < 0.12 && edgeSupportRatio < 0.38 && !isWhiteOnWhiteCandidate) {
       return { score: -1, hasBlackBorder: false };
     }
-    // Allow warm-lit, sparse, or illustrated paper sheets without requiring dense text
-    if (whiteRatio < 0.22 && !(insideMeanLum >= outsideMeanLum + 18 && rimWhiteRatio >= 0.35)) {
+    // Allow warm-lit, sparse, printed, or illustrated paper sheets
+    if (
+      whiteRatio < 0.14 &&
+      textInkRatio < 0.035 &&
+      !(insideMeanLum >= outsideMeanLum + 16 && rimWhiteRatio >= 0.3)
+    ) {
       return { score: -1, hasBlackBorder: false };
     }
-    if (tintedRatio > 0.62 && whiteRatio < 0.28 && insideMeanLum < outsideMeanLum + 14) {
+    if (tintedRatio > 0.68 && whiteRatio < 0.2 && textInkRatio < 0.03 && insideMeanLum < outsideMeanLum + 12) {
       return { score: -1, hasBlackBorder: false };
     }
     // Relax colored-rim check for documents so colored headers/banners are never discarded
-    if (rimPlasticRatio >= 0.62 && rimWhiteRatio < 0.22 && insideMeanLum < outsideMeanLum + 10) {
+    if (rimPlasticRatio >= 0.68 && rimWhiteRatio < 0.18 && insideMeanLum < outsideMeanLum + 10) {
       return { score: -1, hasBlackBorder: false };
     }
   } else {
@@ -2180,7 +2189,7 @@ export function detectDocumentQuadDetailed(
 
   const runSurfaceSubtractionPass = () => {
     const surfMask = new Uint8Array(n);
-    const colorDeltaThresh = mode === 'nid' ? 20 : 21;
+    const colorDeltaThresh = mode === 'nid' ? 18 : 17;
     for (let y = 0; y < h; y++) {
       const ty = y / Math.max(1, h - 1);
       const vR = mTopR + (mBotR - mTopR) * ty;
@@ -2203,7 +2212,7 @@ export function detectDocumentQuadDetailed(
         const colorDiff =
           (Math.abs(sR[i] - bgR) + Math.abs(sG[i] - bgG) + Math.abs(sB[i] - bgB)) * 0.3333;
         const lumDiff = Math.abs(sLum[i] - bgL);
-        surfMask[i] = colorDiff >= colorDeltaThresh || lumDiff >= 23 ? 1 : 0;
+        surfMask[i] = colorDiff >= colorDeltaThresh || lumDiff >= 19 ? 1 : 0;
       }
     }
     collect(surfMask);
@@ -2276,8 +2285,8 @@ export function detectDocumentQuadDetailed(
 
   const fastLocked =
     mode === 'nid'
-      ? (bestHasBlackBorder && bestScore >= 90) || bestScore >= 100
-      : bestScore >= (isLightOrWhiteDesk ? 104 : 90);
+      ? (bestHasBlackBorder && bestScore >= 88) || bestScore >= 98
+      : bestScore >= (isLightOrWhiteDesk ? 100 : 88);
 
   if (!fastLocked) {
     if (mode === 'nid') {
