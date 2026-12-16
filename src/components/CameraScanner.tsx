@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowLeft, Camera, Crop, RefreshCw, Upload } from 'lucide-react';
+import { ArrowLeft, Camera, Crop, Maximize2, Minimize2, RefreshCw, Upload } from 'lucide-react';
 import type { LiveVisionResponse, PassportBgColor, WorkspaceMode } from '../types';
 import {
   detectQuadFromImageUrl,
@@ -96,6 +96,7 @@ export function CameraScanner({
   disabled,
 }: CameraScannerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const scannerRootRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -112,6 +113,8 @@ export function CameraScanner({
   const peakNativeSharpRef = useRef(0);
   const latestMotionMadRef = useRef(0);
   const missedFramesRef = useRef(0);
+  const blurGraceRef = useRef(0);
+  const photoSettingsRef = useRef<{ imageWidth?: number; imageHeight?: number } | undefined | null>(null);
   const capturedLockRef = useRef(false);
   const aiCornersRef = useRef<{ quad: QuadPoints; at: number } | null>(null);
   const aiStatusRef = useRef<AiLiveStatus | null>(null);
@@ -145,6 +148,9 @@ export function CameraScanner({
   const [physicalHorizontal, setPhysicalHorizontal] = useState<boolean>(false);
   const [hardwareMinZoom, setHardwareMinZoom] = useState<number>(1);
   const [wideZoomActive, setWideZoomActive] = useState<boolean>(false);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(
+    () => typeof document !== 'undefined' && Boolean(document.fullscreenElement)
+  );
   const [geminiState, setGeminiState] = useState<'off' | 'scanning' | 'active' | 'unavailable'>(
     getAuthToken ? 'scanning' : 'off'
   );
@@ -161,6 +167,30 @@ export function CameraScanner({
   useEffect(() => {
     geminiStateRef.current = geminiState;
   }, [geminiState]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const canFullscreen =
+    typeof document !== 'undefined' && Boolean(document.fullscreenEnabled);
+
+  const handleToggleFullscreen = useCallback(async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        const targetEl = scannerRootRef.current ?? document.documentElement;
+        await targetEl.requestFullscreen?.();
+      }
+    } catch {
+      // Browser blocked fullscreen transition
+    }
+  }, []);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -280,6 +310,8 @@ export function CameraScanner({
       peakNativeSharpRef.current = 0;
       latestMotionMadRef.current = 0;
       missedFramesRef.current = 0;
+      blurGraceRef.current = 0;
+      photoSettingsRef.current = null;
       outlierTicksRef.current = 0;
       smoothQuadRef.current = null;
       targetQuadRef.current = null;
@@ -358,6 +390,37 @@ export function CameraScanner({
         }
 
         streamRef.current = stream;
+        if (videoTrack) {
+          const ImageCaptureCtor = (
+            window as unknown as { ImageCapture?: new (t: MediaStreamTrack) => ImageCaptureLike }
+          ).ImageCapture;
+          if (ImageCaptureCtor) {
+            try {
+              const ic = new ImageCaptureCtor(videoTrack);
+              if (typeof ic.getPhotoCapabilities === 'function') {
+                void ic
+                  .getPhotoCapabilities()
+                  .then((pCaps) => {
+                    if (pCaps?.imageWidth?.max && pCaps?.imageHeight?.max) {
+                      photoSettingsRef.current = {
+                        imageWidth: Math.min(4608, pCaps.imageWidth.max),
+                        imageHeight: Math.min(4608, pCaps.imageHeight.max),
+                      };
+                    } else {
+                      photoSettingsRef.current = undefined;
+                    }
+                  })
+                  .catch(() => {
+                    photoSettingsRef.current = undefined;
+                  });
+              } else {
+                photoSettingsRef.current = undefined;
+              }
+            } catch {
+              photoSettingsRef.current = undefined;
+            }
+          }
+        }
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
@@ -482,19 +545,24 @@ export function CameraScanner({
         if (track && ImageCaptureCtor) {
           try {
             const ic = new ImageCaptureCtor(track);
-            let photoSettings: { imageWidth?: number; imageHeight?: number } | undefined;
-            if (typeof ic.getPhotoCapabilities === 'function') {
-              const pCaps = await ic.getPhotoCapabilities().catch(() => null);
+            let photoSettings: { imageWidth?: number; imageHeight?: number } | undefined =
+              photoSettingsRef.current === null ? undefined : photoSettingsRef.current;
+            if (photoSettingsRef.current === null && typeof ic.getPhotoCapabilities === 'function') {
+              const pCaps = await Promise.race([
+                ic.getPhotoCapabilities().catch(() => null),
+                new Promise<null>((r) => window.setTimeout(() => r(null), 180)),
+              ]);
               if (pCaps?.imageWidth?.max && pCaps?.imageHeight?.max) {
                 photoSettings = {
                   imageWidth: Math.min(4608, pCaps.imageWidth.max),
                   imageHeight: Math.min(4608, pCaps.imageHeight.max),
                 };
               }
+              photoSettingsRef.current = photoSettings;
             }
             const blob = await Promise.race<Blob | null>([
               ic.takePhoto(photoSettings),
-              new Promise<null>((r) => window.setTimeout(() => r(null), 1200)),
+              new Promise<null>((r) => window.setTimeout(() => r(null), 950)),
             ]);
             if (blob) {
               const url = await blobToDataUrl(blob);
@@ -541,16 +609,18 @@ export function CameraScanner({
           };
 
           let bestScore = grabSharpFrame();
-          // Compare a second rapid frame whenever manual tap or slight camera movement occurs, keeping the sharper shot
-          if (openManualEditor || latestMotionMadRef.current >= 2.2) {
-            const prevData = ctx.getImageData(0, 0, vW, vH);
-            await new Promise((r) => window.setTimeout(r, 42));
-            const nextScore = grabSharpFrame();
-            if (bestScore > nextScore + 1.0) {
-              ctx.putImageData(prevData, 0, 0);
-            } else {
-              bestScore = nextScore;
+          // Sample up to 3 rapid frames spaced 30ms apart on manual tap, motion, or borderline sharpness and keep the crispest
+          if (openManualEditor || latestMotionMadRef.current >= 1.8 || bestScore < 14) {
+            let bestData = ctx.getImageData(0, 0, vW, vH);
+            for (let b = 0; b < 2; b++) {
+              await new Promise((r) => window.setTimeout(r, 30));
+              const nextScore = grabSharpFrame();
+              if (nextScore > bestScore + 0.35) {
+                bestScore = nextScore;
+                bestData = ctx.getImageData(0, 0, vW, vH);
+              }
             }
+            ctx.putImageData(bestData, 0, 0);
           }
           capturedUrl = canvas.toDataURL('image/jpeg', 0.99);
           photoW = vW;
@@ -796,14 +866,19 @@ export function CameraScanner({
         targetQuadRef.current = detected;
 
         const persp = evaluatePerspectiveQuad(detected, scanMode, pw, ph);
+        const allCornersInside = detected.every(
+          (p) => p.x >= 0.015 && p.x <= 0.985 && p.y >= 0.015 && p.y <= 0.985
+        );
+        const geometryConfident = persp.ok && allCornersInside && (localResult?.score ?? 0) >= 64;
         const aiFreshForGate = freshAiStatus && now - freshAiStatus.at < 950;
-        const localConfident = localStrong || (localResult?.score ?? 0) >= 76;
+        const localConfident = localStrong || geometryConfident;
         const aiAngleBad = aiFreshForGate && !localConfident ? !freshAiStatus.angleOk : false;
         const aiPlaceBad = aiFreshForGate && !localConfident ? !freshAiStatus.placementOk : false;
 
         if (!persp.ok) {
           steadyTicksRef.current = 0;
           steadySinceRef.current = 0;
+          blurGraceRef.current = 0;
           peakNativeSharpRef.current = 0;
           prevLockedQuadRef.current = null;
           setAlignState('aligning');
@@ -814,6 +889,7 @@ export function CameraScanner({
         if (aiAngleBad || aiPlaceBad) {
           steadyTicksRef.current = 0;
           steadySinceRef.current = 0;
+          blurGraceRef.current = 0;
           peakNativeSharpRef.current = 0;
           prevLockedQuadRef.current = null;
           setAlignState('aligning');
@@ -872,19 +948,26 @@ export function CameraScanner({
           }
         }
 
-        const isStill = motionMad < (scanMode === 'nid' ? 3.8 : 4.2);
-        const minNativeSharp = scanMode === 'nid' ? 14.5 : 12.5;
+        const isStill = motionMad < (scanMode === 'nid' ? 4.4 : 4.8);
+        const minNativeSharp = scanMode === 'nid' ? 10.5 : 9.0;
         const hasNativeEdges = nativeSharp.edgeCount >= 10;
         const focusStable =
           !hasNativeEdges ||
           peakNativeSharpRef.current < minNativeSharp ||
-          nativeSharp.score >= peakNativeSharpRef.current * 0.85;
+          nativeSharp.score >= peakNativeSharpRef.current * 0.8;
         const isOpticallySharp = hasNativeEdges
-          ? nativeSharp.score >= minNativeSharp && sharpness >= 7.2 && focusStable
-          : sharpness >= 10.5;
+          ? nativeSharp.score >= minNativeSharp && sharpness >= 5.8 && focusStable
+          : sharpness >= 8.5;
         const isFrameClear = isStill && isOpticallySharp;
 
         if (!isFrameClear) {
+          const isSevereBlurOrMotion =
+            motionMad >= 6.0 || (hasNativeEdges && nativeSharp.score < minNativeSharp * 0.76);
+          if (!isSevereBlurOrMotion && steadyTicksRef.current >= 1 && blurGraceRef.current < 1) {
+            blurGraceRef.current += 1;
+            return;
+          }
+          blurGraceRef.current = 0;
           steadyTicksRef.current = 0;
           steadySinceRef.current = 0;
           if (!isStill) peakNativeSharpRef.current = 0;
@@ -893,13 +976,15 @@ export function CameraScanner({
           setSubtitleText(!isStill ? 'Hold steady...' : 'Focusing...');
           return;
         }
+        blurGraceRef.current = 0;
 
         if (hasNativeEdges && nativeSharp.score > peakNativeSharpRef.current) {
           peakNativeSharpRef.current = nativeSharp.score;
         }
 
-        const steadyTol = scanMode === 'nid' ? 0.026 : 0.024;
-        if (prevLockedQuadRef.current && maxCornerMove(prevLockedQuadRef.current, detected) < steadyTol) {
+        const steadyTol = scanMode === 'nid' ? 0.032 : 0.03;
+        const moveDist = prevLockedQuadRef.current ? maxCornerMove(prevLockedQuadRef.current, detected) : 1;
+        if (prevLockedQuadRef.current && moveDist < steadyTol) {
           steadyTicksRef.current += 1;
           if (!steadySinceRef.current) steadySinceRef.current = now;
           prevLockedQuadRef.current = lerpQuad(prevLockedQuadRef.current, detected, 0.45);
@@ -918,19 +1003,19 @@ export function CameraScanner({
         if (scanMode === 'nid') {
           // Capture within 1 second once NID has flat angle, sharp focus, and steady hold
           readyToSnap =
-            (hasBlackBorder && steadyTicksRef.current >= 2 && holdMs >= 140) ||
-            ((aiConfirmed || localScore >= 72) && steadyTicksRef.current >= 2 && holdMs >= 190) ||
-            (Boolean(localQuad) && !freshAiStatus?.hasPlasticSleeve && steadyTicksRef.current >= 2 && holdMs >= 260);
+            (hasBlackBorder && steadyTicksRef.current >= 2 && holdMs >= 90) ||
+            ((aiConfirmed || localScore >= 70) && steadyTicksRef.current >= 2 && holdMs >= 130) ||
+            (Boolean(localQuad) && !freshAiStatus?.hasPlasticSleeve && steadyTicksRef.current >= 2 && holdMs >= 180);
         } else {
           // Capture full document cleanly within 1 second once flat & sharp
           readyToSnap =
-            (localScore >= 76 &&
+            (localScore >= 72 &&
               steadyTicksRef.current >= 2 &&
-              holdMs >= 180 &&
-              motionMad < 3.4 &&
-              (!hasNativeEdges || nativeSharp.score >= 13.5)) ||
-            ((aiConfirmed || localScore >= 66) && steadyTicksRef.current >= 2 && holdMs >= 270) ||
-            (Boolean(localQuad) && steadyTicksRef.current >= 3 && holdMs >= 360);
+              holdMs >= 110 &&
+              motionMad < 4.2 &&
+              (!hasNativeEdges || nativeSharp.score >= 10.0)) ||
+            ((aiConfirmed || localScore >= 64) && steadyTicksRef.current >= 2 && holdMs >= 160) ||
+            (Boolean(localQuad) && steadyTicksRef.current >= 3 && holdMs >= 220);
         }
 
         if (autoCapture) {
@@ -952,6 +1037,7 @@ export function CameraScanner({
           targetQuadRef.current = null;
           steadyTicksRef.current = 0;
           steadySinceRef.current = 0;
+          blurGraceRef.current = 0;
           peakNativeSharpRef.current = 0;
           prevLockedQuadRef.current = null;
           setAlignState('searching');
@@ -1169,10 +1255,14 @@ export function CameraScanner({
 
   const targetGuideEl =
     cameraActive && !liveQuad ? (
-      <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4 sm:p-6">
+      <div
+        className={`pointer-events-none absolute inset-0 flex items-center justify-center ${
+          isLandscapeViewport ? 'px-24 py-12' : 'px-5 pt-16 pb-28'
+        }`}
+      >
         {mode === 'nid' ? (
           isLandscapeViewport || isWideViewfinder ? (
-            <div className="h-[72%] max-w-[74%] aspect-[1.586/1] border-2 border-dashed border-sky-300/80 rounded-xl flex items-center justify-center bg-sky-500/5">
+            <div className="h-[76%] max-w-[82%] aspect-[1.586/1] border-2 border-dashed border-sky-300/80 rounded-xl flex items-center justify-center bg-sky-500/5">
               <span className="px-3 py-1 rounded-md bg-black/55 text-xs font-medium text-sky-100">
                 Align Full NID Card Here
               </span>
@@ -1181,8 +1271,8 @@ export function CameraScanner({
             <div
               className={`${
                 physicalHorizontal
-                  ? 'h-[60%] max-w-[80%] aspect-[1/1.586]'
-                  : 'w-[80%] max-w-[420px] aspect-[1.586/1]'
+                  ? 'h-[68%] max-w-[84%] aspect-[1/1.586]'
+                  : 'w-[84%] max-w-[420px] aspect-[1.586/1]'
               } border-2 border-dashed border-sky-300/80 rounded-xl flex items-center justify-center bg-sky-500/5 transition-all duration-200`}
             >
               <span
@@ -1195,17 +1285,9 @@ export function CameraScanner({
             </div>
           )
         ) : isWideViewfinder ? (
-          <div className="h-[76%] max-w-[80%] aspect-[297/210] border border-dashed border-white/55 rounded-md flex items-end justify-center pb-2">
-            <span className="px-2.5 py-0.5 rounded bg-black/50 text-[11px] text-slate-200">
-              Fit Full Page Inside Frame
-            </span>
-          </div>
+          <div className="h-[82%] max-w-[86%] aspect-[297/210] border border-dashed border-white/45 rounded-lg" />
         ) : (
-          <div className="h-[80%] max-w-[84%] aspect-[210/297] border border-dashed border-white/55 rounded-md flex items-end justify-center pb-2">
-            <span className="px-2.5 py-0.5 rounded bg-black/50 text-[11px] text-slate-200">
-              Fit Full Page Inside Frame
-            </span>
-          </div>
+          <div className="h-[84%] max-w-[88%] aspect-[210/297] border border-dashed border-white/45 rounded-lg" />
         )}
       </div>
     ) : null;
@@ -1213,7 +1295,7 @@ export function CameraScanner({
   const viewfinderEl = (
     <div
       ref={containerRef}
-      className="relative flex-1 min-w-0 min-h-0 h-full w-full overflow-hidden flex items-center justify-center bg-black"
+      className="absolute inset-0 h-full w-full overflow-hidden flex items-center justify-center bg-black"
     >
       <div
         className="relative flex items-center justify-center overflow-hidden"
@@ -1283,25 +1365,9 @@ export function CameraScanner({
         {targetGuideEl}
       </div>
 
-      {cameraActive && (
-        <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex justify-center">
-          <p
-            className={`px-3 py-1 rounded-md text-xs font-medium text-center shadow-sm backdrop-blur-sm transition-colors ${
-              alignState === 'locked'
-                ? 'bg-emerald-950/85 text-emerald-200 border border-emerald-500/45'
-                : alignState === 'blurry'
-                  ? 'bg-amber-950/85 text-amber-200 border border-amber-500/45'
-                  : 'bg-black/75 text-slate-100 border border-white/20'
-            }`}
-          >
-            {capturing ? 'Capturing...' : subtitleText}
-          </p>
-        </div>
-      )}
-
       {!cameraActive && (
         <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center gap-3 z-10">
-          <div className="w-14 h-14 rounded-2xl bg-slate-800 text-slate-200 flex items-center justify-center">
+          <div className="w-14 h-14 rounded-2xl bg-slate-800/90 text-slate-200 flex items-center justify-center">
             <Camera className="w-7 h-7" />
           </div>
           <p className="text-sm font-medium text-slate-100 max-w-sm">
@@ -1321,11 +1387,30 @@ export function CameraScanner({
     </div>
   );
 
+  const statusPillEl = cameraActive ? (
+    <p
+      className={`px-3.5 py-1.5 rounded-lg text-xs font-medium text-center shadow-md backdrop-blur-md transition-colors max-w-[90vw] truncate ${
+        alignState === 'locked'
+          ? 'bg-emerald-950/85 text-emerald-100 border border-emerald-400/50'
+          : alignState === 'blurry'
+            ? 'bg-amber-950/85 text-amber-100 border border-amber-400/50'
+            : 'bg-black/65 text-slate-100 border border-white/20'
+      }`}
+    >
+      {capturing
+        ? 'Capturing...'
+        : !liveQuad && alignState === 'searching'
+          ? mode === 'nid'
+            ? 'Fit full ID card inside view'
+            : 'Fit all 4 paper corners inside view'
+          : subtitleText}
+    </p>
+  ) : null;
+
   const scannerUi = (
     <div
-      className={`fixed inset-0 z-50 bg-slate-950 flex overflow-hidden select-none ${
-        isLandscapeViewport ? 'flex-row' : 'flex-col'
-      }`}
+      ref={scannerRootRef}
+      className="fixed inset-0 z-50 w-screen h-[100dvh] bg-black overflow-hidden select-none"
     >
       <input
         ref={fileInputRef}
@@ -1335,11 +1420,14 @@ export function CameraScanner({
         className="hidden"
       />
 
+      {/* Full-Screen Edge-to-Edge Live Viewfinder */}
+      {viewfinderEl}
+
       {isLandscapeViewport ? (
         <>
-          {/* Horizontal Mode: Safe-area outer wrapper + fixed-width inner left rail */}
-          <div className="shrink-0 z-20 w-auto h-full bg-slate-950 border-r border-white/10 pt-[max(0.5rem,env(safe-area-inset-top))] pb-[max(0.5rem,env(safe-area-inset-bottom))] pl-[max(0.375rem,env(safe-area-inset-left))] pr-1.5 flex flex-col overflow-y-auto">
-            <div className="w-14 sm:w-16 flex-1 min-h-0 flex flex-col items-center justify-between gap-2">
+          {/* Horizontal / Full-Screen Mode: Translucent Floating Left Utility Rail */}
+          <div className="pointer-events-none absolute left-0 inset-y-0 z-20 flex flex-col justify-between bg-gradient-to-r from-black/75 via-black/35 to-transparent pt-[max(0.625rem,env(safe-area-inset-top))] pb-[max(0.625rem,env(safe-area-inset-bottom))] pl-[max(0.625rem,env(safe-area-inset-left))] pr-6">
+            <div className="pointer-events-auto w-14 sm:w-16 flex flex-col items-center justify-between gap-2 h-full overflow-y-auto [scrollbar-width:none]">
               <div className="flex flex-col items-center gap-1.5 w-full">
                 {onCancel && (
                   <button
@@ -1350,7 +1438,7 @@ export function CameraScanner({
                     }}
                     aria-label="Back to previous screen"
                     title="Back"
-                    className="min-h-[36px] w-full px-1 py-1 text-[10px] sm:text-[11px] font-medium rounded-lg border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex flex-col items-center justify-center gap-0.5 cursor-pointer"
+                    className="min-h-[38px] w-full px-1.5 py-1.5 text-[10px] sm:text-[11px] font-medium rounded-xl border border-white/25 bg-black/45 backdrop-blur-md text-white hover:bg-black/65 transition-colors inline-flex flex-col items-center justify-center gap-0.5 cursor-pointer"
                   >
                     <ArrowLeft className="w-4 h-4 shrink-0" />
                     <span className="truncate max-w-full">Back</span>
@@ -1362,10 +1450,10 @@ export function CameraScanner({
                     type="button"
                     onClick={() => void handleToggleWideZoom()}
                     title="Switch camera zoom"
-                    className={`min-h-[36px] w-full px-1 py-1 text-[10px] sm:text-[11px] font-medium rounded-lg border transition-colors cursor-pointer ${
+                    className={`min-h-[38px] w-full px-1.5 py-1.5 text-[10px] sm:text-[11px] font-medium rounded-xl border backdrop-blur-md transition-colors cursor-pointer ${
                       wideZoomActive
-                        ? 'border-sky-400/70 bg-sky-500/25 text-sky-100'
-                        : 'border-white/20 bg-white/10 text-white hover:bg-white/20'
+                        ? 'border-sky-400/75 bg-sky-500/35 text-sky-100'
+                        : 'border-white/25 bg-black/45 text-white hover:bg-black/65'
                     }`}
                   >
                     {wideZoomActive ? `${hardwareMinZoom.toFixed(1)}x` : '1x'}
@@ -1378,21 +1466,38 @@ export function CameraScanner({
                   type="button"
                   onClick={() => setAutoCapture((prev) => !prev)}
                   title="Toggle auto capture"
-                  className={`min-h-[36px] w-full px-1 py-1 text-[10px] sm:text-[11px] font-medium rounded-lg border transition-colors cursor-pointer ${
+                  className={`min-h-[38px] w-full px-1.5 py-1.5 text-[10px] sm:text-[11px] font-medium rounded-xl border backdrop-blur-md transition-colors cursor-pointer ${
                     autoCapture
-                      ? 'border-emerald-400/70 bg-emerald-500/25 text-emerald-100'
-                      : 'border-white/20 bg-white/10 text-slate-200'
+                      ? 'border-emerald-400/75 bg-emerald-500/30 text-emerald-100'
+                      : 'border-white/25 bg-black/45 text-slate-200'
                   }`}
                 >
                   {autoCapture ? 'Auto' : 'Man'}
                 </button>
+
+                {canFullscreen && (
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleFullscreen()}
+                    aria-label={isFullscreen ? 'Exit full screen' : 'Enter full screen'}
+                    title={isFullscreen ? 'Exit full screen' : 'Full screen'}
+                    className="min-h-[38px] w-full px-1.5 py-1.5 text-[10px] sm:text-[11px] font-medium rounded-xl border border-white/25 bg-black/45 backdrop-blur-md text-white hover:bg-black/65 transition-colors inline-flex flex-col items-center justify-center gap-0.5 cursor-pointer"
+                  >
+                    {isFullscreen ? (
+                      <Minimize2 className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span className="truncate max-w-full">Full</span>
+                  </button>
+                )}
 
                 <button
                   type="button"
                   onClick={() => setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'))}
                   aria-label="Flip camera"
                   title="Flip camera"
-                  className="min-h-[36px] w-full px-1 py-1 text-[10px] sm:text-[11px] font-medium rounded-lg border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex flex-col items-center justify-center gap-0.5 cursor-pointer"
+                  className="min-h-[38px] w-full px-1.5 py-1.5 text-[10px] sm:text-[11px] font-medium rounded-xl border border-white/25 bg-black/45 backdrop-blur-md text-white hover:bg-black/65 transition-colors inline-flex flex-col items-center justify-center gap-0.5 cursor-pointer"
                 >
                   <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate max-w-full">Flip</span>
@@ -1401,16 +1506,26 @@ export function CameraScanner({
             </div>
           </div>
 
-          {viewfinderEl}
+          {/* Horizontal / Full-Screen Mode: Top Floating Label & Bottom Floating Status */}
+          <div className="pointer-events-none absolute top-3 inset-x-24 z-20 flex justify-center">
+            <span className="px-3 py-1 rounded-lg bg-black/50 backdrop-blur-md border border-white/15 text-xs font-medium text-white truncate max-w-xs">
+              {label} · {mode === 'nid' ? 'ID Card' : 'Auto Scan'}
+            </span>
+          </div>
+          {statusPillEl && (
+            <div className="pointer-events-none absolute bottom-3 inset-x-24 z-20 flex justify-center">
+              {statusPillEl}
+            </div>
+          )}
 
-          {/* Horizontal Mode: Safe-area outer wrapper + fixed-width inner right shutter dock */}
-          <div className="shrink-0 z-20 w-auto h-full bg-slate-950 border-l border-white/10 pt-[max(0.5rem,env(safe-area-inset-top))] pb-[max(0.5rem,env(safe-area-inset-bottom))] pl-1.5 pr-[max(0.5rem,env(safe-area-inset-right))] flex flex-col overflow-y-auto">
-            <div className="w-20 sm:w-24 flex-1 min-h-0 flex flex-col items-center justify-between gap-2">
+          {/* Horizontal / Full-Screen Mode: Translucent Floating Right Shutter Dock */}
+          <div className="pointer-events-none absolute right-0 inset-y-0 z-20 flex flex-col justify-center bg-gradient-to-l from-black/75 via-black/35 to-transparent pt-[max(0.625rem,env(safe-area-inset-top))] pb-[max(0.625rem,env(safe-area-inset-bottom))] pl-6 pr-[max(0.75rem,env(safe-area-inset-right))]">
+            <div className="pointer-events-auto w-20 sm:w-22 h-full max-h-[340px] flex flex-col items-center justify-between gap-3 overflow-y-auto [scrollbar-width:none]">
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 disabled={disabled || capturing}
-                className="min-h-[38px] w-full px-1.5 py-1.5 text-[11px] sm:text-xs font-medium rounded-xl border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex flex-col items-center justify-center gap-0.5 cursor-pointer disabled:opacity-50"
+                className="min-h-[42px] w-full px-2 py-1.5 text-[11px] font-medium rounded-xl border border-white/25 bg-black/45 backdrop-blur-md text-white hover:bg-black/65 transition-colors inline-flex flex-col items-center justify-center gap-0.5 cursor-pointer disabled:opacity-50"
               >
                 <Upload className="w-4 h-4 shrink-0" />
                 <span className="truncate max-w-full">Upload</span>
@@ -1421,11 +1536,14 @@ export function CameraScanner({
                 onClick={() => void captureHighResPhoto(liveQuad, !liveQuad)}
                 disabled={!cameraActive || disabled || capturing}
                 aria-label="Capture document"
-                className="w-14 h-14 sm:w-[66px] sm:h-[66px] shrink-0 rounded-full bg-blue-600 text-white hover:bg-blue-700 transition-colors flex flex-col items-center justify-center gap-0.5 ring-4 ring-white/25 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shadow-lg"
+                className={`w-16 h-16 sm:w-[68px] sm:h-[68px] shrink-0 rounded-full flex items-center justify-center ring-4 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shadow-xl ${
+                  alignState === 'locked'
+                    ? 'bg-emerald-500 text-white ring-emerald-300/45 hover:bg-emerald-400'
+                    : 'bg-white text-slate-900 ring-white/35 hover:bg-slate-100'
+                }`}
               >
-                <Camera className="w-5 h-5 sm:w-6 sm:h-6 shrink-0" />
-                <span className="text-[10px] font-semibold">
-                  {capturing ? '...' : 'Scan'}
+                <span className="w-12 h-12 sm:w-13 sm:h-13 rounded-full border-2 border-current/20 flex items-center justify-center">
+                  <Camera className="w-6 h-6 shrink-0" />
                 </span>
               </button>
 
@@ -1433,7 +1551,7 @@ export function CameraScanner({
                 type="button"
                 onClick={() => void captureHighResPhoto(liveQuad, true)}
                 disabled={!cameraActive || disabled || capturing}
-                className="min-h-[38px] w-full px-1.5 py-1.5 text-[11px] sm:text-xs font-medium rounded-xl border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex flex-col items-center justify-center gap-0.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                className="min-h-[42px] w-full px-2 py-1.5 text-[11px] font-medium rounded-xl border border-white/25 bg-black/45 backdrop-blur-md text-white hover:bg-black/65 transition-colors inline-flex flex-col items-center justify-center gap-0.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <Crop className="w-4 h-4 shrink-0" />
                 <span className="truncate max-w-full">Manual</span>
@@ -1443,9 +1561,9 @@ export function CameraScanner({
         </>
       ) : (
         <>
-          {/* Portrait Viewport: Safe-area Top Bar + Viewfinder + Balanced 3-Column Bottom Dock */}
-          <div className="shrink-0 z-20 flex items-center justify-between gap-2 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] bg-slate-950 border-b border-white/10">
-            <div className="flex items-center gap-2 min-w-0">
+          {/* Portrait Full-Screen Mode: Translucent Floating Top Bar */}
+          <div className="pointer-events-none absolute top-0 inset-x-0 z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/40 to-transparent pt-[max(0.625rem,env(safe-area-inset-top))] pb-6 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))]">
+            <div className="pointer-events-auto flex items-center gap-2 min-w-0">
               {onCancel && (
                 <button
                   type="button"
@@ -1454,30 +1572,30 @@ export function CameraScanner({
                     onCancel();
                   }}
                   aria-label="Back to previous screen"
-                  className="min-h-[38px] min-w-[38px] px-2 sm:px-2.5 py-1.5 text-xs font-medium rounded-lg border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex items-center justify-center gap-1 shrink-0 cursor-pointer"
+                  className="min-h-[38px] min-w-[38px] px-2.5 py-1.5 text-xs font-medium rounded-xl border border-white/25 bg-black/45 backdrop-blur-md text-white hover:bg-black/65 transition-colors inline-flex items-center justify-center gap-1 shrink-0 cursor-pointer"
                 >
                   <ArrowLeft className="w-4 h-4 shrink-0" />
-                  <span className="hidden min-[400px]:inline">Back</span>
+                  <span className="hidden min-[380px]:inline">Back</span>
                 </button>
               )}
-              <div className="min-w-0">
+              <div className="min-w-0 drop-shadow-sm">
                 <p className="text-xs sm:text-sm font-semibold text-white truncate">{label}</p>
-                <p className="text-[11px] text-slate-300 truncate">
+                <p className="text-[11px] text-slate-200 truncate">
                   {mode === 'nid' ? 'Point at ID card' : 'Auto-detecting edges'}
                 </p>
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
               {hardwareMinZoom < 0.85 && (
                 <button
                   type="button"
                   onClick={() => void handleToggleWideZoom()}
                   title="Switch camera zoom"
-                  className={`min-h-[38px] px-2 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`min-h-[38px] px-2 py-1.5 text-xs font-medium rounded-xl border backdrop-blur-md transition-colors whitespace-nowrap cursor-pointer ${
                     wideZoomActive
-                      ? 'border-sky-400/70 bg-sky-500/25 text-sky-100'
-                      : 'border-white/20 bg-white/10 text-white hover:bg-white/20'
+                      ? 'border-sky-400/75 bg-sky-500/35 text-sky-100'
+                      : 'border-white/25 bg-black/45 text-white hover:bg-black/65'
                   }`}
                 >
                   {wideZoomActive ? `${hardwareMinZoom.toFixed(1)}x` : '1x'}
@@ -1487,20 +1605,36 @@ export function CameraScanner({
               <button
                 type="button"
                 onClick={() => setAutoCapture((prev) => !prev)}
-                className={`min-h-[38px] px-2 sm:px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                className={`min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-xl border backdrop-blur-md transition-colors whitespace-nowrap cursor-pointer ${
                   autoCapture
-                    ? 'border-emerald-400/70 bg-emerald-500/25 text-emerald-100'
-                    : 'border-white/20 bg-white/10 text-slate-200'
+                    ? 'border-emerald-400/75 bg-emerald-500/30 text-emerald-100'
+                    : 'border-white/25 bg-black/45 text-slate-200'
                 }`}
               >
                 Auto {autoCapture ? 'On' : 'Off'}
               </button>
 
+              {canFullscreen && (
+                <button
+                  type="button"
+                  onClick={() => void handleToggleFullscreen()}
+                  aria-label={isFullscreen ? 'Exit full screen' : 'Enter full screen'}
+                  title={isFullscreen ? 'Exit full screen' : 'Full screen'}
+                  className="min-h-[38px] min-w-[38px] px-2 py-1.5 text-xs font-medium rounded-xl border border-white/25 bg-black/45 backdrop-blur-md text-white hover:bg-black/65 transition-colors inline-flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  {isFullscreen ? (
+                    <Minimize2 className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <Maximize2 className="w-4 h-4 shrink-0" />
+                  )}
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'))}
                 aria-label="Flip camera"
-                className="min-h-[38px] min-w-[38px] px-2 sm:px-2.5 py-1.5 text-xs font-medium rounded-lg border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                className="min-h-[38px] min-w-[38px] px-2.5 py-1.5 text-xs font-medium rounded-xl border border-white/25 bg-black/45 backdrop-blur-md text-white hover:bg-black/65 transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                 <span className="hidden sm:inline">Flip</span>
@@ -1508,48 +1642,52 @@ export function CameraScanner({
             </div>
           </div>
 
-          {viewfinderEl}
+          {/* Portrait Full-Screen Mode: Translucent Floating Bottom Dock + Circular Shutter */}
+          <div className="pointer-events-none absolute bottom-0 inset-x-0 z-20 flex flex-col items-center gap-3 bg-gradient-to-t from-black/85 via-black/45 to-transparent pt-8 pb-[max(1rem,calc(env(safe-area-inset-bottom)+0.5rem))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))]">
+            {statusPillEl && <div className="pointer-events-none flex justify-center w-full">{statusPillEl}</div>}
 
-          <div className="shrink-0 z-20 pt-2.5 pb-[max(1rem,calc(env(safe-area-inset-bottom)+0.5rem))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] bg-slate-950 border-t border-white/10 flex flex-col gap-2">
-            <p className="text-[11px] text-slate-300 text-center truncate">
-              {!liveQuad && cameraActive
-                ? 'Tap Capture to set corners'
-                : mode === 'nid'
-                  ? 'Fit the full card inside the frame · Hold camera flat above'
-                  : 'Fit all 4 paper corners inside the view'}
-            </p>
-            <div className="grid grid-cols-3 items-center gap-2 max-w-md w-full mx-auto">
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={disabled || capturing}
-                className="min-w-0 min-h-[46px] px-2 sm:px-3 py-2 text-xs sm:text-sm font-medium rounded-xl border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-              >
-                <Upload className="w-4 h-4 shrink-0" />
-                <span className="truncate">Upload</span>
-              </button>
+            <div className="pointer-events-auto grid grid-cols-3 items-center gap-3 max-w-sm w-full mx-auto">
+              <div className="flex justify-start">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={disabled || capturing}
+                  className="min-h-[44px] px-3 py-2 text-xs sm:text-sm font-medium rounded-xl border border-white/25 bg-black/45 backdrop-blur-md text-white hover:bg-black/65 transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Upload className="w-4 h-4 shrink-0" />
+                  <span className="truncate">Upload</span>
+                </button>
+              </div>
 
-              <button
-                type="button"
-                onClick={() => void captureHighResPhoto(liveQuad, !liveQuad)}
-                disabled={!cameraActive || disabled || capturing}
-                className="min-w-0 min-h-[48px] px-2.5 sm:px-4 py-2 text-xs sm:text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shadow-md"
-              >
-                <Camera className="w-4 h-4 shrink-0" />
-                <span className="truncate">
-                  {capturing ? 'Saving...' : 'Capture'}
-                </span>
-              </button>
+              <div className="flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => void captureHighResPhoto(liveQuad, !liveQuad)}
+                  disabled={!cameraActive || disabled || capturing}
+                  aria-label="Capture document"
+                  className={`w-16 h-16 sm:w-[68px] sm:h-[68px] shrink-0 rounded-full flex items-center justify-center ring-4 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shadow-xl ${
+                    alignState === 'locked'
+                      ? 'bg-emerald-500 text-white ring-emerald-300/45 hover:bg-emerald-400'
+                      : 'bg-white text-slate-900 ring-white/35 hover:bg-slate-100'
+                  }`}
+                >
+                  <span className="w-12 h-12 sm:w-13 sm:h-13 rounded-full border-2 border-current/20 flex items-center justify-center">
+                    <Camera className="w-6 h-6 shrink-0" />
+                  </span>
+                </button>
+              </div>
 
-              <button
-                type="button"
-                onClick={() => void captureHighResPhoto(liveQuad, true)}
-                disabled={!cameraActive || disabled || capturing}
-                className="min-w-0 min-h-[46px] px-2 sm:px-3 py-2 text-xs sm:text-sm font-medium rounded-xl border border-white/20 bg-white/10 text-white hover:bg-white/20 transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-              >
-                <Crop className="w-4 h-4 shrink-0" />
-                <span className="truncate">Manual</span>
-              </button>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => void captureHighResPhoto(liveQuad, true)}
+                  disabled={!cameraActive || disabled || capturing}
+                  className="min-h-[44px] px-3 py-2 text-xs sm:text-sm font-medium rounded-xl border border-white/25 bg-black/45 backdrop-blur-md text-white hover:bg-black/65 transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <Crop className="w-4 h-4 shrink-0" />
+                  <span className="truncate">Manual</span>
+                </button>
+              </div>
             </div>
           </div>
         </>
