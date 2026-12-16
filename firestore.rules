@@ -300,7 +300,7 @@ service cloud.firestore {
         allow delete: if isValidId(userId) && isValidId(tokenId) && isOwner(userId);
       }
 
-      // Scans Subcollection (Cross-device synced A4 PDF jobs, 2-hour TTL)
+      // Scans Subcollection (Cross-device synced A4 PDF jobs, 1-hour TTL)
       match /scans/{scanId} {
         allow get: if isValidId(userId) && isValidId(scanId) && isOwner(userId);
         allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
@@ -312,7 +312,7 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && incoming().expiresAtMs > request.time.toMillis()
-          && incoming().expiresAtMs <= request.time.toMillis() + 7260000
+          && incoming().expiresAtMs <= request.time.toMillis() + 3660000
           && exists(/databases/$(database)/documents/users/$(userId));
 
         allow update: if isValidId(userId)

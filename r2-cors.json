@@ -1,0 +1,37 @@
+[
+  {
+    "AllowedOrigins": [
+      "https://fezainscan.fuadahmed92006.workers.dev",
+      "https://pub-c3f305361b6f41a49e69bdd125041c42.r2.dev",
+      "https://gen-lang-client-0222308995.web.app",
+      "https://gen-lang-client-0222308995.firebaseapp.com",
+      "https://aistudio.google.com",
+      "https://*.aistudio.google.com",
+      "https://*.run.app",
+      "https://*.googleusercontent.com",
+      "http://localhost:3000",
+      "http://127.0.0.1:3000"
+    ],
+    "AllowedMethods": [
+      "GET",
+      "HEAD",
+      "PUT",
+      "POST",
+      "DELETE"
+    ],
+    "AllowedHeaders": [
+      "Content-Type",
+      "Authorization",
+      "X-Expires-At",
+      "X-Scan-Id",
+      "X-Content-Type"
+    ],
+    "ExposeHeaders": [
+      "ETag",
+      "Content-Length",
+      "Content-Type",
+      "X-Expires-At"
+    ],
+    "MaxAgeSeconds": 3600
+  }
+]

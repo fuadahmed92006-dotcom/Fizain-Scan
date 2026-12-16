@@ -43,9 +43,9 @@ import {
   enqueuePendingSync,
   LOCAL_PROJECTS_UID,
   loadStudioDraft,
+  ONE_HOUR_MS,
   removePendingSyncEntry,
   saveStudioDraft,
-  TWO_HOURS_MS,
   upsertCachedScanLocally,
 } from '../lib/localDraftStore';
 
@@ -222,7 +222,7 @@ export function NidStudio({
           setActiveCapture(d.activeCapture);
           setPickupCode(d.pickupCode || makePickupCode());
           setSavedId(d.savedId || null);
-          setStatusMessage('Restored your scanned NID (saved for 2 hours).');
+          setStatusMessage('Restored your scanned NID from Cloudflare R2 (1-hour auto-delete).');
         }
       })
       .finally(() => {
@@ -233,7 +233,7 @@ export function NidStudio({
     };
   }, [editingJob, ownerUid]);
 
-  // Auto-persist NID draft to IndexedDB (2h TTL)
+  // Auto-persist NID draft to Cloudflare R2 (1h TTL)
   useEffect(() => {
     if (!draftHydrated) return;
     if (!front && !back) return;
@@ -940,14 +940,12 @@ export function NidStudio({
     const timer = window.setTimeout(() => {
       void (async () => {
         try {
-          const [syncFront, syncBack] = await Promise.all([
-            front ? compressForCloudSync(front.enhanced) : Promise.resolve(''),
-            back ? compressForCloudSync(back.enhanced) : Promise.resolve(''),
-          ]);
-          if (cancelled || (!syncFront && !syncBack)) return;
+          const rawFront = front ? front.enhanced : '';
+          const rawBack = back ? back.enhanced : '';
+          if (cancelled || (!rawFront && !rawBack)) return;
 
           const id = savedIdRef.current || `nid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-          const expiresAtMs = Date.now() + TWO_HOURS_MS - 120_000;
+          const expiresAtMs = Date.now() + ONE_HOUR_MS - 30_000;
           const jobPayload: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
             id,
             ownerId: user.uid,
@@ -963,8 +961,8 @@ export function NidStudio({
             fontSize: 12,
             lineHeight: 1.4,
             textAlign: 'left',
-            frontImageData: syncFront || syncBack,
-            backImageData: syncFront ? syncBack : '',
+            frontImageData: rawFront || rawBack,
+            backImageData: rawFront ? rawBack : '',
             pageCount: 1,
             printStatus: 'ready',
             expiresAtMs,
@@ -980,12 +978,12 @@ export function NidStudio({
           try {
             await upsertProjectJob(jobPayload);
             await removePendingSyncEntry(user.uid, id);
-            const pushKey = `${id}:${Boolean(syncFront)}:${Boolean(syncBack)}:${jobPayload.title}`;
+            const pushKey = `${id}:${Boolean(rawFront)}:${Boolean(rawBack)}:${jobPayload.title}`;
             if (lastPushNotifiedKeyRef.current !== pushKey) {
               lastPushNotifiedKeyRef.current = pushKey;
               void notifyScanDevices(user, {
                 title: 'NID Scan Synced',
-                body: `${jobPayload.title} (${syncFront && syncBack ? 'Front & Back' : '1 side'} · Ref ${pickupCode})`,
+                body: `${jobPayload.title} (${rawFront && rawBack ? 'Front & Back' : '1 side'} · Ref ${pickupCode})`,
                 scanId: id,
                 eventType: 'updated',
                 pickupCode,
@@ -993,9 +991,18 @@ export function NidStudio({
             }
           } catch (err) {
             console.warn('NID auto-sync deferred to pending queue:', err);
-            await upsertCachedScanLocally(user.uid, jobPayload as ScanJob);
-            await enqueuePendingSync(user.uid, jobPayload);
-            onOfflineSaved?.(jobPayload as ScanJob);
+            const [syncFront, syncBack] = await Promise.all([
+              rawFront ? compressForCloudSync(rawFront) : Promise.resolve(''),
+              rawBack ? compressForCloudSync(rawBack) : Promise.resolve(''),
+            ]);
+            const fallbackPayload = {
+              ...jobPayload,
+              frontImageData: syncFront || syncBack,
+              backImageData: syncFront ? syncBack : '',
+            };
+            await upsertCachedScanLocally(user.uid, fallbackPayload as ScanJob);
+            await enqueuePendingSync(user.uid, fallbackPayload);
+            onOfflineSaved?.(fallbackPayload as ScanJob);
           }
         } catch (err) {
           console.warn('NID auto-sync preparation failed:', err);
@@ -1015,11 +1022,9 @@ export function NidStudio({
     onRegisterSaveNow(async () => {
       const snap = liveStateRef.current;
       if (!snap.front && !snap.back) return;
-      const [syncFront, syncBack] = await Promise.all([
-        snap.front ? compressForCloudSync(snap.front.enhanced || snap.front.raw) : Promise.resolve(''),
-        snap.back ? compressForCloudSync(snap.back.enhanced || snap.back.raw) : Promise.resolve(''),
-      ]);
-      if (!syncFront && !syncBack) return;
+      const rawFront = snap.front ? snap.front.enhanced || snap.front.raw : '';
+      const rawBack = snap.back ? snap.back.enhanced || snap.back.raw : '';
+      if (!rawFront && !rawBack) return;
 
       const targetUid = snap.user?.uid ?? LOCAL_PROJECTS_UID;
       const id =
@@ -1042,11 +1047,11 @@ export function NidStudio({
         fontSize: 12,
         lineHeight: 1.4,
         textAlign: 'left',
-        frontImageData: syncFront || syncBack,
-        backImageData: syncFront ? syncBack : '',
+        frontImageData: rawFront || rawBack,
+        backImageData: rawFront ? rawBack : '',
         pageCount: 1,
         printStatus: 'ready',
-        expiresAtMs: Date.now() + TWO_HOURS_MS - 120_000,
+        expiresAtMs: Date.now() + ONE_HOUR_MS - 30_000,
       };
 
       await upsertCachedScanLocally(targetUid, jobPayload as ScanJob);
@@ -1082,12 +1087,8 @@ export function NidStudio({
     setSaving(true);
     setErrorMessage(null);
     try {
-      const [syncFront, syncBack] = await Promise.all([
-        compressForCloudSync(front.enhanced),
-        compressForCloudSync(back.enhanced),
-      ]);
       const id = savedId || `nid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      const expiresAtMs = Date.now() + TWO_HOURS_MS - 120_000;
+      const expiresAtMs = Date.now() + ONE_HOUR_MS - 30_000;
       const jobPayload: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
         id,
         ownerId: user.uid,
@@ -1103,8 +1104,8 @@ export function NidStudio({
         fontSize: 12,
         lineHeight: 1.4,
         textAlign: 'left',
-        frontImageData: syncFront,
-        backImageData: syncBack,
+        frontImageData: front.enhanced,
+        backImageData: back.enhanced,
         pageCount: 1,
         printStatus: 'ready',
         expiresAtMs,
@@ -1119,8 +1120,8 @@ export function NidStudio({
         setSavedId(id);
         setStatusMessage(
           isUpdate
-            ? 'Updated synced NID project on your Google account.'
-            : 'Saved to your Google account. Synced across devices for 2 hours.'
+            ? 'Updated synced NID project in Cloudflare R2 & Firebase.'
+            : 'Saved to Cloudflare R2 & synced across devices for 1 hour.'
         );
         onSaved(id, pickupCode);
         void notifyScanDevices(user, {
@@ -1131,12 +1132,21 @@ export function NidStudio({
           pickupCode,
         });
       } catch (err) {
-        await upsertCachedScanLocally(user.uid, jobPayload as ScanJob);
-        await enqueuePendingSync(user.uid, jobPayload);
+        const [syncFront, syncBack] = await Promise.all([
+          compressForCloudSync(front.enhanced),
+          compressForCloudSync(back.enhanced),
+        ]);
+        const fallbackPayload = {
+          ...jobPayload,
+          frontImageData: syncFront,
+          backImageData: syncBack,
+        };
+        await upsertCachedScanLocally(user.uid, fallbackPayload as ScanJob);
+        await enqueuePendingSync(user.uid, fallbackPayload);
         await clearStudioDraft('nid', ownerUid);
         setSavedId(id);
-        onOfflineSaved?.(jobPayload as ScanJob);
-        setStatusMessage('Network unavailable — kept saved locally for 2 hours and will sync when online.');
+        onOfflineSaved?.(fallbackPayload as ScanJob);
+        setStatusMessage('Network unavailable — queued for Cloudflare R2 & Firebase sync (1-hour limit).');
         if (err instanceof Error && err.message.includes('PERMISSION_DENIED')) {
           setErrorMessage(err.message);
         }
@@ -1414,6 +1424,7 @@ export function NidStudio({
                       <img
                         src={front.enhanced}
                         alt="NID Front"
+                        crossOrigin="anonymous"
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-contain bg-white"
                       />
@@ -1443,6 +1454,7 @@ export function NidStudio({
                       <img
                         src={back.enhanced}
                         alt="NID Back"
+                        crossOrigin="anonymous"
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-contain bg-white"
                       />
@@ -1664,10 +1676,10 @@ export function NidStudio({
             )}
             <span>
               {!user
-                ? 'Sign in with Google to Sync (2h)'
+                ? 'Sign in with Google to Sync (1h)'
                 : savedId
-                  ? 'Update Synced Sheet (2h TTL)'
-                  : 'Save & Sync Across Devices (2h)'}
+                  ? 'Update Synced Sheet (1h TTL)'
+                  : 'Save & Sync to R2 (1h)'}
             </span>
           </button>
 

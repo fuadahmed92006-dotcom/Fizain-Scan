@@ -44,8 +44,8 @@ import {
   clearStudioDraft,
   enqueuePendingSync,
   loadStudioDraft,
+  ONE_HOUR_MS,
   saveStudioDraft,
-  TWO_HOURS_MS,
 } from '../lib/localDraftStore';
 
 interface PassportStudioProps {
@@ -443,7 +443,7 @@ export function PassportStudio({
     try {
       const passportLanguage = `Passport · ${bgColor} · ${sizeId}${showBorders ? '' : ' · noborder'}`;
       const id = savedId || `pass_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      const expiresAtMs = Date.now() + TWO_HOURS_MS;
+      const expiresAtMs = Date.now() + ONE_HOUR_MS - 30_000;
       const syncSheet = await compressForCloudSync(a4SheetImage, 310_000);
       const syncSingle = await compressForCloudSync(singlePhoto, 260_000);
 
@@ -461,7 +461,7 @@ export function PassportStudio({
             textAlign: 'left',
             frontImageData: syncSheet,
           });
-          setStatusMessage('Updated synced passport sheet on your Google account.');
+          setStatusMessage('Updated synced passport sheet in Cloudflare R2 & Firebase.');
           onSaved(savedId, pickupCode);
         } else {
           await createScanJob({
@@ -479,14 +479,14 @@ export function PassportStudio({
             fontSize: 12,
             lineHeight: 1.5,
             textAlign: 'left',
-            frontImageData: syncSheet,
-            backImageData: syncSingle,
+            frontImageData: a4SheetImage,
+            backImageData: singlePhoto,
             pageCount: 1,
             printStatus: 'ready',
             expiresAtMs,
           });
           setSavedId(id);
-          setStatusMessage('Saved to your Google account. Synced across devices for 2 hours.');
+          setStatusMessage('Saved to Cloudflare R2 & synced across devices for 1 hour.');
           onSaved(id, pickupCode);
         }
       } catch (err) {
@@ -514,7 +514,7 @@ export function PassportStudio({
         await enqueuePendingSync(user.uid, offlineJob);
         setSavedId(id);
         onOfflineSaved?.(offlineJob as ScanJob);
-        setStatusMessage('Network unavailable — kept saved locally for 2 hours and will sync when online.');
+        setStatusMessage('Network unavailable — queued for Cloudflare R2 & Firebase sync (1-hour limit).');
         if (err instanceof Error && err.message.includes('PERMISSION_DENIED')) {
           setErrorMessage(err.message);
         }
@@ -825,6 +825,7 @@ export function PassportStudio({
                 <img
                   src={a4SheetImage}
                   alt="A4 top-left aligned passport sheet"
+                  crossOrigin="anonymous"
                   referrerPolicy="no-referrer"
                   className="w-full h-full object-contain"
                 />
@@ -842,6 +843,7 @@ export function PassportStudio({
                 <img
                   src={singlePhoto}
                   alt="Single clean studio passport portrait"
+                  crossOrigin="anonymous"
                   referrerPolicy="no-referrer"
                   className="w-full h-full object-cover"
                 />
@@ -1222,10 +1224,10 @@ export function PassportStudio({
             )}
             <span>
               {!user
-                ? 'Sign in with Google to Sync (2h)'
+                ? 'Sign in with Google to Sync (1h)'
                 : savedId
-                  ? 'Update Synced Passport (2h TTL)'
-                  : 'Save & Sync Across Devices (2h)'}
+                  ? 'Update Synced Passport (1h TTL)'
+                  : 'Save & Sync to R2 (1h)'}
             </span>
           </button>
 

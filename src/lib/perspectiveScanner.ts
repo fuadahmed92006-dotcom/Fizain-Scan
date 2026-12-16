@@ -754,7 +754,7 @@ function scoreQuadCandidate(
   const isDoc = mode === 'document';
   const paperMaxChroma = isDoc ? 46 : 32;
   const paperMinLum = isDoc ? 104 : 114;
-  const peakMin = isDoc ? 11 : 12;
+  const peakMin = 10;
   const isWarmAgedPaper = (idx: number) =>
     isDoc &&
     sLum[idx] >= 92 &&
@@ -834,7 +834,7 @@ function scoreQuadCandidate(
         const delta =
           (Math.abs(sR[ii] - sR[oi]) + Math.abs(sG[ii] - sG[oi]) + Math.abs(sB[ii] - sB[oi])) *
           0.3333;
-        if (delta >= 10) contrastJumps++;
+        if (delta >= 9) contrastJumps++;
 
         insideLumSum += sLum[ii];
         outsideLumSum += sLum[oi];
@@ -973,7 +973,7 @@ function scoreQuadCandidate(
   const hasBlackBorder =
     !isDoc &&
     blackBorderSides >= 3 &&
-    blackBorderHitsTotal >= 22 &&
+    blackBorderHitsTotal >= 18 &&
     rimPlasticRatio < 0.28 &&
     whiteRatio >= 0.24;
 
@@ -1054,8 +1054,8 @@ export function evaluatePerspectiveQuad(
   const maxArea = mode === 'nid' ? 0.95 : 0.94;
   const sizeOk = area >= minArea && area <= maxArea;
 
-  // Keep stricter margin than clampPt (0.008..0.992) so partially cut-off edges never pass as fully visible
-  const edgeMargin = 0.016;
+  // Keep stricter margin than clampPt (0.008..0.992) so partially cut-off edges or NID borders never pass
+  const edgeMargin = mode === 'nid' ? 0.02 : 0.016;
   const placementOk = quad.every(
     (p) => p.x >= edgeMargin && p.x <= 1 - edgeMargin && p.y >= edgeMargin && p.y <= 1 - edgeMargin
   );
@@ -1091,8 +1091,8 @@ export function evaluatePerspectiveQuad(
     if (c > maxCos) maxCos = c;
   }
 
-  const maxAllowedCos = mode === 'nid' ? 0.52 : 0.6;
-  const minSym = mode === 'nid' ? 0.58 : 0.46;
+  const maxAllowedCos = mode === 'nid' ? 0.4 : 0.56;
+  const minSym = mode === 'nid' ? 0.66 : 0.48;
   const angleOk = maxCos <= maxAllowedCos && widthSym >= minSym && heightSym >= minSym;
 
   if (!placementOk) {
@@ -1126,7 +1126,7 @@ export function evaluatePerspectiveQuad(
       angleOk: false,
       placementOk: true,
       sizeOk: true,
-      subtitle: 'Hold camera flatter above page',
+      subtitle: mode === 'nid' ? 'Hold camera flatter above card' : 'Hold camera flatter above page',
     };
   }
 
@@ -1273,7 +1273,7 @@ function tightenNidQuadAroundBlackBorder(
     );
     const startD = -Math.max(5, Math.min(12, Math.round(spanPx * 0.08)));
     const maxScan = Math.max(10, Math.min(22, Math.round(spanPx * 0.095)));
-    const maxOutMargin = Math.max(3, Math.min(12, Math.round(spanPx * 0.04)));
+    const maxOutMargin = Math.max(5, Math.min(14, Math.round(spanPx * 0.048)));
     const { nx, ny } = pixelEdgeOutwardNormal(a, b, cx, cy, w, h);
 
     // Collect outermost thin printed black-border pixels along each perpendicular ray (in pixel space)
@@ -1440,7 +1440,7 @@ function tightenNidQuadAroundBlackBorder(
             }
             keepOuts.push(Math.min(maxOutMargin, keepOut));
           }
-          const shiftPx = Math.max(2.5, Math.min(maxOutMargin, medianOf(keepOuts)));
+          const shiftPx = Math.max(3.5, Math.min(maxOutMargin, medianOf(keepOuts) + 1.0));
           // Shift outward: la*(x + la*shift) + lb*(y + lb*shift) + lc' = 0 => lc' = lc - shift
           const shiftedC = lc - shiftPx;
           fitted = { a: la * sxScale, b: lb * syScale, c: shiftedC };
@@ -1451,7 +1451,7 @@ function tightenNidQuadAroundBlackBorder(
     edgeLines.push(fitted ?? lineFromTwoPoints(a, b));
   }
 
-  if (borderSides >= 3 && edgeLines[0] && edgeLines[1] && edgeLines[2] && edgeLines[3]) {
+  if (borderSides >= 2 && edgeLines[0] && edgeLines[1] && edgeLines[2] && edgeLines[3]) {
     const cTL = intersectLines(edgeLines[3], edgeLines[0]);
     const cTR = intersectLines(edgeLines[0], edgeLines[1]);
     const cBR = intersectLines(edgeLines[1], edgeLines[2]);
@@ -1463,8 +1463,8 @@ function tightenNidQuadAroundBlackBorder(
       if (
         isConvexQuad(next) &&
         hasValidCornerAngles(next, w, h) &&
-        nextArea >= origArea * 0.55 &&
-        nextArea <= Math.min(0.96, origArea * 1.28)
+        nextArea >= origArea * 0.62 &&
+        nextArea <= Math.min(0.96, origArea * 1.24)
       ) {
         return next;
       }
@@ -1763,7 +1763,7 @@ export function detectDocumentQuadDetailed(
   const fastLocked =
     mode === 'nid'
       ? (bestHasBlackBorder && bestScore >= 92) || bestScore >= 102
-      : bestScore >= 96;
+      : bestScore >= (isLightOrWhiteDesk ? 112 : 96);
 
   if (!fastLocked) {
     if (mode === 'nid') {
@@ -1789,11 +1789,13 @@ export function detectDocumentQuadDetailed(
     }
 
     const skipHeavy =
-      mode === 'nid' ? bestHasBlackBorder && bestScore >= 86 : bestScore >= 90;
+      mode === 'nid'
+        ? bestHasBlackBorder && bestScore >= 86
+        : bestScore >= (isLightOrWhiteDesk ? 108 : 90);
 
     if (!skipHeavy) {
       // Strategy 3: Adaptive Sobel Barrier Flood-Fill (detects ANY document color/fold/pattern & white-on-white seams)
-      const edgeThresh = isLightOrWhiteDesk ? 11 : 16;
+      const edgeThresh = isLightOrWhiteDesk ? 10 : 15;
       const barrier = new Uint8Array(n);
       for (let y = 1; y < h - 1; y++) {
         const row = y * w;

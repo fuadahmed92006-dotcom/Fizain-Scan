@@ -8,6 +8,8 @@ import {
   type QuadPoints,
 } from './perspectiveScanner';
 
+import { isR2Url, toWorkerReadUrl } from './r2Storage';
+
 export function fileToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -25,10 +27,25 @@ export function fileToDataUrl(file: File): Promise<string> {
 
 export function loadImageElement(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('Could not decode captured image.'));
-    img.src = src;
+    const tryLoad = (url: string, allowWorkerFallback: boolean) => {
+      const img = new Image();
+      if (/^https?:/i.test(url)) {
+        img.crossOrigin = 'anonymous';
+      }
+      img.onload = () => resolve(img);
+      img.onerror = () => {
+        if (allowWorkerFallback && isR2Url(url)) {
+          const workerUrl = toWorkerReadUrl(url);
+          if (workerUrl !== url) {
+            tryLoad(workerUrl, false);
+            return;
+          }
+        }
+        reject(new Error('Could not decode captured image.'));
+      };
+      img.src = url;
+    };
+    tryLoad(src, true);
   });
 }
 
@@ -328,14 +345,14 @@ function applySharpen(
   data: Uint8ClampedArray,
   w: number,
   h: number,
-  amount = 0.24,
+  amount = 0.28,
   photoMask?: Float32Array | null
 ): void {
   const copy = new Uint8ClampedArray(data);
   // Signed Int32Array === -1 keeps exact #ffffff comparisons in V8's fast 31-bit Smi path
   const copy32 = new Int32Array(copy.buffer);
   const stride = w * 4;
-  const photoAmt = Math.min(0.14, amount * 0.55);
+  const photoAmt = Math.min(0.14, amount * 0.45);
   const hasPhoto = Boolean(photoMask);
   for (let y = 1; y < h - 1; y++) {
     const rowP = y * w;
@@ -346,8 +363,14 @@ function applySharpen(
       const c0 = copy[i];
       const c1 = copy[i + 1];
       const c2 = copy[i + 2];
-      if (c0 >= 253 && c1 >= 253 && c2 >= 253) continue;
-      const localAmount = hasPhoto && photoMask![pIdx] > 0.35 ? photoAmt : amount;
+      if (c0 >= 250 && c1 >= 250 && c2 >= 250) continue;
+
+      const cLum = (77 * c0 + 150 * c1 + 29 * c2) >> 8;
+      // Avoid sharpening subtle residual paper-grain noise while giving dark text/edges extra crispness
+      if (cLum >= 234) continue;
+      const isPhoto = hasPhoto && photoMask![pIdx] > 0.35;
+      const localAmount = isPhoto ? photoAmt : cLum < 185 ? Math.min(0.56, amount * 1.24) : amount;
+      const minDelta = isPhoto ? 7 : 5;
 
       const top = i - stride;
       const bot = i + stride;
@@ -355,17 +378,17 @@ function applySharpen(
       const rgt = i + 4;
 
       const d0 = c0 - (copy[top] + copy[bot] + copy[lft] + copy[rgt]) * 0.25;
-      if (d0 >= 7 || d0 <= -7) {
+      if (d0 >= minDelta || d0 <= -minDelta) {
         const v0 = c0 + d0 * localAmount;
         data[i] = v0 < 0 ? 0 : v0 > 255 ? 255 : (v0 + 0.5) | 0;
       }
       const d1 = c1 - (copy[top + 1] + copy[bot + 1] + copy[lft + 1] + copy[rgt + 1]) * 0.25;
-      if (d1 >= 7 || d1 <= -7) {
+      if (d1 >= minDelta || d1 <= -minDelta) {
         const v1 = c1 + d1 * localAmount;
         data[i + 1] = v1 < 0 ? 0 : v1 > 255 ? 255 : (v1 + 0.5) | 0;
       }
       const d2 = c2 - (copy[top + 2] + copy[bot + 2] + copy[lft + 2] + copy[rgt + 2]) * 0.25;
-      if (d2 >= 7 || d2 <= -7) {
+      if (d2 >= minDelta || d2 <= -minDelta) {
         const v2 = c2 + d2 * localAmount;
         data[i + 2] = v2 < 0 ? 0 : v2 > 255 ? 255 : (v2 + 0.5) | 0;
       }
@@ -1647,9 +1670,9 @@ function cropFullyCleanedBorder(
   while (left < maxX && colAllCleaned(left)) left++;
   while (right < maxX && colAllCleaned(w - 1 - right)) right++;
 
-  // Never trim into or flush against an NID printed black border — preserve a clean 8px white frame outside it
+  // Never trim into or flush against an NID printed black border — preserve a clean 12px white frame outside it
   if (nidBorder) {
-    const keepPad = 8;
+    const keepPad = 12;
     if (nidBorder.top !== null) top = Math.min(top, Math.max(0, nidBorder.top - keepPad));
     if (nidBorder.bottom !== null) bottom = Math.min(bottom, Math.max(0, h - 1 - nidBorder.bottom - keepPad));
     if (nidBorder.left !== null) left = Math.min(left, Math.max(0, nidBorder.left - keepPad));
@@ -1880,26 +1903,26 @@ function removeDocumentGlitchBlotches(
     const isLongThinRule =
       (boxW > w * 0.06 && boxH <= 18) || (boxH > h * 0.06 && boxW <= 18);
     const isPaleRustRing =
-      rustRatio >= 0.45 && darkRatio === 0 && vividRatio < 0.1 && meanLum >= 165 && maxDim <= 110 && fillRatio >= 0.04;
+      rustRatio >= 0.4 && darkRatio === 0 && vividRatio < 0.14 && meanLum >= 152 && maxDim <= 130 && fillRatio >= 0.04;
     const isPaleRust =
       isPaleRustRing ||
-      (rustRatio >= 0.55 && darkRatio < 0.14 && vividRatio < 0.14 && meanLum >= 122 && fillRatio >= 0.36);
+      (rustRatio >= 0.45 && darkRatio < 0.16 && vividRatio < 0.16 && meanLum >= 112 && fillRatio >= 0.32);
     const isUltraPaleGhost =
       darkRatio === 0 &&
       vividRatio < 0.08 &&
-      minLum >= (isAgedPaper ? 178 : 204) &&
-      meanLum >= (isAgedPaper ? 208 : 226) &&
-      maxDim <= 110 &&
-      pxCount <= 3000;
+      minLum >= (isAgedPaper ? 174 : 198) &&
+      meanLum >= (isAgedPaper ? 204 : 222) &&
+      maxDim <= 118 &&
+      pxCount <= 3400;
     const isFaintSmudge =
       isUltraPaleGhost ||
       (vividRatio < 0.14 &&
         meanLum >= faintLumFloor &&
         darkRatio < 0.04 &&
-        fillRatio >= 0.54 &&
-        aspect <= 2.8 &&
-        pxCount >= 20 &&
-        pxCount <= 8000);
+        fillRatio >= 0.52 &&
+        aspect <= 2.9 &&
+        pxCount >= 18 &&
+        pxCount <= 8400);
     const isPaleOrFaintSmudge = isPaleRust || isFaintSmudge;
     const isHollowStampOrGraphic =
       !isPaleOrFaintSmudge && pxCount >= 160 && fillRatio < 0.5 && (boxW >= 28 || boxH >= 28);
@@ -2083,9 +2106,9 @@ function removeDocumentGlitchBlotches(
   };
 
   const maxSliverThick = Math.max(14, Math.round(Math.min(w, h) * 0.022));
-  const maxRustArea = Math.round(n * 0.008);
-  const dustMaxPx = isAgedPaper ? 82 : 30;
-  const dustMaxDim = isAgedPaper ? 10 : 7;
+  const maxRustArea = Math.round(n * 0.01);
+  const dustMaxPx = isAgedPaper ? 92 : 38;
+  const dustMaxDim = isAgedPaper ? 11 : 8;
 
   for (let i = 0; i < comps.length; i++) {
     const c = comps[i];
@@ -2122,9 +2145,9 @@ function removeDocumentGlitchBlotches(
 
     const isRustCandidate =
       c.pxCount <= maxRustArea &&
-      c.vividRatio < 0.14 &&
-      ((c.rustRatio >= 0.55 && c.meanLum >= 122 && c.darkRatio < 0.14 && c.fillRatio >= 0.36) ||
-        (c.rustRatio >= 0.45 && c.meanLum >= 165 && c.darkRatio === 0 && maxDim <= 110 && c.fillRatio >= 0.04));
+      c.vividRatio < 0.16 &&
+      ((c.rustRatio >= 0.44 && c.meanLum >= 112 && c.darkRatio < 0.16 && c.fillRatio >= 0.32) ||
+        (c.rustRatio >= 0.4 && c.meanLum >= 152 && c.darkRatio === 0 && maxDim <= 130 && c.fillRatio >= 0.04));
     const isAgedRoundBlob =
       isAgedPaper &&
       c.pxCount <= 190 &&
@@ -2653,19 +2676,19 @@ export async function processAndEnhanceScan(
       gammaLut[off + v] = t <= 0 ? 0 : t >= 1 ? 255 : Math.pow(t, effGamma) * 255;
     }
   }
-  const nidInkLut = isNid ? new Float32Array(183) : null;
+  const nidInkLut = isNid ? new Float32Array(195) : null;
   if (nidInkLut) {
-    for (let v = 0; v <= 182; v++) {
-      nidInkLut[v] = Math.pow(1 - v / 182, 0.85) * 0.34;
+    for (let v = 0; v <= 194; v++) {
+      nidInkLut[v] = Math.pow(1 - v / 194, 0.82) * 0.40;
     }
   }
   // Gently deepen neutral & slightly warm gray/faded document ink while leaving near-white paper untouched
-  const docInkLut = isDoc ? new Float32Array(211) : null;
+  const docInkLut = isDoc ? new Float32Array(217) : null;
   if (docInkLut) {
-    const inkScale = Math.max(0.25, Math.min(1.0, (contrast - 0.85) / 0.75));
-    for (let v = 0; v <= 210; v++) {
-      const fadeOut = 1 - smoothstep(145, 210, v);
-      const coreBoost = 0.34 + 0.14 * (1 - v / 210);
+    const inkScale = Math.max(0.28, Math.min(1.05, (contrast - 0.85) / 0.72));
+    for (let v = 0; v <= 216; v++) {
+      const fadeOut = 1 - smoothstep(148, 216, v);
+      const coreBoost = 0.42 + 0.16 * (1 - v / 216);
       docInkLut[v] = coreBoost * fadeOut * inkScale;
     }
   }
@@ -2678,15 +2701,15 @@ export async function processAndEnhanceScan(
   const scaleX = (bgW - 1) / Math.max(1, outW);
   const scaleY = (bgH - 1) / Math.max(1, outH);
   const isBw = options.colorMode === 'bw';
-  const whiteSnapLo = isNid ? 216 : isAgedPaper ? 220 : 222;
-  const whiteSnapSpan = 1 / ((isNid ? 236 : 240) - whiteSnapLo);
-  const rustLumLo = isAgedPaper ? 166 : 196;
-  const rustLumHi = isAgedPaper ? 214 : 232;
-  const rustMinLo = isAgedPaper ? 118 : 158;
-  const rustMinHi = isAgedPaper ? 172 : 210;
-  const rustSatHi0 = isAgedPaper ? 82 : 64;
-  const rustSatHi1 = isAgedPaper ? 124 : 96;
-  const rustLiftScale = isAgedPaper ? 0.85 : 0.45;
+  const whiteSnapLo = isNid ? 214 : isAgedPaper ? 216 : 218;
+  const whiteSnapSpan = 1 / ((isNid ? 235 : 238) - whiteSnapLo);
+  const rustLumLo = isAgedPaper ? 158 : 186;
+  const rustLumHi = isAgedPaper ? 212 : 228;
+  const rustMinLo = isAgedPaper ? 112 : 148;
+  const rustMinHi = isAgedPaper ? 168 : 204;
+  const rustSatHi0 = isAgedPaper ? 84 : 66;
+  const rustSatHi1 = isAgedPaper ? 128 : 102;
+  const rustLiftScale = isAgedPaper ? 0.90 : 0.62;
 
   const bgColR = new Float32Array(bgW);
   const bgColG = new Float32Array(bgW);
@@ -2839,13 +2862,13 @@ export async function processAndEnhanceScan(
       }
 
       // Gently deepen neutral dark & anti-aliased thin NID ink (borders, Bengali matra, slashes, barcode)
-      if (nidInkLut && mLum < 182 && colorProtect < 0.28) {
+      if (nidInkLut && mLum < 194 && colorProtect < 0.28) {
         const inkStrength = nidInkLut[(mLum + 0.5) | 0] * (1 - colorProtect * (1 / 0.28));
         const scaleInk = 1 - inkStrength;
         cR *= scaleInk;
         cG *= scaleInk;
         cB *= scaleInk;
-      } else if (docInkLut && mLum < 210 && colorProtect < 0.38) {
+      } else if (docInkLut && mLum < 216 && colorProtect < 0.38) {
         const inkStrength = docInkLut[(mLum + 0.5) | 0] * (1 - colorProtect * (1 / 0.38));
         const scaleInk = 1 - inkStrength;
         cR *= scaleInk;
@@ -2880,7 +2903,7 @@ export async function processAndEnhanceScan(
     }
   }
 
-  applySharpen(data, outW, outH, isNid ? 0.32 : 0.26, photoMask);
+  applySharpen(data, outW, outH, isNid ? 0.38 : 0.34, photoMask);
   const allCleanedMask = stripOuterPlasticRim(
     data,
     outW,
@@ -2917,8 +2940,8 @@ export async function processAndEnhanceScan(
         const b = data[p + 2];
         const lum = 0.299 * r + 0.587 * g + 0.114 * b;
         const sat = Math.max(r, g, b) - Math.min(r, g, b);
-        if (lum < 196 && sat <= 46) {
-          const factor = lum < 110 ? 0.42 : 0.58;
+        if (lum < 204 && sat <= 50) {
+          const factor = lum < 120 ? 0.36 : 0.52;
           const v = Math.max(0, Math.round(lum * factor));
           data[p] = v;
           data[p + 1] = v;
@@ -3020,17 +3043,17 @@ export async function processAndEnhanceScan(
   }
   ctx.putImageData(imageData, 0, 0);
 
-  // If an NID black border ended up right against the canvas edge, add tiny pure white padding so all 4 lines show clearly
+  // If an NID black border ended up right against the canvas edge, add clean pure white padding so all 4 lines show clearly
   if (isNid && nidBorder) {
-    const padT = nidBorder.top !== null && nidBorder.top < 8 ? 10 - nidBorder.top : 0;
+    const padT = nidBorder.top !== null && nidBorder.top < 12 ? 14 - nidBorder.top : 0;
     const padB =
-      nidBorder.bottom !== null && outH - 1 - nidBorder.bottom < 8
-        ? 10 - (outH - 1 - nidBorder.bottom)
+      nidBorder.bottom !== null && outH - 1 - nidBorder.bottom < 12
+        ? 14 - (outH - 1 - nidBorder.bottom)
         : 0;
-    const padL = nidBorder.left !== null && nidBorder.left < 8 ? 10 - nidBorder.left : 0;
+    const padL = nidBorder.left !== null && nidBorder.left < 12 ? 14 - nidBorder.left : 0;
     const padR =
-      nidBorder.right !== null && outW - 1 - nidBorder.right < 8
-        ? 10 - (outW - 1 - nidBorder.right)
+      nidBorder.right !== null && outW - 1 - nidBorder.right < 12
+        ? 14 - (outW - 1 - nidBorder.right)
         : 0;
     if (padT + padB + padL + padR > 0) {
       const padded = document.createElement('canvas');

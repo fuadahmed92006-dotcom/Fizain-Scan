@@ -85,7 +85,7 @@ export async function generateNidA4Pdf(opts: NidPdfOptions): Promise<GeneratedPd
     }
     const dx = slotX + (maxW - drawW) / 2;
     const dy = slotY + (maxH - drawH) / 2;
-    doc.addImage(imgData, 'JPEG', dx, dy, drawW, drawH);
+    doc.addImage(img, 'JPEG', dx, dy, drawW, drawH);
   };
 
   if (orientation === 'landscape') {
@@ -275,7 +275,7 @@ export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<G
     }
     const x = (pageW - drawW) / 2;
     const y = (pageH - drawH) / 2;
-    doc.addImage(imgData, 'JPEG', x, y, drawW, drawH);
+    doc.addImage(img, 'JPEG', x, y, drawW, drawH);
   };
 
   const addTextPages = (text: string) => {
@@ -356,6 +356,10 @@ export async function generatePassportA4Pdf(
   const perPage = cols * rows;
   const totalCopies = Math.max(1, Math.min(48, Math.round(opts.copies)));
 
+  const passportImg = opts.passportImageData
+    ? await loadImageElement(opts.passportImageData)
+    : null;
+
   for (let i = 0; i < totalCopies; i++) {
     const slot = i % perPage;
     if (i > 0 && slot === 0) {
@@ -369,8 +373,8 @@ export async function generatePassportA4Pdf(
     const row = Math.floor(slot / cols);
     const x = marginX + col * (widthMm + gapMm);
     const y = marginY + row * (heightMm + gapMm);
-    if (opts.passportImageData) {
-      doc.addImage(opts.passportImageData, 'JPEG', x, y, widthMm, heightMm);
+    if (passportImg) {
+      doc.addImage(passportImg, 'JPEG', x, y, widthMm, heightMm);
     }
     if (opts.showBorders !== false) {
       doc.setDrawColor(0, 0, 0);

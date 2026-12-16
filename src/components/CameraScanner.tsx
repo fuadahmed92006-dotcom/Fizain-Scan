@@ -785,34 +785,62 @@ export function CameraScanner({
           return;
         }
 
-        // Measure 1:1 native optical focus inside the quad center (catches lens defocus hidden by probe downscaling)
+        // Measure 1:1 native optical focus across multiple interior & border zones inside the quad
+        // (eliminates false "no edges" bypass when center is blank white, and strictly blocks defocused frames)
         const sharpness = computeSharpnessScore(rgba, pw, ph, detected);
         let nativeSharp = { score: 0, edgeCount: 0 };
         if (sharpCtx && sw >= 320 && sh >= 240) {
-          const qCx = (detected[0].x + detected[1].x + detected[2].x + detected[3].x) * 0.25;
-          const qCy = (detected[0].y + detected[1].y + detected[2].y + detected[3].y) * 0.25;
           const patchW = 240;
           const patchH = 160;
-          const cropX = Math.max(0, Math.min(video.videoWidth - patchW, Math.round(sx + qCx * sw - patchW * 0.5)));
-          const cropY = Math.max(0, Math.min(video.videoHeight - patchH, Math.round(sy + qCy * sh - patchH * 0.5)));
-          sharpCtx.drawImage(video, cropX, cropY, patchW, patchH, 0, 0, patchW, patchH);
-          nativeSharp = computeNativeSharpnessScore(
-            sharpCtx.getImageData(0, 0, patchW, patchH).data,
-            patchW,
-            patchH
-          );
+          const sampleQuadPoint = (u: number, v: number) => {
+            const topX = detected[0].x + (detected[1].x - detected[0].x) * u;
+            const topY = detected[0].y + (detected[1].y - detected[0].y) * u;
+            const botX = detected[3].x + (detected[2].x - detected[3].x) * u;
+            const botY = detected[3].y + (detected[2].y - detected[3].y) * u;
+            return {
+              x: topX + (botX - topX) * v,
+              y: topY + (botY - topY) * v,
+            };
+          };
+          const probeZones: Array<[number, number]> = [
+            [0.5, 0.5],
+            [0.28, 0.36],
+            [0.72, 0.64],
+            [0.5, 0.03],
+          ];
+          for (const [zu, zv] of probeZones) {
+            const pt = sampleQuadPoint(zu, zv);
+            const cropX = Math.max(
+              0,
+              Math.min(video.videoWidth - patchW, Math.round(sx + pt.x * sw - patchW * 0.5))
+            );
+            const cropY = Math.max(
+              0,
+              Math.min(video.videoHeight - patchH, Math.round(sy + pt.y * sh - patchH * 0.5))
+            );
+            sharpCtx.drawImage(video, cropX, cropY, patchW, patchH, 0, 0, patchW, patchH);
+            const res = computeNativeSharpnessScore(
+              sharpCtx.getImageData(0, 0, patchW, patchH).data,
+              patchW,
+              patchH
+            );
+            if (res.edgeCount > nativeSharp.edgeCount) {
+              nativeSharp = res;
+            }
+            if (nativeSharp.edgeCount >= 32 && nativeSharp.score >= 16) break;
+          }
         }
 
-        const isStill = motionMad < 6.5;
-        const minNativeSharp = scanMode === 'nid' ? 13 : 12;
-        const hasNativeEdges = nativeSharp.edgeCount >= 18;
+        const isStill = motionMad < (scanMode === 'nid' ? 4.2 : 4.8);
+        const minNativeSharp = scanMode === 'nid' ? 15 : 13;
+        const hasNativeEdges = nativeSharp.edgeCount >= 12;
         const focusStable =
           !hasNativeEdges ||
           peakNativeSharpRef.current < minNativeSharp ||
-          nativeSharp.score >= peakNativeSharpRef.current * 0.84;
+          nativeSharp.score >= peakNativeSharpRef.current * 0.85;
         const isOpticallySharp = hasNativeEdges
-          ? nativeSharp.score >= minNativeSharp && sharpness >= 7.0 && focusStable
-          : sharpness >= 8.0 || motionMad < 3.0;
+          ? nativeSharp.score >= minNativeSharp && sharpness >= 7.5 && focusStable
+          : sharpness >= 11.5;
         const isFrameClear = isStill && isOpticallySharp;
 
         if (!isFrameClear) {
@@ -828,7 +856,7 @@ export function CameraScanner({
           peakNativeSharpRef.current = nativeSharp.score;
         }
 
-        const steadyTol = scanMode === 'nid' ? 0.016 : 0.015;
+        const steadyTol = scanMode === 'nid' ? 0.022 : 0.018;
         if (prevLockedQuadRef.current && maxCornerMove(prevLockedQuadRef.current, detected) < steadyTol) {
           steadyTicksRef.current += 1;
         } else {
@@ -842,20 +870,25 @@ export function CameraScanner({
         const hasBlackBorder = Boolean(localResult?.hasBlackBorder);
         let readyToSnap = false;
         if (scanMode === 'nid') {
+          // Capture immediately once NID has flat/perfect perspective, sharp focus, and is still
+          const veryCrispAndStill =
+            motionMad < 2.6 && (!hasNativeEdges || nativeSharp.score >= 18);
           readyToSnap =
             (hasBlackBorder &&
-              ((steadyTicksRef.current >= 3 && motionMad < 3.2 && (!hasNativeEdges || nativeSharp.score >= 18)) ||
-                steadyTicksRef.current >= 4)) ||
-            ((aiConfirmed || localScore >= 78) && steadyTicksRef.current >= 4) ||
-            (Boolean(localQuad) && !freshAiStatus?.hasPlasticSleeve && steadyTicksRef.current >= 5);
+              ((steadyTicksRef.current >= 1 && veryCrispAndStill) ||
+                steadyTicksRef.current >= 2)) ||
+            ((aiConfirmed || localScore >= 72) &&
+              ((steadyTicksRef.current >= 1 && veryCrispAndStill) ||
+                steadyTicksRef.current >= 2)) ||
+            (Boolean(localQuad) && !freshAiStatus?.hasPlasticSleeve && steadyTicksRef.current >= 3);
         } else {
           readyToSnap =
-            (localScore >= 86 &&
-              steadyTicksRef.current >= 3 &&
-              motionMad < 3.0 &&
-              (!hasNativeEdges || nativeSharp.score >= 17)) ||
-            ((aiConfirmed || localScore >= 74) && steadyTicksRef.current >= 4) ||
-            (Boolean(localQuad) && steadyTicksRef.current >= 5);
+            (localScore >= 84 &&
+              steadyTicksRef.current >= 2 &&
+              motionMad < 3.2 &&
+              (!hasNativeEdges || nativeSharp.score >= 16)) ||
+            ((aiConfirmed || localScore >= 72) && steadyTicksRef.current >= 3) ||
+            (Boolean(localQuad) && steadyTicksRef.current >= 4);
         }
 
         if (autoCapture) {
@@ -865,7 +898,7 @@ export function CameraScanner({
             void captureHighResPhoto(targetQuadRef.current ?? smoothQuadRef.current ?? detected, false);
           } else {
             setAlignState('locked');
-            setSubtitleText(scanMode === 'nid' ? 'Card locked · Hold steady...' : 'Page locked · Hold steady...');
+            setSubtitleText(scanMode === 'nid' ? 'Card locked · Capturing...' : 'Page locked · Hold steady...');
           }
         } else {
           setAlignState('locked');

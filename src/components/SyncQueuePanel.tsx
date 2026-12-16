@@ -51,7 +51,7 @@ export function SyncQueuePanel({
     const timer = window.setInterval(() => {
       const current = Date.now();
       setNowMs(current);
-      // Clean up any project whose 2-hour TTL just elapsed
+      // Delete any project whose 1-hour TTL has elapsed from both Firebase and Cloudflare R2
       for (const item of scans) {
         if (item.expiresAtMs <= current && item.ownerId === uid) {
           void deleteScanJob(uid, item.id)
@@ -216,8 +216,8 @@ export function SyncQueuePanel({
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             {isSignedIn
-              ? 'Saved across refreshes & devices · Open any project to continue scanning · Auto-deletes after 2 hours'
-              : 'Saved across refreshes for 2 hours · Open any project to continue scanning · Sign in to sync across devices'}
+              ? 'Stored in Cloudflare R2 & synced across devices · Open any project to continue · Auto-deletes after 1 hour'
+              : 'Sign in with Google to save scans in Cloudflare R2 & sync across devices · Auto-deletes after 1 hour'}
           </p>
         </div>
 
@@ -256,7 +256,7 @@ export function SyncQueuePanel({
             {filter === 'all' ? 'No active projects right now.' : `No ${filter} projects right now.`}
           </p>
           <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-            Scan an NID card or document — after refreshing or saving, it stays here in Projects for 2 hours so you can reopen and continue scanning anytime.
+            Scan an NID card or document — once saved, it stays in Projects and Cloudflare R2 for 1 hour so you can reopen and continue anytime.
           </p>
           <button
             type="button"
@@ -277,6 +277,7 @@ export function SyncQueuePanel({
                 <img
                   src={job.frontImageData}
                   alt={job.title}
+                  crossOrigin="anonymous"
                   referrerPolicy="no-referrer"
                   className="w-14 h-18 object-cover rounded-lg border border-slate-200 dark:border-slate-700 bg-white shrink-0"
                 />

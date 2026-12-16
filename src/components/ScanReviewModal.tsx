@@ -100,6 +100,7 @@ export function ScanReviewModal({
           <img
             src={imageUrl}
             alt={sideTitle}
+            crossOrigin="anonymous"
             referrerPolicy="no-referrer"
             className={`max-h-full max-w-full w-auto h-auto object-contain bg-white rounded-md shadow-2xl border border-white/15 transition-opacity ${
               busy ? 'opacity-65' : 'opacity-100'

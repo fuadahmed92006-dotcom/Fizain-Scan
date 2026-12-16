@@ -54,7 +54,7 @@
     },
     "ScanJob": {
       "title": "ScanJob",
-      "description": "Cross-device synced NID or Document A4 PDF job that expires after 2 hours.",
+      "description": "Cross-device synced NID or Document A4 PDF job that expires after 1 hour.",
       "type": "object",
       "properties": {
         "id": {
@@ -152,7 +152,7 @@
         },
         "expiresAtMs": {
           "type": "integer",
-          "description": "UTC epoch milliseconds after which the scan is deleted (2 hours from creation)."
+          "description": "UTC epoch milliseconds after which the scan is deleted (1 hour from creation)."
         },
         "createdAt": {
           "type": "string",
@@ -328,7 +328,7 @@
       "schema": {
         "$ref": "#/entities/ScanJob"
       },
-      "description": "User's cross-device synced NID and Document A4 scans with 2-hour expiration."
+      "description": "User's cross-device synced NID and Document A4 scans with 1-hour expiration."
     },
     "/users/{userId}/scans/{scanId}/pages/{pageId}": {
       "schema": {

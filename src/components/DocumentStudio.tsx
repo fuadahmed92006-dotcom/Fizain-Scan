@@ -50,10 +50,10 @@ import {
   loadJobPageScales,
   LOCAL_PROJECTS_UID,
   loadStudioDraft,
+  ONE_HOUR_MS,
   removePendingSyncEntry,
   saveJobPageScales,
   saveStudioDraft,
-  TWO_HOURS_MS,
   upsertCachedScanLocally,
 } from '../lib/localDraftStore';
 
@@ -236,7 +236,7 @@ export function DocumentStudio({
           setCopies(d.copies || 1);
           setPickupCode(d.pickupCode || makePickupCode());
           setSavedId(d.savedId || null);
-          setStatusMessage(`Restored ${d.pages.length}-page scan (saved for 2 hours).`);
+          setStatusMessage(`Restored ${d.pages.length}-page scan from Cloudflare R2 (1-hour auto-delete).`);
         }
       })
       .finally(() => {
@@ -874,29 +874,23 @@ export function DocumentStudio({
     const timer = window.setTimeout(() => {
       void (async () => {
         try {
-          const compressedPages = await Promise.all(
-            pages.map(async (p) => {
-              const img = p.enhancedImage || p.rawImage;
-              const compressed = await compressForCloudSync(img);
-              return {
-                imageData: compressed,
-                extractedText: p.extractedText,
-                language: p.language,
-              };
-            })
-          );
+          const r2Pages = pages.map((p) => ({
+            imageData: p.enhancedImage || p.rawImage,
+            extractedText: p.extractedText,
+            language: p.language,
+          }));
           if (cancelled) return;
 
-          const firstPage = compressedPages[0];
+          const firstPage = r2Pages[0];
           if (!firstPage?.imageData) return;
-          const combinedTextSnippet = compressedPages
+          const combinedTextSnippet = r2Pages
             .map((p) => p.extractedText.trim())
             .filter(Boolean)
             .join('\n\n---\n\n')
             .slice(0, 25000);
           const id =
             savedIdRef.current || `doc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-          const expiresAtMs = Date.now() + TWO_HOURS_MS - 120_000;
+          const expiresAtMs = Date.now() + ONE_HOUR_MS - 30_000;
           const jobPayload: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
             id,
             ownerId: user.uid,
@@ -907,14 +901,14 @@ export function DocumentStudio({
             copies,
             paperSize: 'A4',
             language: pages[0]?.language || firstPage.language || 'Auto-detected',
-            extractedText: compressedPages.length === 1 ? firstPage.extractedText : combinedTextSnippet,
+            extractedText: r2Pages.length === 1 ? firstPage.extractedText : combinedTextSnippet,
             exportMode: DEFAULT_EXPORT_MODE,
             fontSize: DEFAULT_FONT_SIZE,
             lineHeight: DEFAULT_LINE_HEIGHT,
             textAlign: DEFAULT_TEXT_ALIGN,
             frontImageData: firstPage.imageData,
             backImageData: '',
-            pageCount: compressedPages.length,
+            pageCount: r2Pages.length,
             printStatus: 'ready',
             expiresAtMs,
           };
@@ -928,14 +922,14 @@ export function DocumentStudio({
           saveJobPageScales(id, pages.map((p) => p.pageScale ?? 100));
 
           try {
-            await upsertProjectJob(jobPayload, compressedPages);
+            await upsertProjectJob(jobPayload, r2Pages);
             await removePendingSyncEntry(user.uid, id);
-            const pushKey = `${id}:${compressedPages.length}:${jobPayload.title}`;
+            const pushKey = `${id}:${r2Pages.length}:${jobPayload.title}`;
             if (lastPushNotifiedKeyRef.current !== pushKey) {
               lastPushNotifiedKeyRef.current = pushKey;
               void notifyScanDevices(user, {
                 title: 'Scan Synced Across Devices',
-                body: `${jobPayload.title} (${compressedPages.length} ${compressedPages.length === 1 ? 'page' : 'pages'} · Ref ${pickupCode})`,
+                body: `${jobPayload.title} (${r2Pages.length} ${r2Pages.length === 1 ? 'page' : 'pages'} · Ref ${pickupCode})`,
                 scanId: id,
                 eventType: 'updated',
                 pickupCode,
@@ -943,9 +937,19 @@ export function DocumentStudio({
             }
           } catch (err) {
             console.warn('Document auto-sync deferred to pending queue:', err);
-            await upsertCachedScanLocally(user.uid, jobPayload as ScanJob, compressedPages);
-            await enqueuePendingSync(user.uid, jobPayload, compressedPages);
-            onOfflineSaved?.(jobPayload as ScanJob);
+            const compressedPages = await Promise.all(
+              r2Pages.map(async (p) => ({
+                ...p,
+                imageData: await compressForCloudSync(p.imageData),
+              }))
+            );
+            const fallbackPayload = {
+              ...jobPayload,
+              frontImageData: compressedPages[0]?.imageData || jobPayload.frontImageData,
+            };
+            await upsertCachedScanLocally(user.uid, fallbackPayload as ScanJob, compressedPages);
+            await enqueuePendingSync(user.uid, fallbackPayload, compressedPages);
+            onOfflineSaved?.(fallbackPayload as ScanJob);
           }
         } catch (err) {
           console.warn('Document auto-sync preparation failed:', err);
@@ -975,18 +979,12 @@ export function DocumentStudio({
     onRegisterSaveNow(async () => {
       const snap = liveStateRef.current;
       if (snap.pages.length === 0) return;
-      const compressedPages = await Promise.all(
-        snap.pages.map(async (p) => {
-          const img = p.enhancedImage || p.rawImage;
-          const compressed = await compressForCloudSync(img);
-          return {
-            imageData: compressed,
-            extractedText: p.extractedText,
-            language: p.language,
-          };
-        })
-      );
-      const firstPage = compressedPages[0];
+      const rawPages = snap.pages.map((p) => ({
+        imageData: p.enhancedImage || p.rawImage,
+        extractedText: p.extractedText,
+        language: p.language,
+      }));
+      const firstPage = rawPages[0];
       if (!firstPage?.imageData) return;
 
       const targetUid = snap.user?.uid ?? LOCAL_PROJECTS_UID;
@@ -995,7 +993,7 @@ export function DocumentStudio({
       savedIdRef.current = id;
       setSavedId(id);
 
-      const combinedTextSnippet = compressedPages
+      const combinedTextSnippet = rawPages
         .map((p) => p.extractedText.trim())
         .filter(Boolean)
         .join('\n\n---\n\n')
@@ -1010,36 +1008,36 @@ export function DocumentStudio({
         copies: snap.copies,
         paperSize: 'A4',
         language: snap.pages[0]?.language || firstPage.language || 'Auto-detected',
-        extractedText: compressedPages.length === 1 ? firstPage.extractedText : combinedTextSnippet,
+        extractedText: rawPages.length === 1 ? firstPage.extractedText : combinedTextSnippet,
         exportMode: DEFAULT_EXPORT_MODE,
         fontSize: DEFAULT_FONT_SIZE,
         lineHeight: DEFAULT_LINE_HEIGHT,
         textAlign: DEFAULT_TEXT_ALIGN,
         frontImageData: firstPage.imageData,
         backImageData: '',
-        pageCount: compressedPages.length,
+        pageCount: rawPages.length,
         printStatus: 'ready',
-        expiresAtMs: Date.now() + TWO_HOURS_MS - 120_000,
+        expiresAtMs: Date.now() + ONE_HOUR_MS - 30_000,
       };
 
-      await upsertCachedScanLocally(targetUid, jobPayload as ScanJob, compressedPages);
+      await upsertCachedScanLocally(targetUid, jobPayload as ScanJob, rawPages);
       saveJobPageScales(id, snap.pages.map((p) => p.pageScale ?? 100));
       if (snap.user) {
         try {
-          await upsertProjectJob(jobPayload, compressedPages);
+          await upsertProjectJob(jobPayload, rawPages);
           await removePendingSyncEntry(snap.user.uid, id);
           void notifyScanDevices(snap.user, {
             title: 'Document Ready',
-            body: `${jobPayload.title} (${compressedPages.length} ${compressedPages.length === 1 ? 'page' : 'pages'} · Ref ${snap.pickupCode})`,
+            body: `${jobPayload.title} (${rawPages.length} ${rawPages.length === 1 ? 'page' : 'pages'} · Ref ${snap.pickupCode})`,
             scanId: id,
             eventType: 'saved',
             pickupCode: snap.pickupCode,
           });
         } catch {
-          await enqueuePendingSync(snap.user.uid, jobPayload, compressedPages);
+          await enqueuePendingSync(snap.user.uid, jobPayload, rawPages);
         }
       } else {
-        await enqueuePendingSync(targetUid, jobPayload, compressedPages);
+        await enqueuePendingSync(targetUid, jobPayload, rawPages);
       }
       await clearStudioDraft('document', snap.ownerUid);
       onOfflineSaved?.(jobPayload as ScanJob);
@@ -1056,26 +1054,20 @@ export function DocumentStudio({
     setSaving(true);
     setErrorMessage(null);
     try {
-      const compressedPages = await Promise.all(
-        pages.map(async (p) => {
-          const img = getPageSheetImage(p) || p.rawImage;
-          const compressed = await compressForCloudSync(img);
-          return {
-            imageData: compressed,
-            extractedText: p.extractedText,
-            language: p.language,
-          };
-        })
-      );
+      const r2Pages = pages.map((p) => ({
+        imageData: getPageSheetImage(p) || p.rawImage,
+        extractedText: p.extractedText,
+        language: p.language,
+      }));
 
-      const firstPage = compressedPages[0];
-      const combinedTextSnippet = compressedPages
+      const firstPage = r2Pages[0];
+      const combinedTextSnippet = r2Pages
         .map((p) => p.extractedText.trim())
         .filter(Boolean)
         .join('\n\n---\n\n')
         .slice(0, 25000);
       const id = savedId || `doc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      const expiresAtMs = Date.now() + TWO_HOURS_MS - 120_000;
+      const expiresAtMs = Date.now() + ONE_HOUR_MS - 30_000;
       const jobPayload: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
         id,
         ownerId: user.uid,
@@ -1093,39 +1085,49 @@ export function DocumentStudio({
         textAlign: DEFAULT_TEXT_ALIGN,
         frontImageData: firstPage.imageData,
         backImageData: '',
-        pageCount: compressedPages.length,
+        pageCount: r2Pages.length,
         printStatus: 'ready',
         expiresAtMs,
       };
 
       try {
         const isUpdate = Boolean(savedId);
-        await upsertProjectJob(jobPayload, compressedPages);
-        await upsertCachedScanLocally(user.uid, jobPayload as ScanJob, compressedPages);
+        await upsertProjectJob(jobPayload, r2Pages);
+        await upsertCachedScanLocally(user.uid, jobPayload as ScanJob, r2Pages);
         saveJobPageScales(id, pages.map((p) => p.pageScale ?? 100));
         await removePendingSyncEntry(user.uid, id);
         await clearStudioDraft('document', ownerUid);
         setSavedId(id);
         setStatusMessage(
           isUpdate
-            ? `Updated synced ${compressedPages.length === 1 ? 'document' : `${compressedPages.length}-page document`} in Projects.`
-            : `Saved ${compressedPages.length === 1 ? 'document' : `${compressedPages.length}-page document`} to Projects. Synced for 2 hours.`
+            ? `Updated synced ${r2Pages.length === 1 ? 'document' : `${r2Pages.length}-page document`} in Cloudflare R2 & Projects.`
+            : `Saved ${r2Pages.length === 1 ? 'document' : `${r2Pages.length}-page document`} to Cloudflare R2. Auto-deletes after 1 hour.`
         );
         onSaved(id, pickupCode);
         void notifyScanDevices(user, {
           title: isUpdate ? 'Document Updated' : 'New Document Ready',
-          body: `${jobPayload.title} (${compressedPages.length} ${compressedPages.length === 1 ? 'page' : 'pages'} · Ref ${pickupCode})`,
+          body: `${jobPayload.title} (${r2Pages.length} ${r2Pages.length === 1 ? 'page' : 'pages'} · Ref ${pickupCode})`,
           scanId: id,
           eventType: isUpdate ? 'updated' : 'saved',
           pickupCode,
         });
       } catch (err) {
-        await upsertCachedScanLocally(user.uid, jobPayload as ScanJob, compressedPages);
-        await enqueuePendingSync(user.uid, jobPayload, compressedPages);
+        const compressedPages = await Promise.all(
+          r2Pages.map(async (p) => ({
+            ...p,
+            imageData: await compressForCloudSync(p.imageData),
+          }))
+        );
+        const fallbackPayload = {
+          ...jobPayload,
+          frontImageData: compressedPages[0]?.imageData || jobPayload.frontImageData,
+        };
+        await upsertCachedScanLocally(user.uid, fallbackPayload as ScanJob, compressedPages);
+        await enqueuePendingSync(user.uid, fallbackPayload, compressedPages);
         await clearStudioDraft('document', ownerUid);
         setSavedId(id);
-        onOfflineSaved?.(jobPayload as ScanJob);
-        setStatusMessage('Network unavailable — kept saved in Projects locally for 2 hours.');
+        onOfflineSaved?.(fallbackPayload as ScanJob);
+        setStatusMessage('Network unavailable — queued for Cloudflare R2 & Firebase sync (1-hour limit).');
         if (err instanceof Error && err.message.includes('PERMISSION_DENIED')) {
           setErrorMessage(err.message);
         }
@@ -1375,6 +1377,7 @@ export function DocumentStudio({
                 <img
                   src={activeSheetImage}
                   alt={`Enhanced scanned document page ${activePageIndex + 1}`}
+                  crossOrigin="anonymous"
                   referrerPolicy="no-referrer"
                   className="w-full h-full object-contain"
                 />
@@ -1405,6 +1408,7 @@ export function DocumentStudio({
                   <img
                     src={thumbSrc}
                     alt={`Page ${idx + 1}`}
+                    crossOrigin="anonymous"
                     referrerPolicy="no-referrer"
                     className="w-full h-full object-cover"
                   />
@@ -1611,10 +1615,10 @@ export function DocumentStudio({
             )}
             <span>
               {!user
-                ? 'Sign in with Google to Sync (2h)'
+                ? 'Sign in with Google to Sync (1h)'
                 : savedId
-                  ? 'Update Synced Document (2h TTL)'
-                  : 'Save & Sync Across Devices (2h)'}
+                  ? 'Update Synced Document (1h TTL)'
+                  : 'Save & Sync to R2 (1h)'}
             </span>
           </button>
 

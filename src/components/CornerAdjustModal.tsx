@@ -86,6 +86,7 @@ export function CornerAdjustModal({
           <img
             src={rawImageUrl}
             alt="Original capture for corner adjustment"
+            crossOrigin="anonymous"
             referrerPolicy="no-referrer"
             className="max-h-full max-w-full w-auto h-auto object-contain block pointer-events-none"
           />

@@ -17,10 +17,10 @@ import {
   signInWithGoogle,
   signOutUser,
   subscribeUserScans,
+  sweepExpiredProjects,
   updateUserPreferences,
   upsertProjectJob,
 } from './lib/firebase';
-import { compressForCloudSync } from './lib/imageProcessor';
 import {
   claimLocalProjectsForUser,
   clearStudioDraft,
@@ -30,11 +30,12 @@ import {
   loadCachedScansLocally,
   loadStudioDraft,
   loadWorkspaceState,
+  ONE_HOUR_MS,
   removePendingSyncEntry,
   saveWorkspaceState,
-  TWO_HOURS_MS,
   upsertCachedScanLocally,
 } from './lib/localDraftStore';
+import { listProjectsFromR2 } from './lib/r2Storage';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { NidStudio } from './components/NidStudio';
 import { DocumentStudio } from './components/DocumentStudio';
@@ -190,11 +191,7 @@ function FizainScanWorkspace() {
         const d = nidDraft.data;
         const frontSrc = d.front?.enhanced || d.front?.raw || '';
         const backSrc = d.back?.enhanced || d.back?.raw || '';
-        const [syncFront, syncBack] = await Promise.all([
-          frontSrc ? compressForCloudSync(frontSrc, 310_000) : Promise.resolve(''),
-          backSrc ? compressForCloudSync(backSrc, 310_000) : Promise.resolve(''),
-        ]);
-        if (syncFront || syncBack) {
+        if (frontSrc || backSrc) {
           const id = d.savedId || `nid_${now}_${Math.random().toString(36).slice(2, 7)}`;
           const job: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
             id,
@@ -211,11 +208,11 @@ function FizainScanWorkspace() {
             fontSize: 12,
             lineHeight: 1.4,
             textAlign: 'left',
-            frontImageData: syncFront || syncBack,
-            backImageData: syncFront ? syncBack : '',
+            frontImageData: frontSrc || backSrc,
+            backImageData: frontSrc ? backSrc : '',
             pageCount: 1,
             printStatus: 'ready',
-            expiresAtMs: Math.min(nidDraft.expiresAtMs, now + TWO_HOURS_MS - 120_000),
+            expiresAtMs: Math.min(nidDraft.expiresAtMs, now + ONE_HOUR_MS - 30_000),
           };
           await upsertCachedScanLocally(targetUid, job as ScanJob);
           await enqueuePendingSync(targetUid, job);
@@ -233,18 +230,13 @@ function FizainScanWorkspace() {
       ) {
         const d = docDraft.data;
         const draftPages = d.pages ?? [];
-        const compressedPages = await Promise.all(
-          draftPages.map(async (p) => {
-            const src = p.enhancedImage || p.rawImage || '';
-            const img = src ? await compressForCloudSync(src, 310_000) : '';
-            return {
-              imageData: img,
-              extractedText: p.extractedText || '',
-              language: (p.language || 'Auto-detected').slice(0, 60),
-            };
-          })
-        );
-        const validPages = compressedPages.filter((p) => Boolean(p.imageData));
+        const validPages = draftPages
+          .map((p) => ({
+            imageData: p.enhancedImage || p.rawImage || '',
+            extractedText: p.extractedText || '',
+            language: (p.language || 'Auto-detected').slice(0, 60),
+          }))
+          .filter((p) => Boolean(p.imageData));
         if (validPages.length > 0) {
           const first = validPages[0];
           const combinedText = validPages
@@ -272,7 +264,7 @@ function FizainScanWorkspace() {
             backImageData: '',
             pageCount: validPages.length,
             printStatus: 'ready',
-            expiresAtMs: Math.min(docDraft.expiresAtMs, now + TWO_HOURS_MS - 120_000),
+            expiresAtMs: Math.min(docDraft.expiresAtMs, now + ONE_HOUR_MS - 30_000),
           };
           await upsertCachedScanLocally(targetUid, job as ScanJob, validPages);
           await enqueuePendingSync(targetUid, job, validPages);
@@ -424,7 +416,7 @@ function FizainScanWorkspace() {
 
   const userUid = user?.uid ?? null;
 
-  // Load & subscribe projects (authenticated user -> immediate Firestore real-time stream + isolated local cache; signed out -> local 2h Projects)
+  // Load & subscribe projects (authenticated user -> real-time Firestore stream + Cloudflare R2 storage & 1-hour expiry sweep)
   useEffect(() => {
     if (!authReady) return;
     let active = true;
@@ -460,16 +452,20 @@ function FizainScanWorkspace() {
         if (!active || auth.currentUser?.uid !== uid) return;
         setScansLoading(false);
         void refreshLocalProjects(uid);
-        setNotice('Network error — keeping your projects saved locally for 2 hours.');
+        setNotice('Network error — pending projects will sync to Cloudflare R2 & Firebase once reconnected (1-hour limit).');
         if (err.message.includes('PERMISSION_DENIED')) {
           setAuthError(err.message);
         }
       }
     );
 
-    // 2. Immediately hydrate local cache for instant first paint & promote any per-user drafts / guest scans in background
+    // 2. Hydrate from Cloudflare R2 + sweep expired (>1h) projects across both Firestore & R2
     void (async () => {
-      await refreshLocalProjects(uid);
+      await sweepExpiredProjects(uid);
+      const r2Projects = await listProjectsFromR2<ScanJob>().catch(() => []);
+      if (active && r2Projects.length > 0 && auth.currentUser?.uid === uid && !hasFirestoreSnapshotRef.current) {
+        await mergeWithLocalFallback(uid, r2Projects);
+      }
       if (!active || auth.currentUser?.uid !== uid) return;
       await ensureDraftsPromoted(uid);
       await claimLocalProjectsForUser(uid);
@@ -478,23 +474,24 @@ function FizainScanWorkspace() {
       void flushPendingSync(uid);
     })();
 
-    const triggerFlush = () => {
+    const triggerFlushAndSweep = () => {
       if (navigator.onLine && auth.currentUser?.uid === uid) {
         void flushPendingSync(uid);
+        void sweepExpiredProjects(uid);
       }
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        triggerFlush();
+        triggerFlushAndSweep();
       }
     };
-    window.addEventListener('online', triggerFlush);
+    window.addEventListener('online', triggerFlushAndSweep);
     document.addEventListener('visibilitychange', onVisibilityChange);
-    const syncTimer = window.setInterval(triggerFlush, 20_000);
+    const syncTimer = window.setInterval(triggerFlushAndSweep, 20_000);
 
     return () => {
       active = false;
-      window.removeEventListener('online', triggerFlush);
+      window.removeEventListener('online', triggerFlushAndSweep);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.clearInterval(syncTimer);
       unsubFirestore();
@@ -713,11 +710,11 @@ function FizainScanWorkspace() {
   }, []);
 
   const handleNidSaved = useCallback((_id: string, code: string) => {
-    setNotice(`NID project saved (Ref ${code}) · Synced across devices for 2 hours.`);
+    setNotice(`NID project saved to Cloudflare R2 (Ref ${code}) · Auto-deletes after 1 hour.`);
   }, []);
 
   const handleDocSaved = useCallback((_id: string, code: string) => {
-    setNotice(`Document project saved (Ref ${code}) · Synced across devices for 2 hours.`);
+    setNotice(`Document project saved to Cloudflare R2 (Ref ${code}) · Auto-deletes after 1 hour.`);
   }, []);
 
   return (
@@ -1090,7 +1087,7 @@ function FizainScanWorkspace() {
           </div>
         ) : null}
 
-        {/* Saved 2-Hour Projects (appears after refreshing scans or signing in) */}
+        {/* Saved 1-Hour Projects (backed by Cloudflare R2 & Firebase) */}
         {(user || scans.length > 0) && (scans.length > 0 || !cameraOpen) && (
           <SyncQueuePanel
             uid={activeUid}
