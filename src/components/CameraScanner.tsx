@@ -10,7 +10,7 @@ import {
 import { CornerAdjustModal } from './CornerAdjustModal';
 import {
   computeSharpnessScore,
-  detectDocumentQuad,
+  detectDocumentQuadDetailed,
   evaluatePerspectiveQuad,
   orderQuadPoints,
   quadArea,
@@ -165,7 +165,7 @@ export function CameraScanner({
     const ro = new ResizeObserver(updateSize);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [manualPending]);
 
   useEffect(() => {
     let orientTimer: number | null = null;
@@ -459,14 +459,17 @@ export function CameraScanner({
             }
             const blob = await Promise.race<Blob | null>([
               ic.takePhoto(photoSettings),
-              new Promise<null>((r) => window.setTimeout(() => r(null), 900)),
+              new Promise<null>((r) => window.setTimeout(() => r(null), 500)),
             ]);
             if (blob) {
               const url = await blobToDataUrl(blob);
               const decoded = await loadImageElement(url);
               const dw = decoded.naturalWidth || photoW;
               const dh = decoded.naturalHeight || photoH;
-              if ((dw >= dh) === videoIsLandscape) {
+              if (
+                (dw >= dh) === videoIsLandscape &&
+                Math.abs(dw / Math.max(1, dh) - vW / Math.max(1, vH)) <= 0.08
+              ) {
                 photoW = dw;
                 photoH = dh;
                 capturedUrl = url;
@@ -540,7 +543,7 @@ export function CameraScanner({
         } else {
           const dist = maxCornerMove(cur, target);
           if (dist > 0.0008) {
-            const alpha = dist < 0.015 ? 0.22 : dist < 0.05 ? 0.45 : 0.78;
+            const alpha = dist < 0.015 ? 0.48 : dist < 0.05 ? 0.72 : 0.92;
             const next = lerpQuad(cur, target, alpha);
             smoothQuadRef.current = next;
             setLiveQuad(next);
@@ -573,7 +576,7 @@ export function CameraScanner({
       if (!video || !video.videoWidth || !video.videoHeight) return;
 
       const { sx, sy, sw, sh, cw, ch } = getVisibleSourceRegion(video.videoWidth, video.videoHeight);
-      const maxProbe = 320;
+      const maxProbe = scanMode === 'nid' ? 300 : 260;
       const pw = cw >= ch ? maxProbe : Math.max(160, Math.round((cw / ch) * maxProbe));
       const ph = ch >= cw ? maxProbe : Math.max(160, Math.round((ch / cw) * maxProbe));
       if (probeCanvas.width !== pw || probeCanvas.height !== ph) {
@@ -604,10 +607,24 @@ export function CameraScanner({
 
       const now = Date.now();
       const freshAiStatus =
-        aiStatusRef.current && now - aiStatusRef.current.at < 2000 ? aiStatusRef.current : null;
+        aiStatusRef.current && now - aiStatusRef.current.at < 1800 ? aiStatusRef.current : null;
+      const localResult = detectDocumentQuadDetailed(rgba, pw, ph, scanMode);
+      const localQuad = localResult?.quad ?? null;
+      const localStrong = Boolean(
+        localResult &&
+          (scanMode === 'nid'
+            ? localResult.hasBlackBorder || localResult.score >= 86
+            : localResult.score >= 88)
+      );
 
-      // Clear false desk quads when live vision confirms no document/ID card is visible
-      if (freshAiStatus && !freshAiStatus.isDocument) {
+      // Clear false desk quads when live vision recently confirmed no target is visible
+      if (
+        freshAiStatus &&
+        !freshAiStatus.isDocument &&
+        now - freshAiStatus.at < 650 &&
+        motionMad < 6 &&
+        !localStrong
+      ) {
         targetQuadRef.current = null;
         steadyTicksRef.current = 0;
         prevLockedQuadRef.current = null;
@@ -619,35 +636,48 @@ export function CameraScanner({
         return;
       }
 
-      const localQuad = detectDocumentQuad(rgba, pw, ph, scanMode);
       const freshAi =
-        aiCornersRef.current && now - aiCornersRef.current.at < 1400
+        aiCornersRef.current && now - aiCornersRef.current.at < 750
           ? aiCornersRef.current.quad
           : null;
 
       let detected: QuadPoints | null = null;
       if (localQuad && freshAi) {
         const diverge = maxCornerMove(localQuad, freshAi);
+        const aiTighterSleeve =
+          Boolean(freshAiStatus?.hasPlasticSleeve) &&
+          !localResult?.hasBlackBorder &&
+          quadArea(freshAi) < quadArea(localQuad) * 0.92;
+        if (localResult?.hasBlackBorder) {
+          detected = diverge <= 0.05 ? lerpQuad(localQuad, freshAi, 0.25) : localQuad;
+        } else if (aiTighterSleeve) {
+          detected = freshAi;
+        } else if (diverge <= 0.07) {
+          detected = lerpQuad(localQuad, freshAi, 0.35);
+        } else {
+          detected = localStrong ? localQuad : freshAi;
+        }
+      } else if (localQuad) {
         detected =
-          diverge > 0.05 || freshAiStatus?.hasPlasticSleeve
-            ? freshAi
-            : lerpQuad(localQuad, freshAi, 0.65);
+          freshAiStatus?.hasPlasticSleeve &&
+          !localResult?.hasBlackBorder &&
+          aiCornersRef.current &&
+          now - aiCornersRef.current.at < 1300 &&
+          quadArea(localQuad) > quadArea(aiCornersRef.current.quad) * 1.18
+            ? aiCornersRef.current.quad
+            : localQuad;
       } else if (freshAi) {
         detected = freshAi;
-      } else if (
-        localQuad &&
-        freshAiStatus?.hasPlasticSleeve &&
-        aiCornersRef.current &&
-        quadArea(localQuad) > quadArea(aiCornersRef.current.quad) * 1.18
-      ) {
-        detected = aiCornersRef.current.quad;
-      } else {
-        detected = localQuad;
       }
 
       if (detected) {
         const prevTarget = targetQuadRef.current;
-        if (prevTarget && maxCornerMove(prevTarget, detected) > 0.34 && outlierTicksRef.current < 1) {
+        if (
+          prevTarget &&
+          !localResult?.hasBlackBorder &&
+          maxCornerMove(prevTarget, detected) > 0.34 &&
+          outlierTicksRef.current < 1
+        ) {
           outlierTicksRef.current += 1;
           return;
         }
@@ -655,11 +685,13 @@ export function CameraScanner({
         missedFramesRef.current = 0;
         targetQuadRef.current = detected;
 
-        const persp = evaluatePerspectiveQuad(detected, scanMode);
+        const persp = evaluatePerspectiveQuad(detected, scanMode, pw, ph);
         const sharpness = computeSharpnessScore(rgba, pw, ph, detected);
-        const isFrameClear = sharpness >= 13.5 && motionMad < 30;
-        const aiAngleBad = freshAiStatus ? !freshAiStatus.angleOk : false;
-        const aiPlaceBad = freshAiStatus ? !freshAiStatus.placementOk : false;
+        const minSharp = scanMode === 'nid' ? 10 : 8.5;
+        const isFrameClear = sharpness >= minSharp && motionMad < 26;
+        const aiFreshForGate = freshAiStatus && now - freshAiStatus.at < 850;
+        const aiAngleBad = aiFreshForGate && !localStrong ? !freshAiStatus.angleOk : false;
+        const aiPlaceBad = aiFreshForGate && !localStrong ? !freshAiStatus.placementOk : false;
 
         if (!persp.ok) {
           steadyTicksRef.current = 0;
@@ -684,35 +716,42 @@ export function CameraScanner({
           steadyTicksRef.current = 0;
           prevLockedQuadRef.current = null;
           setAlignState('blurry');
-          setSubtitleText(motionMad >= 30 ? 'Hold steady...' : 'Focusing...');
+          setSubtitleText(motionMad >= 26 ? 'Hold steady...' : 'Focusing...');
           return;
         }
 
-        if (prevLockedQuadRef.current && maxCornerMove(prevLockedQuadRef.current, detected) < 0.015) {
+        const steadyTol = scanMode === 'nid' ? 0.026 : 0.024;
+        if (prevLockedQuadRef.current && maxCornerMove(prevLockedQuadRef.current, detected) < steadyTol) {
           steadyTicksRef.current += 1;
         } else {
           steadyTicksRef.current = 1;
         }
         prevLockedQuadRef.current = detected;
 
-        const usingStrictAi = Boolean(getAuthToken) && geminiStateRef.current !== 'unavailable';
         const aiConfirmed = Boolean(freshAiStatus?.isDocument);
-        const readyToSnap = usingStrictAi
-          ? (aiConfirmed && steadyTicksRef.current >= 3) ||
-            (!freshAiStatus?.hasPlasticSleeve &&
-              Boolean(localQuad) &&
-              steadyTicksRef.current >= 5 &&
-              sharpness >= 14.5)
-          : Boolean(localQuad) && steadyTicksRef.current >= 5 && sharpness >= 14;
+        const localScore = localResult?.score ?? 0;
+        const hasBlackBorder = Boolean(localResult?.hasBlackBorder);
+        let readyToSnap = false;
+        if (scanMode === 'nid') {
+          readyToSnap =
+            (hasBlackBorder && (steadyTicksRef.current >= 2 || (motionMad < 10 && sharpness >= 12))) ||
+            ((aiConfirmed || localScore >= 78) && steadyTicksRef.current >= 2) ||
+            (Boolean(localQuad) && !freshAiStatus?.hasPlasticSleeve && steadyTicksRef.current >= 3);
+        } else {
+          readyToSnap =
+            (localScore >= 88 && motionMad < 8 && sharpness >= 11) ||
+            ((aiConfirmed || localScore >= 74) && steadyTicksRef.current >= 2) ||
+            (Boolean(localQuad) && steadyTicksRef.current >= 3);
+        }
 
         if (autoCapture) {
           if (readyToSnap) {
             setAlignState('locked');
-            setSubtitleText('Capturing...');
+            setSubtitleText(hasBlackBorder ? 'Card detected · Capturing...' : 'Capturing...');
             void captureHighResPhoto(targetQuadRef.current ?? smoothQuadRef.current ?? detected, false);
           } else {
             setAlignState('locked');
-            setSubtitleText('Hold steady...');
+            setSubtitleText(scanMode === 'nid' ? 'Card locked · Hold steady...' : 'Hold steady...');
           }
         } else {
           setAlignState('locked');
@@ -766,8 +805,9 @@ export function CameraScanner({
         }
 
         try {
+          const sentAt = Date.now();
           const { sx, sy, sw, sh, cw, ch } = getVisibleSourceRegion(video.videoWidth, video.videoHeight);
-          const maxVis = 640;
+          const maxVis = 512;
           const vwOut = cw >= ch ? maxVis : Math.max(320, Math.round((cw / ch) * maxVis));
           const vhOut = ch >= cw ? maxVis : Math.max(320, Math.round((ch / cw) * maxVis));
           if (visionCanvas.width !== vwOut || visionCanvas.height !== vhOut) {
@@ -812,7 +852,7 @@ export function CameraScanner({
               placementOk,
               hasPlasticSleeve,
               guidance: (data.guidance || '').trim(),
-              at: Date.now(),
+              at: sentAt,
             };
 
             if (data.objectType) {
@@ -831,7 +871,7 @@ export function CameraScanner({
                 }))
               );
               if (quadArea(quad) >= 0.04) {
-                aiCornersRef.current = { quad, at: Date.now() };
+                aiCornersRef.current = { quad, at: sentAt };
               }
             } else {
               aiCornersRef.current = null;
@@ -846,7 +886,7 @@ export function CameraScanner({
         }
 
         if (!cancelled) {
-          await new Promise((r) => window.setTimeout(r, 260));
+          await new Promise((r) => window.setTimeout(r, 120));
         }
       }
     };

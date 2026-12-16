@@ -508,7 +508,7 @@ function FizainScanWorkspace() {
     try {
       const token = await requestDriveAccessToken();
       if (token) {
-        setNotice('Google Drive connected for OCR & PDF export.');
+        setNotice('Google Drive connected for OCR.');
       }
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Could not connect Google Drive.');

@@ -5,7 +5,6 @@ import {
   CloudUpload,
   Crop,
   Download,
-  HardDrive,
   Loader2,
   LogIn,
   RotateCcw,
@@ -18,6 +17,8 @@ import { CameraScanner, type LiveCaptureMeta } from './CameraScanner';
 import { CornerAdjustModal } from './CornerAdjustModal';
 import {
   compressForCloudSync,
+  DEFAULT_NID_BRIGHTNESS,
+  DEFAULT_NID_CONTRAST,
   detectQuadFromImageUrl,
   loadImageElement,
   processAndEnhanceScan,
@@ -32,7 +33,6 @@ import { notifyScanDevices } from '../lib/webPush';
 import {
   getDriveAccessToken,
   updateScanJobFields,
-  uploadPdfToGoogleDrive,
   upsertProjectJob,
 } from '../lib/firebase';
 import {
@@ -118,8 +118,8 @@ export function NidStudio({
   const [title, setTitle] = useState('National ID Card');
   const [titleEditedManually, setTitleEditedManually] = useState(false);
   const [copies, setCopies] = useState(1);
-  const [contrast, setContrast] = useState(1.1);
-  const [brightness, setBrightness] = useState(0);
+  const [contrast, setContrast] = useState(DEFAULT_NID_CONTRAST);
+  const [brightness, setBrightness] = useState(DEFAULT_NID_BRIGHTNESS);
   const [pageOrientation, setPageOrientation] = useState<'portrait' | 'landscape'>('portrait');
 
   const [front, setFront] = useState<CapturedSide | null>(null);
@@ -186,8 +186,8 @@ export function NidStudio({
           setTitle(d.title || 'National ID Card');
           setTitleEditedManually(Boolean(d.titleEditedManually));
           setCopies(d.copies || 1);
-          setContrast(d.contrast ?? 1.1);
-          setBrightness(d.brightness ?? 0);
+          setContrast(d.contrast ?? DEFAULT_NID_CONTRAST);
+          setBrightness(d.brightness ?? DEFAULT_NID_BRIGHTNESS);
           setPageOrientation(d.pageOrientation === 'landscape' ? 'landscape' : 'portrait');
           setFront(d.front);
           setBack(d.back);
@@ -871,28 +871,6 @@ export function NidStudio({
     }
   };
 
-  const handleSavePdfToDrive = async () => {
-    if (!front || !back) return;
-    setExporting(true);
-    setErrorMessage(null);
-    try {
-      const pdf = await generateNidA4Pdf({
-        title,
-        frontImageData: front.enhanced,
-        backImageData: back.enhanced,
-        colorMode,
-        pickupCode,
-        pageOrientation,
-      });
-      await uploadPdfToGoogleDrive(pdf.blob, pdf.filename);
-      setStatusMessage(`Saved ${pdf.filename} to Google Drive ("Fizain Scan" folder).`);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Failed to save NID PDF to Google Drive.');
-    } finally {
-      setExporting(false);
-    }
-  };
-
   const handleSharePdf = async () => {
     if (!front || !back) return;
     setExporting(true);
@@ -941,6 +919,8 @@ export function NidStudio({
     setActiveCapture('front');
     setTitle('National ID Card');
     setTitleEditedManually(false);
+    setContrast(DEFAULT_NID_CONTRAST);
+    setBrightness(DEFAULT_NID_BRIGHTNESS);
     setPageOrientation('portrait');
     setSavedId(null);
     setPickupCode(makePickupCode());
@@ -1281,7 +1261,7 @@ export function NidStudio({
             <input
               type="range"
               min={0.9}
-              max={1.7}
+              max={1.85}
               step={0.04}
               value={contrast}
               onChange={(e) => {
@@ -1368,16 +1348,6 @@ export function NidStudio({
               <span>Share PDF</span>
             </button>
           </div>
-
-          <button
-            type="button"
-            disabled={!front || !back || exporting}
-            onClick={() => void handleSavePdfToDrive()}
-            className="w-full min-h-[44px] px-4 py-2.5 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <HardDrive className="w-4 h-4" />
-            <span>Save On Drive</span>
-          </button>
         </div>
       </div>
     </div>

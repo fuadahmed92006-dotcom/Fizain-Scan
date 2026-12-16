@@ -1,6 +1,7 @@
 import type { BoundingBox, ColorMode, ScanType } from '../types';
 import {
   detectDocumentQuad,
+  estimatePerspectiveAspectRatio,
   quadPixelSize,
   snapQuadToDocumentEdges,
   warpPerspectiveToCanvas,
@@ -33,6 +34,8 @@ export function loadImageElement(src: string): Promise<HTMLImageElement> {
 
 export const DEFAULT_DOC_CONTRAST = 1.85;
 export const DEFAULT_DOC_BRIGHTNESS = -14;
+export const DEFAULT_NID_CONTRAST = 1.38;
+export const DEFAULT_NID_BRIGHTNESS = 4;
 
 export interface EnhanceOptions {
   quad?: QuadPoints | null;
@@ -96,7 +99,8 @@ function buildRgbPaperBackgroundMap(
   w: number,
   h: number,
   skipMask: Uint8Array | null,
-  ds = 14
+  ds = 14,
+  isNid = false
 ): RgbBackgroundGrid {
   const gw = Math.max(8, Math.ceil(w / ds));
   const gh = Math.max(8, Math.ceil(h / ds));
@@ -135,7 +139,7 @@ function buildRgbPaperBackgroundMap(
           const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
           const sat = maxC - minC;
           const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-          if (sat <= 48 && lum >= 70) {
+          if (sat <= (isNid ? 68 : 48) && lum >= 70) {
             cellCands.push({ lum, r, g, b });
           }
         }
@@ -324,7 +328,8 @@ function buildPhotoRegionMask(
   data: Uint8ClampedArray,
   w: number,
   h: number,
-  bgGrid: RgbBackgroundGrid
+  bgGrid: RgbBackgroundGrid,
+  isNid = false
 ): Float32Array {
   const tile = 24;
   const gw = Math.max(4, Math.ceil(w / tile));
@@ -388,12 +393,16 @@ function buildPhotoRegionMask(
           const lum = 0.299 * r + 0.587 * g + 0.114 * b;
           const sat = Math.max(r, g, b) - Math.min(r, g, b);
           const rel = lum / 255;
-          const isWarmSkin = r > g && g >= b && r - b >= 16 && lum >= 95 && lum <= 238;
+          const isWarmSkin = isNid
+            ? r > g && g >= b && r - b >= 24 && lum >= 70 && lum <= 218
+            : r > g && g >= b && r - b >= 16 && lum >= 95 && lum <= 238;
           const isBright = rel >= 0.85;
 
-          if (isBright && sat < 22) paperCount++;
-          if (sat >= 26 || isWarmSkin) colorCount++;
-          if (rel < 0.82 && lum >= 36 && sat < 22) continuousMidCount++;
+          if (isBright && sat < (isNid ? 36 : 22)) paperCount++;
+          if (isNid ? sat >= 46 || (sat >= 30 && lum < 175) || isWarmSkin : sat >= 26 || isWarmSkin) {
+            colorCount++;
+          }
+          if (rel < 0.82 && lum >= 36 && sat < (isNid ? 30 : 22)) continuousMidCount++;
           if (x > x0 && isBright !== prevBright) strokeTransitions++;
           prevBright = isBright;
           total++;
@@ -406,8 +415,12 @@ function buildPhotoRegionMask(
         const midToneRatio = continuousMidCount / total;
         const transitionRatio = strokeTransitions / total;
         if (
-          paperRatio <= 0.3 &&
-          (colorRatio >= 0.22 || (midToneRatio >= 0.66 && transitionRatio < 0.18))
+          isNid
+            ? paperRatio <= 0.22 &&
+              ((colorRatio >= 0.32 && transitionRatio < 0.22) ||
+                (midToneRatio >= 0.62 && transitionRatio < 0.18))
+            : paperRatio <= 0.3 &&
+              (colorRatio >= 0.22 || (midToneRatio >= 0.66 && transitionRatio < 0.18))
         ) {
           rawPhoto[gy * gw + gx] = 1;
         }
@@ -446,7 +459,7 @@ function buildPhotoRegionMask(
         }
       }
     }
-    if (comp.length >= 4) {
+    if (comp.length >= (isNid ? 7 : 4)) {
       for (const idx of comp) filtered[idx] = 1;
     }
   }
@@ -499,7 +512,7 @@ export async function detectQuadFromImageUrl(
   mode: ScanType = 'document'
 ): Promise<QuadPoints | null> {
   const img = await loadImageElement(sourceDataUrl);
-  const w = 560;
+  const w = 480;
   const h = Math.max(200, Math.round(((img.naturalHeight || 1000) / (img.naturalWidth || 1000)) * w));
   const c = document.createElement('canvas');
   c.width = w;
@@ -521,7 +534,7 @@ export async function refineQuadOnImageUrl(
   mode: ScanType = 'document'
 ): Promise<QuadPoints> {
   const img = await loadImageElement(sourceDataUrl);
-  const w = 560;
+  const w = 440;
   const h = Math.max(200, Math.round(((img.naturalHeight || 1000) / (img.naturalWidth || 1000)) * w));
   const c = document.createElement('canvas');
   c.width = w;
@@ -851,7 +864,7 @@ function stripOuterPlasticRim(
       const thresh = Math.max(138, paperRefLum - 22);
       return (
         lum >= thresh &&
-        chromaDist(r, g, b, paperR, paperG, paperB) <= 14 &&
+        chromaDist(r, g, b, paperR, paperG, paperB) <= (scanType === 'nid' ? 18 : 14) &&
         rgbDist(r, g, b, paperR, paperG, paperB) <= 30
       );
     }
@@ -861,7 +874,7 @@ function stripOuterPlasticRim(
 
   // Preserve thin black printed borders separated from the outer frame (never protect flush dark desks!)
   const isPrintedBlackBorder = (idx: number, x: number, y: number, edgeDist: number): boolean => {
-    if (edgeDist <= 4) return false;
+    if (edgeDist <= (scanType === 'nid' ? 2 : 4)) return false;
     const p = idx * 4;
     const r = data[p];
     const g = data[p + 1];
@@ -869,7 +882,7 @@ function stripOuterPlasticRim(
     if (scanType === 'document' && matchesOutsideBg(r, g, b, x, y)) return false;
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
     const sat = Math.max(r, g, b) - Math.min(r, g, b);
-    if (lum >= (scanType === 'nid' ? 85 : 65) || sat > (scanType === 'nid' ? 32 : 20)) return false;
+    if (lum >= (scanType === 'nid' ? 108 : 65) || sat > (scanType === 'nid' ? 38 : 20)) return false;
 
     const dx = x < w * 0.5 ? 1 : -1;
     const dy = y < h * 0.5 ? 1 : -1;
@@ -911,7 +924,7 @@ function stripOuterPlasticRim(
     const distFromRim = rgbDist(r, g, b, sideRim.r, sideRim.g, sideRim.b);
 
     if (scanType === 'nid') {
-      if (lum < 84 && sat <= 30 && isPrintedBlackBorder(idx, x, y, edgeDist)) return false;
+      if (lum < 105 && sat <= 36 && isPrintedBlackBorder(idx, x, y, edgeDist)) return false;
       if (preIllum && matchesOutsideBg(r, g, b, x, y)) return true;
       if (edgeDist >= 4 && distFromRim >= 34 && (sat >= 36 || lum < 120)) return false;
       if (edgeDist >= 6 && lum < 125 && sat <= 34) return false;
@@ -1199,7 +1212,8 @@ function cropFullyCleanedBorder(
   srcCanvas: HTMLCanvasElement,
   w: number,
   h: number,
-  cleaned: Uint8Array
+  cleaned: Uint8Array,
+  maxFrac = 0.11
 ): {
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
@@ -1208,8 +1222,8 @@ function cropFullyCleanedBorder(
   h: number;
   cleaned: Uint8Array;
 } | null {
-  const maxY = Math.round(h * 0.11);
-  const maxX = Math.round(w * 0.11);
+  const maxY = Math.round(h * maxFrac);
+  const maxX = Math.round(w * maxFrac);
   const rowAllCleaned = (y: number) => {
     let hit = 0;
     let total = 0;
@@ -1399,7 +1413,12 @@ function removeDocumentGlitchBlotches(
  * Detects subtle horizontal text-baseline slant (-5°..+5°) using horizontal projection profile variance.
  * Works identically across any language/script without altering character geometry.
  */
-function detectTextBaselineSkewDegrees(data: Uint8ClampedArray, w: number, h: number): number {
+function detectTextBaselineSkewDegrees(
+  data: Uint8ClampedArray,
+  w: number,
+  h: number,
+  strict = false
+): number {
   const sw = 240;
   const sh = Math.max(120, Math.round((h / Math.max(1, w)) * sw));
   const xPts: number[] = [];
@@ -1460,7 +1479,10 @@ function detectTextBaselineSkewDegrees(data: Uint8ClampedArray, w: number, h: nu
     }
   }
 
-  if (Math.abs(bestAngle) < 0.75 || bestScore <= zeroScore * 1.075) {
+  const minDeg = strict ? 0.9 : 0.75;
+  const maxDeg = strict ? 3.2 : 5.0;
+  const minGain = strict ? 1.16 : 1.075;
+  if (Math.abs(bestAngle) < minDeg || Math.abs(bestAngle) > maxDeg || bestScore <= zeroScore * minGain) {
     return 0;
   }
   return -bestAngle;
@@ -1516,13 +1538,22 @@ export async function processAndEnhanceScan(
       warpQuad = [tr, br, bl, tl];
     }
 
-    // Snap portrait A4 scans to true 200 DPI A4 dimensions (1654x2339) for 0 edge gap & razor-sharp text
-    if (options.scanType === 'document') {
-      const sz = quadPixelSize(warpQuad, srcW, srcH);
-      const natRatio = Math.max(0.42, Math.min(2.4, sz.width / Math.max(1, sz.height)));
-      if (natRatio >= 0.65 && natRatio <= 0.77) {
+    // Preserve true 3D perspective aspect ratio so tilted/sideways shots never narrow text
+    if (options.scanType === 'nid') {
+      const estRatio = estimatePerspectiveAspectRatio(warpQuad, srcW, srcH);
+      const snapped = Math.abs(estRatio - 1.586) <= 0.045 ? 1.586 : estRatio;
+      const nidRatio = Math.max(1.36, Math.min(1.82, snapped));
+      outW = 1600;
+      outH = Math.round(outW / nidRatio);
+    } else if (options.scanType === 'document') {
+      const estRatio = estimatePerspectiveAspectRatio(warpQuad, srcW, srcH);
+      const natRatio = Math.max(0.42, Math.min(2.4, estRatio));
+      if (natRatio >= 0.685 && natRatio <= 0.73) {
         outW = 1654;
         outH = 2339;
+      } else if (natRatio >= 1.37 && natRatio <= 1.46) {
+        outW = 2339;
+        outH = 1654;
       } else if (natRatio >= 1.0) {
         outW = 2339;
         outH = Math.round(outW / natRatio);
@@ -1547,9 +1578,12 @@ export async function processAndEnhanceScan(
       const effW = swapped ? cropH : cropW;
       const effH = swapped ? cropW : cropH;
       const ratio = effW / effH;
-      if (ratio >= 0.65 && ratio <= 0.77) {
+      if (ratio >= 0.685 && ratio <= 0.73) {
         outW = 1654;
         outH = 2339;
+      } else if (ratio >= 1.37 && ratio <= 1.46) {
+        outW = 2339;
+        outH = 1654;
       } else if (ratio >= 1.0) {
         outW = 2339;
         outH = Math.round(outW / ratio);
@@ -1614,8 +1648,14 @@ export async function processAndEnhanceScan(
   );
   ctx.putImageData(imageData, 0, 0);
 
-  if (options.scanType === 'document' && skipMask) {
-    const cropped = cropFullyCleanedBorder(outCanvas, outW, outH, skipMask);
+  if ((options.scanType === 'document' || options.scanType === 'nid') && skipMask) {
+    const cropped = cropFullyCleanedBorder(
+      outCanvas,
+      outW,
+      outH,
+      skipMask,
+      options.scanType === 'nid' ? 0.08 : 0.11
+    );
     if (cropped) {
       outCanvas = cropped.canvas;
       ctx = cropped.ctx;
@@ -1627,9 +1667,9 @@ export async function processAndEnhanceScan(
     }
   }
 
-  // Apply explicit fine rotation, or auto-deskew only when no explicit perspective quad was supplied
+  // Straighten subtle residual text-line tilt uniformly (zero aspect stretch or edge clipping)
   if (options.scanType === 'document') {
-    const autoSkew = options.quad ? 0 : detectTextBaselineSkewDegrees(data, outW, outH);
+    const autoSkew = detectTextBaselineSkewDegrees(data, outW, outH, Boolean(options.quad));
     const extraFine = options.quad ? (options.rotationDegrees ?? 0) : 0;
     const fineDeg = Math.max(-7, Math.min(7, autoSkew + extraFine));
     if (Math.abs(fineDeg) >= 0.75) {
@@ -1638,12 +1678,18 @@ export async function processAndEnhanceScan(
       rotCanvas.height = outH;
       const rCtx = rotCanvas.getContext('2d', { willReadFrequently: true });
       if (rCtx) {
+        const rad = (fineDeg * Math.PI) / 180;
+        const absSin = Math.sin(Math.abs(rad));
+        const cosA = Math.cos(rad);
+        const aspectMax = Math.max(outW / Math.max(1, outH), outH / Math.max(1, outW));
+        const fitScale = 1 / Math.max(1, cosA + absSin * aspectMax);
         rCtx.fillStyle = '#ffffff';
         rCtx.fillRect(0, 0, outW, outH);
         rCtx.imageSmoothingEnabled = true;
         rCtx.imageSmoothingQuality = 'high';
         rCtx.translate(outW / 2, outH / 2);
-        rCtx.rotate((fineDeg * Math.PI) / 180);
+        rCtx.rotate(rad);
+        rCtx.scale(fitScale, fitScale);
         rCtx.drawImage(outCanvas, -outW / 2, -outH / 2, outW, outH);
         ctx.drawImage(rotCanvas, 0, 0);
         imageData = ctx.getImageData(0, 0, outW, outH);
@@ -1653,24 +1699,26 @@ export async function processAndEnhanceScan(
     }
   }
 
-  // Smooth RGB local paper white-balance field (removes warm cast & shadows without halos)
-  const bgGrid = buildRgbPaperBackgroundMap(data, outW, outH, skipMask, 14);
-  const photoMask = buildPhotoRegionMask(data, outW, outH, bgGrid);
-
   const isDoc = options.scanType === 'document';
-  const contrast = options.contrast ?? (isDoc ? DEFAULT_DOC_CONTRAST : 1.1);
-  const brightness = options.brightness ?? (isDoc ? DEFAULT_DOC_BRIGHTNESS : 0);
-  const minBg = isDoc ? 88 : 112;
-  const wbBlend = isDoc ? 0.98 : 0.78;
+  const isNid = options.scanType === 'nid';
+
+  // Smooth RGB local paper white-balance field (removes warm cast, shadows & faint NID tints)
+  const bgGrid = buildRgbPaperBackgroundMap(data, outW, outH, skipMask, 14, isNid);
+  const photoMask = buildPhotoRegionMask(data, outW, outH, bgGrid, isNid);
+
+  const contrast = options.contrast ?? (isDoc ? DEFAULT_DOC_CONTRAST : DEFAULT_NID_CONTRAST);
+  const brightness = options.brightness ?? (isDoc ? DEFAULT_DOC_BRIGHTNESS : DEFAULT_NID_BRIGHTNESS);
+  const minBg = isDoc ? 88 : 104;
+  const wbBlend = isDoc ? 0.98 : 0.94;
   const invWbBlend = 1 - wbBlend;
 
   const baseWhite = isDoc
     ? Math.max(196, Math.min(244, 224 - brightness * 0.55))
-    : Math.max(196, Math.min(248, 228 - brightness * 0.45));
+    : Math.max(192, Math.min(246, 222 - brightness * 0.5));
   const baseBlack = Math.max(-10, Math.min(54, (contrast - 1.0) * 62));
   const gammaBase = Math.max(0.75, Math.min(1.62, Math.pow(contrast, 0.78)));
-  const photoContrast = 1 + (contrast - 1) * 0.22;
-  const photoBright = brightness * 0.22;
+  const photoContrast = 1 + (contrast - 1) * (isNid ? 0.18 : 0.22);
+  const photoBright = brightness * (isNid ? 0.18 : 0.22);
 
   const bgW = bgGrid.gw;
   const bgH = bgGrid.gh;
@@ -1731,15 +1779,31 @@ export async function processAndEnhanceScan(
       const sG = Math.min(255, (oG / bgG) * 255);
       const sB = Math.min(255, (oB / bgB) * 255);
 
-      const nR = sR * wbBlend + oR * invWbBlend;
-      const nG = sG * wbBlend + oG * invWbBlend;
-      const nB = sB * wbBlend + oB * invWbBlend;
+      let nR = sR * wbBlend + oR * invWbBlend;
+      let nG = sG * wbBlend + oG * invWbBlend;
+      let nB = sB * wbBlend + oB * invWbBlend;
 
       const nMax = nR > nG ? (nR > nB ? nR : nB) : nG > nB ? nG : nB;
       const nMin = nR < nG ? (nR < nB ? nR : nB) : nG < nB ? nG : nB;
       const nSat = nMax - nMin;
 
-      const colorProtect = smoothstep(14, 42, nSat);
+      let colorProtect = smoothstep(14, 42, nSat);
+      if (isNid) {
+        // Fade pale pastel NID security tints (high lum & high min channel) so text stays razor sharp
+        // while keeping dark text, red blood group, green emblem, and blue signatures vivid
+        const nLum = 0.299 * nR + 0.587 * nG + 0.114 * nB;
+        const pastelBg =
+          smoothstep(154, 198, nLum) *
+          smoothstep(132, 178, nMin) *
+          (1 - smoothstep(58, 98, nSat));
+        if (pastelBg > 0.001) {
+          const lift = pastelBg * 0.76;
+          nR += (252 - nR) * lift;
+          nG += (252 - nG) * lift;
+          nB += (252 - nB) * lift;
+          colorProtect *= 1 - pastelBg * 0.9;
+        }
+      }
       const effWhite = baseWhite + (248 - baseWhite) * colorProtect * 0.85;
       const effBlack = baseBlack * (1 - colorProtect * 0.65);
       const effGamma = 1 + (gammaBase - 1) * (1 - colorProtect * 0.45);
@@ -1755,7 +1819,8 @@ export async function processAndEnhanceScan(
 
       // Smoothly snap near-white neutral paper to exact #ffffff without graying text anti-aliasing
       const mLum = 0.299 * cR + 0.587 * cG + 0.114 * cB;
-      const whiteSnap = smoothstep(232, 248, mLum) * (1 - colorProtect);
+      const whiteSnap =
+        smoothstep(isNid ? 222 : 232, isNid ? 242 : 248, mLum) * (1 - colorProtect);
       if (whiteSnap > 0) {
         cR += (255 - cR) * whiteSnap;
         cG += (255 - cG) * whiteSnap;
@@ -1786,7 +1851,7 @@ export async function processAndEnhanceScan(
     }
   }
 
-  applySharpen(data, outW, outH, 0.18, photoMask);
+  applySharpen(data, outW, outH, isNid ? 0.24 : 0.18, photoMask);
   const allCleanedMask = stripOuterPlasticRim(
     data,
     outW,

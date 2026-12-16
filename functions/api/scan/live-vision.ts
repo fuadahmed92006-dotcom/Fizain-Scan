@@ -81,7 +81,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
                     ? 'RULES:\n' +
                       '- isDocument=true ONLY if an official opaque ID/NID/smart/voter/driver/resident card is visible. Reject loose A4 paper, desks, keyboards, hands, or empty sleeves.\n' +
                       '- hasPlasticSleeve=true if the card is inside a clear, cloudy, or colored lamination plastic pouch or sleeve with an overhanging rim.\n' +
-                      '- corners: Return the 4 outer corners [TL, TR, BR, BL] (0..1000) of the INNER OPAQUE ID CARD itself, excluding any protruding clear/colored lamination plastic rim, desk, keyboard, or fingers.\n'
+                      '- corners: Return the 4 outer corners [TL, TR, BR, BL] (0..1000) of the INNER OPAQUE WHITE ID CARD itself — follow its crisp thin printed black rectangular border and include the narrow white paper margin just outside that black border (never cut off the black border). Strictly exclude any protruding clear/colored lamination plastic rim, green/colored desk mat, table, keyboard, or fingers.\n'
                     : mode === 'passport'
                       ? 'RULES:\n' +
                         '- isDocument=true ONLY if a clear human head-and-shoulders portrait with unobstructed face/eyes is visible. Reject empty walls, paper documents without a person, or extreme blur.\n' +

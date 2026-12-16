@@ -53,6 +53,92 @@ export function quadPixelSize(
   };
 }
 
+/**
+ * Recovers the true 3D width/height aspect ratio of a flat rectangle from its 4 projected
+ * normalized corners [TL, TR, BR, BL] using pinhole camera projective depth recovery
+ * (Zhang / Whitehouse). Prevents tilted or sideways captures from narrowing text.
+ */
+export function estimatePerspectiveAspectRatio(
+  quad: QuadPoints,
+  srcW: number,
+  srcH: number
+): number {
+  const sz = quadPixelSize(quad, srcW, srcH);
+  const naive = Math.max(0.25, Math.min(4.0, sz.width / Math.max(1, sz.height)));
+  const cx = srcW * 0.5;
+  const cy = srcH * 0.5;
+  const maxDim = Math.max(1, srcW, srcH);
+
+  // m1=TL, m2=TR, m3=BL, m4=BR (3D parallelogram: M1 + M4 = M2 + M3)
+  const m1x = quad[0].x * srcW - cx, m1y = quad[0].y * srcH - cy;
+  const m2x = quad[1].x * srcW - cx, m2y = quad[1].y * srcH - cy;
+  const m3x = quad[3].x * srcW - cx, m3y = quad[3].y * srcH - cy;
+  const m4x = quad[2].x * srcW - cx, m4y = quad[2].y * srcH - cy;
+
+  const det3 = (
+    ax: number, ay: number,
+    bx: number, by: number,
+    px: number, py: number
+  ) => (ay - by) * px + (bx - ax) * py + (ax * by - ay * bx);
+
+  const num2 = det3(m1x, m1y, m4x, m4y, m3x, m3y);
+  const den2 = det3(m2x, m2y, m4x, m4y, m3x, m3y);
+  const num3 = det3(m1x, m1y, m4x, m4y, m2x, m2y);
+  const den3 = det3(m3x, m3y, m4x, m4y, m2x, m2y);
+  if (Math.abs(den2) < 1e-6 || Math.abs(den3) < 1e-6) return naive;
+
+  const k2 = num2 / den2;
+  const k3 = num3 / den3;
+  if (!Number.isFinite(k2) || !Number.isFinite(k3) || k2 <= 0.15 || k3 <= 0.15 || k2 > 6.5 || k3 > 6.5) {
+    return naive;
+  }
+
+  const n2x = k2 * m2x - m1x, n2y = k2 * m2y - m1y, n2z = k2 - 1;
+  const n3x = k3 * m3x - m1x, n3y = k3 * m3y - m1y, n3z = k3 - 1;
+
+  // Typical smartphone wide lens (~26mm eq -> f ≈ 0.9 * maxDim)
+  let f = 0.9 * maxDim;
+  const zz = n2z * n3z;
+  const tiltStrength = Math.min(Math.abs(n2z), Math.abs(n3z));
+  if (tiltStrength > 0.045 && Math.abs(zz) > 1e-4) {
+    const f2 = -(n2x * n3x + n2y * n3y) / zz;
+    if (f2 > 0) {
+      const fEst = Math.max(0.68 * maxDim, Math.min(1.8 * maxDim, Math.sqrt(f2)));
+      const weight = Math.min(1, (tiltStrength - 0.045) / 0.08);
+      f = f + (fEst - f) * weight;
+    }
+  }
+
+  const w3d = Math.hypot(n2x, n2y, f * n2z);
+  const h3d = Math.hypot(n3x, n3y, f * n3z);
+  if (h3d < 1e-5 || !Number.isFinite(w3d) || !Number.isFinite(h3d)) return naive;
+
+  const est = w3d / h3d;
+  return Math.max(naive * 0.72, Math.min(naive * 1.48, est));
+}
+
+function pixelEdgeOutwardNormal(
+  a: Point2D,
+  b: Point2D,
+  cx: number,
+  cy: number,
+  w: number,
+  h: number
+): { nx: number; ny: number } {
+  const edx = (b.x - a.x) * w;
+  const edy = (b.y - a.y) * h;
+  let nx = -edy;
+  let ny = edx;
+  const midX = (a.x + b.x) * 0.5;
+  const midY = (a.y + b.y) * 0.5;
+  if (nx * ((midX - cx) * w) + ny * ((midY - cy) * h) < 0) {
+    nx = -nx;
+    ny = -ny;
+  }
+  const len = Math.hypot(nx, ny) || 1;
+  return { nx: nx / len, ny: ny / len };
+}
+
 function isConvexQuad(q: QuadPoints): boolean {
   let sign = 0;
   for (let i = 0; i < 4; i++) {
@@ -68,21 +154,22 @@ function isConvexQuad(q: QuadPoints): boolean {
   return true;
 }
 
-function hasValidCornerAngles(q: QuadPoints): boolean {
+function hasValidCornerAngles(q: QuadPoints, w = 1, h = 1): boolean {
+  const minDim = Math.max(1e-4, Math.min(w, h));
   for (let i = 0; i < 4; i++) {
     const prev = q[(i + 3) % 4];
     const curr = q[i];
     const next = q[(i + 1) % 4];
-    const v1x = prev.x - curr.x;
-    const v1y = prev.y - curr.y;
-    const v2x = next.x - curr.x;
-    const v2y = next.y - curr.y;
+    const v1x = (prev.x - curr.x) * w;
+    const v1y = (prev.y - curr.y) * h;
+    const v2x = (next.x - curr.x) * w;
+    const v2y = (next.y - curr.y) * h;
     const len1 = Math.hypot(v1x, v1y);
     const len2 = Math.hypot(v2x, v2y);
-    if (len1 < 0.06 || len2 < 0.06) return false;
+    if (len1 / minDim < 0.055 || len2 / minDim < 0.055) return false;
     const cosAngle = (v1x * v2x + v1y * v2y) / (len1 * len2);
-    // Roughly 40° .. 140°
-    if (Math.abs(cosAngle) > 0.77) return false;
+    // Roughly 38° .. 142°
+    if (Math.abs(cosAngle) > 0.79) return false;
   }
   return true;
 }
@@ -278,11 +365,7 @@ function snapQuadToPeakEdges(
   for (let e = 0; e < 4; e++) {
     const a = quad[e];
     const b = quad[(e + 1) % 4];
-    const mx = (a.x + b.x) * 0.5 - cx;
-    const my = (a.y + b.y) * 0.5 - cy;
-    const mLen = Math.hypot(mx, my) || 1;
-    const nx = mx / mLen;
-    const ny = my / mLen;
+    const { nx, ny } = pixelEdgeOutwardNormal(a, b, cx, cy, w, h);
 
     const snappedPts: Array<{ x: number; y: number }> = [];
     const samples = 24;
@@ -335,9 +418,9 @@ function snapQuadToPeakEdges(
       if (
         withinBounds &&
         isConvexQuad(snapped) &&
-        hasValidCornerAngles(snapped) &&
-        quadArea(snapped) >= 0.05 &&
-        quadArea(snapped) <= 0.94
+        hasValidCornerAngles(snapped, w, h) &&
+        quadArea(snapped) >= 0.04 &&
+        quadArea(snapped) <= 0.96
       ) {
         return snapped;
       }
@@ -520,50 +603,60 @@ function extractQuadsFromBinaryMask(
           for (let e = 0; e < 4; e++) {
             const a = refined[e];
             const b = refined[(e + 1) % 4];
-            const mx = (a.x + b.x) * 0.5 - cx;
-            const my = (a.y + b.y) * 0.5 - cy;
-            const mLen = Math.hypot(mx, my) || 1;
-            const nx = mx / mLen;
-            const ny = my / mLen;
+            const { nx, ny } = pixelEdgeOutwardNormal(a, b, cx, cy, w, h);
 
             let framedLineHits = 0;
-            const samples = 12;
+            const samples = 14;
+            const darkMax = mode === 'nid' ? 150 : 74;
+            const satMax = mode === 'nid' ? 42 : 28;
+            let bestOutPx = 3;
             for (let s = 1; s <= samples; s++) {
               const t = s / (samples + 1);
-              const px = Math.round((a.x + (b.x - a.x) * t + nx * 0.012) * (w - 1));
-              const py = Math.round((a.y + (b.y - a.y) * t + ny * 0.012) * (h - 1));
-              const bx = Math.round((a.x + (b.x - a.x) * t + nx * 0.024) * (w - 1));
-              const by = Math.round((a.y + (b.y - a.y) * t + ny * 0.024) * (h - 1));
-              if (px >= 0 && px < w && py >= 0 && py < h && bx >= 0 && bx < w && by >= 0 && by < h) {
+              const bx0 = (a.x + (b.x - a.x) * t) * (w - 1);
+              const by0 = (a.y + (b.y - a.y) * t) * (h - 1);
+              let hitBorder = false;
+              for (let step = 1; step <= (mode === 'nid' ? 5 : 4); step++) {
+                const px = Math.round(bx0 + nx * step);
+                const py = Math.round(by0 + ny * step);
+                if (px < 0 || px >= w || py < 0 || py >= h) break;
                 const idx = (py * w + px) * 4;
-                const r = rgba[idx];
-                const g = rgba[idx + 1];
-                const bl = rgba[idx + 2];
+                const r = rgba[idx], g = rgba[idx + 1], bl = rgba[idx + 2];
                 const lum = 0.299 * r + 0.587 * g + 0.114 * bl;
                 const sat = Math.max(r, g, bl) - Math.min(r, g, bl);
-
-                const bIdx = (by * w + bx) * 4;
-                const br = rgba[bIdx];
-                const bg = rgba[bIdx + 1];
-                const bb = rgba[bIdx + 2];
-                const bLum = 0.299 * br + 0.587 * bg + 0.114 * bb;
-                const bSat = Math.max(br, bg, bb) - Math.min(br, bg, bb);
-
-                if (lum < 72 && sat < 28 && bLum >= 124 && bSat <= 28) {
-                  framedLineHits++;
+                if (lum < darkMax && sat <= satMax) {
+                  const ox = Math.round(bx0 + nx * (step + 3));
+                  const oy = Math.round(by0 + ny * (step + 3));
+                  if (mode === 'nid') {
+                    hitBorder = true;
+                    if (step + 2 > bestOutPx) bestOutPx = Math.min(7, step + 2);
+                    break;
+                  }
+                  if (ox >= 0 && ox < w && oy >= 0 && oy < h) {
+                    const bIdx = (oy * w + ox) * 4;
+                    const br = rgba[bIdx], bg = rgba[bIdx + 1], bb = rgba[bIdx + 2];
+                    const bLum = 0.299 * br + 0.587 * bg + 0.114 * bb;
+                    const bSat = Math.max(br, bg, bb) - Math.min(br, bg, bb);
+                    if (bLum >= 122 && bSat <= 30) {
+                      hitBorder = true;
+                      bestOutPx = Math.max(bestOutPx, step + 2);
+                      break;
+                    }
+                  }
                 }
               }
+              if (hitBorder) framedLineHits++;
             }
             if (framedLineHits >= 6) {
-              const nudge = 0.014;
-              refined[e] = clampPt({ x: a.x + nx * nudge, y: a.y + ny * nudge });
-              refined[(e + 1) % 4] = clampPt({ x: b.x + nx * nudge, y: b.y + ny * nudge });
+              const dxN = (nx * bestOutPx) / Math.max(1, w - 1);
+              const dyN = (ny * bestOutPx) / Math.max(1, h - 1);
+              refined[e] = clampPt({ x: a.x + dxN, y: a.y + dyN });
+              refined[(e + 1) % 4] = clampPt({ x: b.x + dxN, y: b.y + dyN });
             }
           }
         }
 
         const area = quadArea(refined);
-        if (isConvexQuad(refined) && hasValidCornerAngles(refined) && area >= 0.05 && area <= 0.94) {
+        if (isConvexQuad(refined) && hasValidCornerAngles(refined, w, h) && area >= 0.04 && area <= 0.96) {
           finalQuad = gradVec ? snapQuadToPeakEdges(refined, gradVec, w, h) : refined;
         }
       }
@@ -571,7 +664,7 @@ function extractQuadsFromBinaryMask(
 
     if (!finalQuad) {
       const initArea = quadArea(initialQuad);
-      if (hasValidCornerAngles(initialQuad) && initArea >= 0.05 && initArea <= 0.94) {
+      if (hasValidCornerAngles(initialQuad, w, h) && initArea >= 0.04 && initArea <= 0.96) {
         finalQuad = gradVec ? snapQuadToPeakEdges(initialQuad, gradVec, w, h) : initialQuad;
       }
     }
@@ -589,6 +682,11 @@ function extractQuadsFromBinaryMask(
   return results;
 }
 
+interface QuadScoreResult {
+  score: number;
+  hasBlackBorder: boolean;
+}
+
 function scoreQuadCandidate(
   candidate: MaskCandidate,
   gradVec: Uint8Array,
@@ -596,11 +694,12 @@ function scoreQuadCandidate(
   sG: Uint8Array,
   sB: Uint8Array,
   sLum: Uint8Array,
+  lumRaw: Uint8Array,
   chromaArr: Uint8Array,
   w: number,
   h: number,
   mode: 'nid' | 'document'
-): number {
+): QuadScoreResult {
   const { quad, rectFill } = candidate;
   const area = quadArea(quad);
   const cx = (quad[0].x + quad[1].x + quad[2].x + quad[3].x) * 0.25;
@@ -618,21 +717,21 @@ function scoreQuadCandidate(
   let outsideLumSum = 0;
   let outsideWhiteHits = 0;
   let ioSamples = 0;
+  let blackBorderSides = 0;
+  let blackBorderHitsTotal = 0;
 
   const isDoc = mode === 'document';
-  const paperMaxChroma = isDoc ? 46 : 28;
-  const paperMinLum = isDoc ? 104 : 120;
+  const paperMaxChroma = isDoc ? 46 : 32;
+  const paperMinLum = isDoc ? 104 : 114;
+  const peakMin = isDoc ? 11 : 12;
 
   for (let e = 0; e < 4; e++) {
     const a = quad[e];
     const b = quad[(e + 1) % 4];
-    const mx = (a.x + b.x) * 0.5 - cx;
-    const my = (a.y + b.y) * 0.5 - cy;
-    const mLen = Math.hypot(mx, my) || 1;
-    const nx = mx / mLen;
-    const ny = my / mLen;
+    const { nx, ny } = pixelEdgeOutwardNormal(a, b, cx, cy, w, h);
 
     let edgeHits = 0;
+    let sideBlackHits = 0;
     const samples = 18;
     for (let s = 2; s < samples - 1; s++) {
       const t = s / samples;
@@ -648,13 +747,43 @@ function scoreQuadCandidate(
           if (g > localPeak) localPeak = g;
         }
       }
-      if (localPeak >= 13) {
+      if (localPeak >= peakMin) {
         edgeHits++;
         supportedSamples++;
       }
       totalEdgeSamples++;
 
-      // Sample 5px inside vs 6px outside each edge to distinguish physical paper edges from text blocks/photos inside paper
+      // For NID cards, detect a thin continuous printed black border -2..10px around the white card edge
+      let hitBlackBorderHere = false;
+      if (!isDoc) {
+        for (let d = -2; d <= 10; d++) {
+          const bx = Math.round(sx * (w - 1) - nx * d);
+          const by = Math.round(sy * (h - 1) - ny * d);
+          if (bx < 1 || bx >= w - 1 || by < 1 || by >= h - 1) continue;
+          const bi = by * w + bx;
+          if (lumRaw[bi] <= 156 && chromaArr[bi] <= 44) {
+            let bestIn = 0;
+            for (const step of [2, 3]) {
+              const jx = Math.round(sx * (w - 1) - nx * (d + step));
+              const jy = Math.round(sy * (h - 1) - ny * (d + step));
+              if (jx >= 0 && jx < w && jy >= 0 && jy < h) {
+                const ji = jy * w + jx;
+                if (chromaArr[ji] <= 38 && sG[ji] - Math.max(sR[ji], sB[ji]) < 12 && lumRaw[ji] > bestIn) {
+                  bestIn = lumRaw[ji];
+                }
+              }
+            }
+            if (bestIn >= 126 && bestIn - lumRaw[bi] >= 26) {
+              hitBlackBorderHere = true;
+              sideBlackHits++;
+              blackBorderHitsTotal++;
+              break;
+            }
+          }
+        }
+      }
+
+      // Sample inside vs outside each edge to distinguish physical paper edges from text blocks/photos inside paper
       const ix = Math.round(sx * (w - 1) - nx * (isDoc ? 5 : 4));
       const iy = Math.round(sy * (h - 1) - ny * (isDoc ? 5 : 4));
       const ix2 = Math.round(sx * (w - 1) - nx * 8);
@@ -676,32 +805,39 @@ function scoreQuadCandidate(
         }
         ioSamples++;
 
+        const isGreenTint = (idx: number) =>
+          !isDoc && sG[idx] - Math.max(sR[idx], sB[idx]) >= 10;
+
         rimSamples++;
-        if (chromaArr[ii] <= paperMaxChroma && sLum[ii] >= paperMinLum) {
+        if (
+          (chromaArr[ii] <= paperMaxChroma && sLum[ii] >= paperMinLum && !isGreenTint(ii)) ||
+          (hitBlackBorderHere && lumRaw[ii] <= 156 && chromaArr[ii] <= 44)
+        ) {
           rimNeutralWhite++;
-        } else if (chromaArr[ii] >= 22 && sLum[ii] >= 55) {
+        } else if ((chromaArr[ii] >= 22 && sLum[ii] >= 55) || isGreenTint(ii)) {
           rimTintedPlastic++;
         }
 
         if (ix2 >= 0 && ix2 < w && iy2 >= 0 && iy2 < h) {
           const ii2 = iy2 * w + ix2;
           rimSamples++;
-          if (chromaArr[ii2] <= paperMaxChroma && sLum[ii2] >= paperMinLum) {
+          if (chromaArr[ii2] <= paperMaxChroma && sLum[ii2] >= paperMinLum && !isGreenTint(ii2)) {
             rimNeutralWhite++;
-          } else if (chromaArr[ii2] >= 22 && sLum[ii2] >= 55) {
+          } else if ((chromaArr[ii2] >= 22 && sLum[ii2] >= 55) || isGreenTint(ii2)) {
             rimTintedPlastic++;
           }
         }
       }
     }
-    if (edgeHits >= 4) sideSupports++;
+    if (edgeHits >= 4 || (!isDoc && sideBlackHits >= 5)) sideSupports++;
+    if (!isDoc && sideBlackHits >= 6) blackBorderSides++;
   }
 
   // Strictly require all 4 edges & corners to have real physical boundary support
-  if (sideSupports < 4) return -1;
+  if (sideSupports < 4) return { score: -1, hasBlackBorder: false };
   const edgeSupportRatio = supportedSamples / Math.max(1, totalEdgeSamples);
   const minScoreRectFill = isDoc ? 0.6 : 0.7;
-  if (rectFill < minScoreRectFill) return -1;
+  if (rectFill < minScoreRectFill) return { score: -1, hasBlackBorder: false };
 
   const insideMeanLum = ioSamples > 0 ? insideLumSum / ioSamples : 128;
   const outsideMeanLum = ioSamples > 0 ? outsideLumSum / ioSamples : 128;
@@ -711,10 +847,12 @@ function scoreQuadCandidate(
 
   // Reject darker regions surrounded by bright white paper (text blocks, paragraphs, tables, embedded photos)
   if (isDoc && outsideWhiteRatio >= 0.45) {
-    if (insideMeanLum < outsideMeanLum - 12 && rimWhiteRatio < 0.78) return -1;
-    if (insideMeanLum < outsideMeanLum - 24) return -1;
+    if (insideMeanLum < outsideMeanLum - 12 && rimWhiteRatio < 0.78) return { score: -1, hasBlackBorder: false };
+    if (insideMeanLum < outsideMeanLum - 24) return { score: -1, hasBlackBorder: false };
     // White-on-white seams require strong continuous edges and high rectangularity
-    if (outsideWhiteRatio >= 0.55 && (edgeSupportRatio < 0.62 || rectFill < 0.72)) return -1;
+    if (outsideWhiteRatio >= 0.55 && (edgeSupportRatio < 0.62 || rectFill < 0.72)) {
+      return { score: -1, hasBlackBorder: false };
+    }
   }
 
   // Sample interior 11x11 bilinear grid inside candidate quad
@@ -761,45 +899,60 @@ function scoreQuadCandidate(
 
   if (isDoc) {
     // Reject printed boxes/photos surrounded by brighter white margins
-    if (outsideWhiteRatio >= 0.45 && interiorMeanLum < outsideMeanLum - 18) return -1;
+    if (outsideWhiteRatio >= 0.45 && interiorMeanLum < outsideMeanLum - 18) {
+      return { score: -1, hasBlackBorder: false };
+    }
     // Allow warm-lit, sparse, or illustrated paper sheets without requiring dense text
     if (whiteRatio < 0.22 && !(insideMeanLum >= outsideMeanLum + 18 && rimWhiteRatio >= 0.35)) {
-      return -1;
+      return { score: -1, hasBlackBorder: false };
     }
-    if (tintedRatio > 0.62 && whiteRatio < 0.28 && insideMeanLum < outsideMeanLum + 14) return -1;
+    if (tintedRatio > 0.62 && whiteRatio < 0.28 && insideMeanLum < outsideMeanLum + 14) {
+      return { score: -1, hasBlackBorder: false };
+    }
     // Relax colored-rim check for documents so colored headers/banners are never discarded
     if (rimPlasticRatio >= 0.62 && rimWhiteRatio < 0.22 && insideMeanLum < outsideMeanLum + 10) {
-      return -1;
+      return { score: -1, hasBlackBorder: false };
     }
   } else {
-    if (whiteRatio < 0.24 && textInkRatio < 0.06) return -1;
-    if (tintedRatio > 0.52 && textInkRatio < 0.06 && whiteRatio < 0.32) return -1;
-    // Strictly reject outer lamination sleeves / colored plastic borders on NID cards
-    if (rimPlasticRatio >= 0.24 && rimWhiteRatio < 0.5) return -1;
+    if (whiteRatio < 0.22 && textInkRatio < 0.06) return { score: -1, hasBlackBorder: false };
+    if (tintedRatio > 0.52 && textInkRatio < 0.06 && whiteRatio < 0.3) {
+      return { score: -1, hasBlackBorder: false };
+    }
+    // Strictly reject outer lamination sleeves / green mats / colored plastic borders on NID cards
+    if (rimPlasticRatio >= 0.22 && rimWhiteRatio < 0.52 && blackBorderSides < 3) {
+      return { score: -1, hasBlackBorder: false };
+    }
   }
 
   const edgeSupportScore = edgeSupportRatio * 46;
   const contrastScore = (contrastJumps / Math.max(1, totalEdgeSamples)) * 16;
   const rectScore = Math.min(1, rectFill / 0.88) * 14;
-  const whitePaperScore = Math.min(1, whiteRatio / 0.58) * (isDoc ? 18 : 22);
+  const whitePaperScore = Math.min(1, whiteRatio / 0.58) * (isDoc ? 20 : 24);
+  const hasBlackBorder =
+    !isDoc &&
+    blackBorderSides >= 3 &&
+    blackBorderHitsTotal >= 22 &&
+    rimPlasticRatio < 0.28 &&
+    whiteRatio >= 0.24;
 
   let surfaceBonus = 0;
   let cleanRimBonus = 0;
   if (isDoc) {
     // Favor the full outer paper sheet (larger area, brighter than surrounding desk) over inner text boxes
     const areaScore = Math.min(1, area / 0.62) * 28;
-    const brighterBonus = Math.max(-20, Math.min(18, (insideMeanLum - outsideMeanLum) * 0.4));
+    const brighterBonus = Math.max(-20, Math.min(18, (insideMeanLum - outsideMeanLum) * 0.42));
     const innerBoxPenalty = outsideWhiteRatio >= 0.55 ? -16 : 0;
     surfaceBonus = areaScore + brighterBonus + innerBoxPenalty;
-    cleanRimBonus = rimWhiteRatio >= 0.52 ? 10 : 0;
+    cleanRimBonus = rimWhiteRatio >= 0.52 ? 12 : 0;
   } else {
     const textInkScore = Math.min(1, textInkRatio / 0.14) * 16;
-    surfaceBonus = textInkScore;
+    const borderBonus = hasBlackBorder ? (blackBorderSides === 4 ? 38 : 22) : 0;
+    surfaceBonus = textInkScore + borderBonus;
     cleanRimBonus =
-      rimWhiteRatio >= 0.58 && rimPlasticRatio <= 0.12 && textInkRatio >= 0.03
-        ? 14
+      rimWhiteRatio >= 0.54 && rimPlasticRatio <= 0.14 && (textInkRatio >= 0.03 || hasBlackBorder)
+        ? 16
         : rimPlasticRatio >= 0.14
-          ? -Math.min(55, rimPlasticRatio * 85)
+          ? -Math.min(60, rimPlasticRatio * 95)
           : 0;
   }
 
@@ -823,16 +976,18 @@ function scoreQuadCandidate(
 
   const giantPenalty = area > 0.94 ? -12 : 0;
 
-  return (
-    edgeSupportScore +
-    contrastScore +
-    rectScore +
-    whitePaperScore +
-    surfaceBonus +
-    cleanRimBonus +
-    aspectScore +
-    giantPenalty
-  );
+  return {
+    score:
+      edgeSupportScore +
+      contrastScore +
+      rectScore +
+      whitePaperScore +
+      surfaceBonus +
+      cleanRimBonus +
+      aspectScore +
+      giantPenalty,
+    hasBlackBorder,
+  };
 }
 
 export interface PerspectiveAssessment {
@@ -848,21 +1003,26 @@ export interface PerspectiveAssessment {
  */
 export function evaluatePerspectiveQuad(
   quad: QuadPoints,
-  mode: 'nid' | 'document' = 'document'
+  mode: 'nid' | 'document' = 'document',
+  frameW = 1,
+  frameH = 1
 ): PerspectiveAssessment {
   const area = quadArea(quad);
-  const minArea = mode === 'nid' ? 0.05 : 0.09;
-  const sizeOk = area >= minArea && area <= 0.96;
+  const minArea = mode === 'nid' ? 0.04 : 0.075;
+  const sizeOk = area >= minArea && area <= 0.97;
 
   const placementOk = quad.every(
-    (p) => p.x >= 0.012 && p.x <= 0.988 && p.y >= 0.012 && p.y <= 0.988
+    (p) => p.x >= 0.006 && p.x <= 0.994 && p.y >= 0.006 && p.y <= 0.994
   );
 
-  // Measure side lengths and corner cosines for camera-angle flatness
-  const topW = Math.hypot(quad[1].x - quad[0].x, quad[1].y - quad[0].y);
-  const botW = Math.hypot(quad[2].x - quad[3].x, quad[2].y - quad[3].y);
-  const leftH = Math.hypot(quad[3].x - quad[0].x, quad[3].y - quad[0].y);
-  const rightH = Math.hypot(quad[2].x - quad[1].x, quad[2].y - quad[1].y);
+  // Measure side lengths and corner cosines in true frame pixel aspect ratio
+  const fw = Math.max(1e-4, frameW);
+  const fh = Math.max(1e-4, frameH);
+  const minDim = Math.min(fw, fh);
+  const topW = Math.hypot((quad[1].x - quad[0].x) * fw, (quad[1].y - quad[0].y) * fh);
+  const botW = Math.hypot((quad[2].x - quad[3].x) * fw, (quad[2].y - quad[3].y) * fh);
+  const leftH = Math.hypot((quad[3].x - quad[0].x) * fw, (quad[3].y - quad[0].y) * fh);
+  const rightH = Math.hypot((quad[2].x - quad[1].x) * fw, (quad[2].y - quad[1].y) * fh);
 
   const widthSym = Math.min(topW, botW) / Math.max(1e-4, Math.max(topW, botW));
   const heightSym = Math.min(leftH, rightH) / Math.max(1e-4, Math.max(leftH, rightH));
@@ -872,13 +1032,13 @@ export function evaluatePerspectiveQuad(
     const prev = quad[(i + 3) % 4];
     const curr = quad[i];
     const next = quad[(i + 1) % 4];
-    const v1x = prev.x - curr.x;
-    const v1y = prev.y - curr.y;
-    const v2x = next.x - curr.x;
-    const v2y = next.y - curr.y;
+    const v1x = (prev.x - curr.x) * fw;
+    const v1y = (prev.y - curr.y) * fh;
+    const v2x = (next.x - curr.x) * fw;
+    const v2y = (next.y - curr.y) * fh;
     const len1 = Math.hypot(v1x, v1y);
     const len2 = Math.hypot(v2x, v2y);
-    if (len1 < 0.04 || len2 < 0.04) {
+    if (len1 / minDim < 0.04 || len2 / minDim < 0.04) {
       maxCos = 1;
       break;
     }
@@ -886,8 +1046,8 @@ export function evaluatePerspectiveQuad(
     if (c > maxCos) maxCos = c;
   }
 
-  const maxAllowedCos = mode === 'nid' ? 0.46 : 0.56;
-  const minSym = mode === 'nid' ? 0.62 : 0.48;
+  const maxAllowedCos = mode === 'nid' ? 0.52 : 0.6;
+  const minSym = mode === 'nid' ? 0.58 : 0.46;
   const angleOk = maxCos <= maxAllowedCos && widthSym >= minSym && heightSym >= minSym;
 
   if (!placementOk) {
@@ -933,12 +1093,299 @@ function medianOf(values: number[]): number {
   return values[values.length >> 1];
 }
 
+export interface DetectedQuadResult {
+  quad: QuadPoints;
+  score: number;
+  hasBlackBorder: boolean;
+}
+
+function expandNidQuadToWhiteMargin(
+  quad: QuadPoints,
+  sR: Uint8Array,
+  sG: Uint8Array,
+  sB: Uint8Array,
+  sLum: Uint8Array,
+  chromaArr: Uint8Array,
+  w: number,
+  h: number
+): QuadPoints {
+  const clampPt = (pt: Point2D): Point2D => ({
+    x: Math.max(0.008, Math.min(0.992, pt.x)),
+    y: Math.max(0.008, Math.min(0.992, pt.y)),
+  });
+  const cx = (quad[0].x + quad[1].x + quad[2].x + quad[3].x) * 0.25;
+  const cy = (quad[0].y + quad[1].y + quad[2].y + quad[3].y) * 0.25;
+  const lines: Array<{ a: number; b: number; c: number } | null> = [];
+  const maxOut = Math.max(6, Math.min(14, Math.round(Math.min(w, h) * 0.04)));
+
+  for (let e = 0; e < 4; e++) {
+    const a = quad[e];
+    const b = quad[(e + 1) % 4];
+    const { nx, ny } = pixelEdgeOutwardNormal(a, b, cx, cy, w, h);
+    const shifts: number[] = [];
+    const samples = 16;
+    for (let s = 1; s <= samples; s++) {
+      const t = 0.08 + (0.84 * (s - 1)) / (samples - 1);
+      const bx0 = (a.x + (b.x - a.x) * t) * (w - 1);
+      const by0 = (a.y + (b.y - a.y) * t) * (h - 1);
+      let whiteReach = 2;
+      for (let d = 1; d <= maxOut; d++) {
+        const px = Math.round(bx0 + nx * d);
+        const py = Math.round(by0 + ny * d);
+        if (px < 1 || px >= w - 1 || py < 1 || py >= h - 1) break;
+        const idx = py * w + px;
+        const greenTint = sG[idx] - Math.max(sR[idx], sB[idx]) >= 10;
+        const isNeutralWhite = sLum[idx] >= 118 && chromaArr[idx] <= 32 && !greenTint;
+        if (isNeutralWhite) {
+          whiteReach = d;
+        } else if (d >= 3) {
+          break;
+        }
+      }
+      shifts.push(whiteReach);
+    }
+    const shift = Math.max(1.5, Math.min(maxOut - 1, medianOf(shifts)));
+    const dxN = (nx * shift) / Math.max(1, w - 1);
+    const dyN = (ny * shift) / Math.max(1, h - 1);
+    lines.push(lineFromTwoPoints({ x: a.x + dxN, y: a.y + dyN }, { x: b.x + dxN, y: b.y + dyN }));
+  }
+
+  if (lines[0] && lines[1] && lines[2] && lines[3]) {
+    const cTL = intersectLines(lines[3], lines[0]);
+    const cTR = intersectLines(lines[0], lines[1]);
+    const cBR = intersectLines(lines[1], lines[2]);
+    const cBL = intersectLines(lines[2], lines[3]);
+    if (cTL && cTR && cBR && cBL) {
+      const expanded: QuadPoints = [clampPt(cTL), clampPt(cTR), clampPt(cBR), clampPt(cBL)];
+      if (isConvexQuad(expanded) && hasValidCornerAngles(expanded, w, h) && quadArea(expanded) <= 0.96) {
+        return expanded;
+      }
+    }
+  }
+  return quad;
+}
+
+function tightenNidQuadAroundBlackBorder(
+  quad: QuadPoints,
+  rgba: Uint8ClampedArray,
+  lumRaw: Uint8Array,
+  w: number,
+  h: number
+): QuadPoints {
+  const clampPt = (pt: Point2D): Point2D => ({
+    x: Math.max(0.008, Math.min(0.992, pt.x)),
+    y: Math.max(0.008, Math.min(0.992, pt.y)),
+  });
+  const cx = (quad[0].x + quad[1].x + quad[2].x + quad[3].x) * 0.25;
+  const cy = (quad[0].y + quad[1].y + quad[2].y + quad[3].y) * 0.25;
+  const edgeLines: Array<{ a: number; b: number; c: number } | null> = [];
+  let borderSides = 0;
+  const sxScale = Math.max(1, w - 1);
+  const syScale = Math.max(1, h - 1);
+
+  const rawSatAndGreen = (idx: number) => {
+    const p4 = idx * 4;
+    const r = rgba[p4];
+    const g = rgba[p4 + 1];
+    const b = rgba[p4 + 2];
+    return {
+      sat: Math.max(r, g, b) - Math.min(r, g, b),
+      green: g - Math.max(r, b),
+    };
+  };
+
+  for (let e = 0; e < 4; e++) {
+    const a = quad[e];
+    const b = quad[(e + 1) % 4];
+    const oppA = quad[(e + 2) % 4];
+    const oppB = quad[(e + 3) % 4];
+    const spanPx = Math.hypot(
+      ((oppA.x + oppB.x) * 0.5 - (a.x + b.x) * 0.5) * w,
+      ((oppA.y + oppB.y) * 0.5 - (a.y + b.y) * 0.5) * h
+    );
+    const startD = -Math.max(5, Math.min(12, Math.round(spanPx * 0.08)));
+    const maxScan = Math.max(12, Math.min(36, Math.round(spanPx * 0.18)));
+    const maxOutMargin = Math.max(3, Math.min(12, Math.round(spanPx * 0.04)));
+    const { nx, ny } = pixelEdgeOutwardNormal(a, b, cx, cy, w, h);
+
+    // Collect outermost thin printed black-border pixels along each perpendicular ray (in pixel space)
+    const hits: Array<{ px: number; py: number; d: number; s: number }> = [];
+    const samples = 28;
+    for (let s = 0; s < samples; s++) {
+      const t = 0.07 + (0.86 * s) / (samples - 1);
+      const bx0 = (a.x + (b.x - a.x) * t) * sxScale;
+      const by0 = (a.y + (b.y - a.y) * t) * syScale;
+
+      for (let d = startD; d <= maxScan; d++) {
+        const px = Math.round(bx0 - nx * d);
+        const py = Math.round(by0 - ny * d);
+        if (px < 1 || px >= w - 1 || py < 1 || py >= h - 1) continue;
+        const idx = py * w + px;
+        let lr = lumRaw[idx];
+        if (lr > 158) continue;
+        const sg = rawSatAndGreen(idx);
+        if (sg.sat > 44 || sg.green >= 14) continue;
+
+        // Center on the darkest pixel if the anti-aliased line spans 2 pixels
+        let bestD = d;
+        const nxPx = Math.round(bx0 - nx * (d + 1));
+        const nxPy = Math.round(by0 - ny * (d + 1));
+        if (nxPx >= 1 && nxPx < w - 1 && nxPy >= 1 && nxPy < h - 1) {
+          const nIdx = nxPy * w + nxPx;
+          if (lumRaw[nIdx] < lr - 4) {
+            const nSg = rawSatAndGreen(nIdx);
+            if (nSg.sat <= 44 && nSg.green < 14) {
+              bestD = d + 1;
+              lr = lumRaw[nIdx];
+            }
+          }
+        }
+
+        // Verify bright neutral white paper sits 1..3px inward (prevents latching onto dark desks/keyboards)
+        let bestInLum = 0;
+        for (const step of [1, 2, 3]) {
+          const ix = Math.round(bx0 - nx * (bestD + step));
+          const iy = Math.round(by0 - ny * (bestD + step));
+          if (ix < 0 || ix >= w || iy < 0 || iy >= h) break;
+          const ii = iy * w + ix;
+          const iSg = rawSatAndGreen(ii);
+          if (iSg.sat <= 40 && iSg.green < 12 && lumRaw[ii] > bestInLum) {
+            bestInLum = lumRaw[ii];
+          }
+        }
+        if (bestInLum < 126 || bestInLum - lr < 28) continue;
+
+        // Verify the border is a thin dip (brighter narrow white margin outside, or flush-cut edge on dark desk)
+        let bestOutLum = 0;
+        for (const step of [1, 2, 3]) {
+          const ox = Math.round(bx0 - nx * (bestD - step));
+          const oy = Math.round(by0 - ny * (bestD - step));
+          if (ox < 0 || ox >= w || oy < 0 || oy >= h) break;
+          const oi = oy * w + ox;
+          if (lumRaw[oi] > bestOutLum) bestOutLum = lumRaw[oi];
+        }
+        const isThinLine = bestOutLum >= 105 && bestOutLum - lr >= 14;
+        const isFlushDarkEdge = lr < 95 && bestInLum - lr >= 60 && bestOutLum < 115;
+        if (!isThinLine && !isFlushDarkEdge) continue;
+
+        hits.push({
+          px: bx0 - nx * bestD,
+          py: by0 - ny * bestD,
+          d: bestD,
+          s,
+        });
+        break;
+      }
+    }
+
+    // 2-point RANSAC in pixel space so a few missed rays/text hits cannot tilt the fitted border line
+    let fitted: { a: number; b: number; c: number } | null = null;
+    if (hits.length >= 9) {
+      const tolPx = Math.max(1.8, Math.min(2.6, Math.min(w, h) * 0.008));
+      let bestInliers: typeof hits = [];
+      let bestScore = -Infinity;
+
+      for (let i = 0; i < hits.length; i++) {
+        for (let j = i + 1; j < hits.length; j++) {
+          if (hits[j].s - hits[i].s < 4) continue;
+          const dx = hits[j].px - hits[i].px;
+          const dy = hits[j].py - hits[i].py;
+          const len = Math.hypot(dx, dy);
+          if (len < 12) continue;
+          // Unit normal of candidate line in pixel space
+          const la = -dy / len;
+          const lb = dx / len;
+          // Must stay within ~20 deg of the initial edge orientation
+          if (Math.abs(la * nx + lb * ny) < 0.94) continue;
+          const lc = -(la * hits[i].px + lb * hits[i].py);
+
+          const inliers: typeof hits = [];
+          let dSum = 0;
+          for (let k = 0; k < hits.length; k++) {
+            const dist = Math.abs(la * hits[k].px + lb * hits[k].py + lc);
+            if (dist <= tolPx) {
+              inliers.push(hits[k]);
+              dSum += hits[k].d;
+            }
+          }
+          if (inliers.length < 8) continue;
+          // Prefer most inliers; break ties toward outermost (smallest d) so true border beats inner barcode
+          const meanD = dSum / inliers.length;
+          const candScore = inliers.length * 10 - meanD * 0.35;
+          if (candScore > bestScore) {
+            bestScore = candScore;
+            bestInliers = inliers;
+          }
+        }
+      }
+
+      if (bestInliers.length >= 9) {
+        const pxLine = fitLine(bestInliers.map((pt) => ({ x: pt.px, y: pt.py })));
+        if (pxLine) {
+          // Ensure pxLine normal points outward (same direction as nx, ny)
+          let la = pxLine.a;
+          let lb = pxLine.b;
+          let lc = pxLine.c;
+          if (la * nx + lb * ny < 0) {
+            la = -la;
+            lb = -lb;
+            lc = -lc;
+          }
+
+          // Walk outward from the exact border across the narrow white card margin, stopping before mat/desk
+          const keepOuts: number[] = [];
+          for (const pt of bestInliers) {
+            let keepOut = 1.6;
+            for (let od = 1; od <= maxOutMargin; od++) {
+              const ox = Math.round(pt.px + la * od);
+              const oy = Math.round(pt.py + lb * od);
+              if (ox < 1 || ox >= w - 1 || oy < 1 || oy >= h - 1) break;
+              const oi = oy * w + ox;
+              const oSg = rawSatAndGreen(oi);
+              if (lumRaw[oi] >= 128 && oSg.sat <= 34 && oSg.green < 11) {
+                keepOut = od + 0.5;
+              } else if (od >= 2) {
+                break;
+              }
+            }
+            keepOuts.push(Math.min(maxOutMargin, keepOut));
+          }
+          const shiftPx = Math.max(1.5, Math.min(maxOutMargin, medianOf(keepOuts)));
+          // Shift outward: la*(x + la*shift) + lb*(y + lb*shift) + lc' = 0 => lc' = lc - shift
+          const shiftedC = lc - shiftPx;
+          fitted = { a: la * sxScale, b: lb * syScale, c: shiftedC };
+          borderSides++;
+        }
+      }
+    }
+    edgeLines.push(fitted ?? lineFromTwoPoints(a, b));
+  }
+
+  if (borderSides >= 3 && edgeLines[0] && edgeLines[1] && edgeLines[2] && edgeLines[3]) {
+    const cTL = intersectLines(edgeLines[3], edgeLines[0]);
+    const cTR = intersectLines(edgeLines[0], edgeLines[1]);
+    const cBR = intersectLines(edgeLines[1], edgeLines[2]);
+    const cBL = intersectLines(edgeLines[2], edgeLines[3]);
+    if (cTL && cTR && cBR && cBL) {
+      const next: QuadPoints = [clampPt(cTL), clampPt(cTR), clampPt(cBR), clampPt(cBL)];
+      const origArea = quadArea(quad);
+      const nextArea = quadArea(next);
+      if (
+        isConvexQuad(next) &&
+        hasValidCornerAngles(next, w, h) &&
+        nextArea >= origArea * 0.55 &&
+        nextArea <= Math.min(0.96, origArea * 1.28)
+      ) {
+        return next;
+      }
+    }
+  }
+  return quad;
+}
+
 /**
- * Multi-pass surface-normalized document/ID quad detector (< 12ms):
- * 1) Smoothed 3x3 luminance & RGB channels suppress table grain/noise while preserving crisp card/paper rims.
- * 2) Robust 4-side median + bilinear background surface model cancels uneven desk lighting & shadows.
- * 3) Vector RGB+luminance Sobel catches both isoluminant colored cards AND white-on-white paper seams.
- * 4) Evaluates all candidate components across 4 segmentation passes using edge-support, rectangularity, and aspect ratio.
+ * Multi-pass surface-normalized document/ID quad detector with fast white-paper-first early exit
+ * and dedicated thin-black-border detection for laminated ID cards.
  */
 export function detectDocumentQuad(
   rgba: Uint8ClampedArray,
@@ -946,6 +1393,15 @@ export function detectDocumentQuad(
   h: number,
   mode: 'nid' | 'document' = 'document'
 ): QuadPoints | null {
+  return detectDocumentQuadDetailed(rgba, w, h, mode)?.quad ?? null;
+}
+
+export function detectDocumentQuadDetailed(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  mode: 'nid' | 'document' = 'document'
+): DetectedQuadResult | null {
   const n = w * h;
   const rRaw = new Uint8Array(n);
   const gRaw = new Uint8Array(n);
@@ -1057,204 +1513,298 @@ export function detectDocumentQuad(
   const isLightOrWhiteDesk = avgBorderLum >= 135;
   const otsu = otsuThreshold(hist, n);
 
-  const allCandidates: MaskCandidate[] = [];
-  const collect = (mask: Uint8Array) => {
-    const found = extractQuadsFromBinaryMask(mask, w, h, rgba, gradVec, mode);
-    for (const c of found) allCandidates.push(c);
-  };
+  let bestQuad: QuadPoints | null = null;
+  let bestScore = 44; // Strict minimum threshold prevents empty tables/plastic/keyboards from triggering corners
+  let bestHasBlackBorder = false;
 
-  // Strategy 1: Bilinear desk-surface subtraction (handles uneven lighting, warm shadows & colored/textured docs)
-  const surfMask = new Uint8Array(n);
-  const colorDeltaThresh = mode === 'nid' ? 20 : 21;
-  for (let y = 0; y < h; y++) {
-    const ty = y / Math.max(1, h - 1);
-    const vR = mTopR + (mBotR - mTopR) * ty;
-    const vG = mTopG + (mBotG - mTopG) * ty;
-    const vB = mTopB + (mBotB - mTopB) * ty;
-    const vL = mTopL + (mBotL - mTopL) * ty;
-    for (let x = 0; x < w; x++) {
-      const tx = x / Math.max(1, w - 1);
-      const hR = mLftR + (mRgtR - mLftR) * tx;
-      const hG = mLftG + (mRgtG - mLftG) * tx;
-      const hB = mLftB + (mRgtB - mLftB) * tx;
-      const hL = mLftL + (mRgtL - mLftL) * tx;
-
-      const bgR = (vR + hR) * 0.5;
-      const bgG = (vG + hG) * 0.5;
-      const bgB = (vB + hB) * 0.5;
-      const bgL = (vL + hL) * 0.5;
-
-      const i = y * w + x;
-      const colorDiff =
-        (Math.abs(sR[i] - bgR) + Math.abs(sG[i] - bgG) + Math.abs(sB[i] - bgB)) * 0.3333;
-      const lumDiff = Math.abs(sLum[i] - bgL);
-      surfMask[i] = colorDiff >= colorDeltaThresh || lumDiff >= 23 ? 1 : 0;
-    }
-  }
-  collect(surfMask);
-
-  // Strategy 2: Strictly neutral white/light document/card (rejects green/blue/colored plastic lamination sleeves)
-  if (!isLightOrWhiteDesk || avgBorderScore < 138) {
-    const strictMask = new Uint8Array(n);
-    const strictScoreThresh = Math.max(78, Math.min(200, otsu - 6));
-    for (let i = 0; i < n; i++) {
-      const maxAllowedChroma = sLum[i] > 155 ? 36 : 30;
-      strictMask[i] =
-        whiteScore[i] >= strictScoreThresh && sLum[i] >= 112 && chromaArr[i] <= maxAllowedChroma
-          ? 1
-          : 0;
-    }
-    collect(strictMask);
-  }
-
-  // Strategy 3: Adaptive Sobel Barrier Flood-Fill (detects ANY document color/fold/pattern & white-on-white seams)
-  const edgeThresh = isLightOrWhiteDesk ? 11 : 16;
-  const barrier = new Uint8Array(n);
-  for (let y = 1; y < h - 1; y++) {
-    const row = y * w;
-    for (let x = 1; x < w - 1; x++) {
-      const i = row + x;
-      if (gradVec[i] >= edgeThresh) {
-        barrier[i] = 1;
-        barrier[i - 1] = 1;
-        barrier[i + 1] = 1;
-        barrier[i - w] = 1;
-        barrier[i + w] = 1;
+  const evaluateCandidates = (found: MaskCandidate[], expandNid = false) => {
+    for (const rawCand of found) {
+      const cand: MaskCandidate = expandNid
+        ? {
+            quad: expandNidQuadToWhiteMargin(rawCand.quad, sR, sG, sB, sLum, chromaArr, w, h),
+            rectFill: rawCand.rectFill,
+          }
+        : rawCand;
+      const res = scoreQuadCandidate(cand, gradVec, sR, sG, sB, sLum, lumRaw, chromaArr, w, h, mode);
+      if (res.score > bestScore) {
+        bestScore = res.score;
+        bestQuad = cand.quad;
+        bestHasBlackBorder = res.hasBlackBorder;
       }
-    }
-  }
-
-  // Seal tiny 1-2px gaps in barrier on folded/colored paper edges using extra 8-neighbor bridge
-  const sealedBarrier = new Uint8Array(n);
-  for (let y = 1; y < h - 1; y++) {
-    const row = y * w;
-    for (let x = 1; x < w - 1; x++) {
-      const i = row + x;
-      if (
-        barrier[i] ||
-        (barrier[i - 1] && barrier[i + 1]) ||
-        (barrier[i - w] && barrier[i + w]) ||
-        (barrier[i - w - 1] && barrier[i + w + 1]) ||
-        (barrier[i - w + 1] && barrier[i + w - 1])
-      ) {
-        sealedBarrier[i] = 1;
-      }
-    }
-  }
-
-  const outside = new Uint8Array(n);
-  const bfs = new Int32Array(n);
-  let head = 0;
-  let tail = 0;
-  const tryStep = (fromIdx: number, nextIdx: number) => {
-    if (outside[nextIdx] || sealedBarrier[nextIdx]) return;
-    // Pixel-to-pixel continuity handles smooth table lighting gradients cleanly while stopping at edges
-    const stepLumDiff = Math.abs(sLum[nextIdx] - sLum[fromIdx]);
-    const stepColorDiff =
-      Math.abs(sR[nextIdx] - sR[fromIdx]) +
-      Math.abs(sG[nextIdx] - sG[fromIdx]) +
-      Math.abs(sB[nextIdx] - sB[fromIdx]);
-    if (stepLumDiff <= 13 && stepColorDiff <= 28) {
-      outside[nextIdx] = 1;
-      bfs[tail++] = nextIdx;
     }
   };
 
-  for (let x = 0; x < w; x++) {
-    if (!sealedBarrier[x] && !outside[x]) { outside[x] = 1; bfs[tail++] = x; }
-    const bi = (h - 1) * w + x;
-    if (!sealedBarrier[bi] && !outside[bi]) { outside[bi] = 1; bfs[tail++] = bi; }
-  }
-  for (let y = 1; y < h - 1; y++) {
-    const li = y * w;
-    if (!sealedBarrier[li] && !outside[li]) { outside[li] = 1; bfs[tail++] = li; }
-    const ri = y * w + (w - 1);
-    if (!sealedBarrier[ri] && !outside[ri]) { outside[ri] = 1; bfs[tail++] = ri; }
-  }
+  const collect = (mask: Uint8Array, expandNid = false) => {
+    evaluateCandidates(extractQuadsFromBinaryMask(mask, w, h, rgba, gradVec, mode), expandNid);
+  };
 
-  while (head < tail) {
-    const curr = bfs[head++];
-    const cx = curr % w;
-    const cy = (curr - cx) / w;
-    if (cx > 0) tryStep(curr, curr - 1);
-    if (cx < w - 1) tryStep(curr, curr + 1);
-    if (cy > 0) tryStep(curr, curr - w);
-    if (cy < h - 1) tryStep(curr, curr + w);
-  }
-
-  const enclosedMask = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    enclosedMask[i] = outside[i] ? 0 : 1;
-  }
-  collect(enclosedMask);
-
-  // Strategy 4: Desk-relative bright/tinted sheet fallback (handles kraft/cream/yellow/pastel documents & dim light)
-  if (!isLightOrWhiteDesk || avgBorderScore < 145) {
-    const relThresh = Math.max(60, Math.min(182, Math.max(otsu - 14, Math.round(avgBorderScore + 16))));
-    const warmMask = new Uint8Array(n);
+  const runWhitePaperPass = () => {
+    const whiteTextBase = new Uint8Array(n);
+    const maxChroma = mode === 'nid' ? 34 : 36;
+    const minLum = mode === 'nid' ? 108 : 108;
+    const minWs = mode === 'nid' ? 62 : 64;
     for (let i = 0; i < n; i++) {
-      warmMask[i] = (whiteScore[i] >= relThresh && sLum[i] >= 88) || sLum[i] >= avgBorderLum + 26 ? 1 : 0;
-    }
-    collect(warmMask);
-  }
-
-  // Strategy 5: Colored / Tinted / Printed Document on neutral desk surface
-  const avgBorderMaxC = Math.max(mTopR, mTopG, mTopB) - Math.min(mTopR, mTopG, mTopB);
-  if (avgBorderMaxC <= 32 && mode === 'document') {
-    const chromaMask = new Uint8Array(n);
-    for (let i = 0; i < n; i++) {
-      if (chromaArr[i] >= 26 || Math.abs(sLum[i] - avgBorderLum) >= 32) {
-        chromaMask[i] = 1;
+      const greenTint = mode === 'nid' && sG[i] - Math.max(sR[i], sB[i]) >= 11;
+      if (!greenTint && chromaArr[i] <= maxChroma && sLum[i] >= minLum && whiteScore[i] >= minWs) {
+        whiteTextBase[i] = 1;
       }
     }
-    collect(chromaMask);
-  }
-
-  // Strategy 6: Pure Neutral White + Enclosed Text/Ink Mask
-  // Locks directly onto white printed cards/documents even inside wide green/clear polythene sleeves!
-  const whiteTextBase = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    if (chromaArr[i] <= 29 && sLum[i] >= 118 && whiteScore[i] >= 78) {
-      whiteTextBase[i] = 1;
-    }
-  }
-  const whiteTextMask = new Uint8Array(whiteTextBase);
-  for (let y = 3; y < h - 3; y++) {
-    const row = y * w;
-    for (let x = 3; x < w - 3; x++) {
-      const i = row + x;
-      if (whiteTextBase[i]) continue;
-      // Include dark text, barcodes, stamps & inner borders nested next to neutral white paper pixels
-      if (sLum[i] < 145 && chromaArr[i] < 46) {
-        if (
-          whiteTextBase[i - 3] ||
-          whiteTextBase[i + 3] ||
-          whiteTextBase[i - 3 * w] ||
-          whiteTextBase[i + 3 * w]
-        ) {
-          whiteTextMask[i] = 1;
+    const whiteTextMask = new Uint8Array(whiteTextBase);
+    for (let y = 3; y < h - 3; y++) {
+      const row = y * w;
+      for (let x = 3; x < w - 3; x++) {
+        const i = row + x;
+        if (whiteTextBase[i]) continue;
+        // Include dark text, barcodes, stamps & inner borders nested next to neutral white paper pixels
+        if (sLum[i] < 145 && chromaArr[i] < 46) {
+          if (
+            whiteTextBase[i - 3] ||
+            whiteTextBase[i + 3] ||
+            whiteTextBase[i - 3 * w] ||
+            whiteTextBase[i + 3 * w]
+          ) {
+            whiteTextMask[i] = 1;
+          }
         }
       }
     }
-  }
-  collect(whiteTextMask);
+    collect(whiteTextMask);
+  };
 
-  // Pick the highest-scoring candidate backed by actual physical edges, rectangularity, white area & text
-  let bestQuad: QuadPoints | null = null;
-  let bestScore = 44; // Strict minimum threshold prevents empty tables/plastic/keyboards from triggering corners
-  for (const cand of allCandidates) {
-    const s = scoreQuadCandidate(cand, gradVec, sR, sG, sB, sLum, chromaArr, w, h, mode);
-    if (s > bestScore) {
-      bestScore = s;
-      bestQuad = cand.quad;
+  const runSurfaceSubtractionPass = () => {
+    const surfMask = new Uint8Array(n);
+    const colorDeltaThresh = mode === 'nid' ? 20 : 21;
+    for (let y = 0; y < h; y++) {
+      const ty = y / Math.max(1, h - 1);
+      const vR = mTopR + (mBotR - mTopR) * ty;
+      const vG = mTopG + (mBotG - mTopG) * ty;
+      const vB = mTopB + (mBotB - mTopB) * ty;
+      const vL = mTopL + (mBotL - mTopL) * ty;
+      for (let x = 0; x < w; x++) {
+        const tx = x / Math.max(1, w - 1);
+        const hR = mLftR + (mRgtR - mLftR) * tx;
+        const hG = mLftG + (mRgtG - mLftG) * tx;
+        const hB = mLftB + (mRgtB - mLftB) * tx;
+        const hL = mLftL + (mRgtL - mLftL) * tx;
+
+        const bgR = (vR + hR) * 0.5;
+        const bgG = (vG + hG) * 0.5;
+        const bgB = (vB + hB) * 0.5;
+        const bgL = (vL + hL) * 0.5;
+
+        const i = y * w + x;
+        const colorDiff =
+          (Math.abs(sR[i] - bgR) + Math.abs(sG[i] - bgG) + Math.abs(sB[i] - bgB)) * 0.3333;
+        const lumDiff = Math.abs(sLum[i] - bgL);
+        surfMask[i] = colorDiff >= colorDeltaThresh || lumDiff >= 23 ? 1 : 0;
+      }
+    }
+    collect(surfMask);
+  };
+
+  const runNidBlackBorderPass = () => {
+    const darkBarrier = new Uint8Array(n);
+    for (let y = 2; y < h - 2; y++) {
+      const row = y * w;
+      for (let x = 2; x < w - 2; x++) {
+        const i = row + x;
+        const lr = lumRaw[i];
+        if (lr <= 152 && chromaArr[i] <= 42) {
+          const nbMax = Math.max(
+            lumRaw[i - 1], lumRaw[i + 1], lumRaw[i - w], lumRaw[i + w],
+            lumRaw[i - 2], lumRaw[i + 2], lumRaw[i - 2 * w], lumRaw[i + 2 * w]
+          );
+          if (nbMax >= 130 && nbMax - lr >= 26) {
+            darkBarrier[i] = 1;
+            darkBarrier[i - 1] = 1;
+            darkBarrier[i + 1] = 1;
+            darkBarrier[i - w] = 1;
+            darkBarrier[i + w] = 1;
+          }
+        }
+      }
+    }
+    const ext = new Uint8Array(n);
+    const q = new Int32Array(n);
+    let hd = 0;
+    let tl = 0;
+    const push = (idx: number) => {
+      if (!ext[idx] && !darkBarrier[idx]) {
+        ext[idx] = 1;
+        q[tl++] = idx;
+      }
+    };
+    for (let x = 0; x < w; x++) {
+      push(x);
+      push((h - 1) * w + x);
+    }
+    for (let y = 1; y < h - 1; y++) {
+      push(y * w);
+      push(y * w + (w - 1));
+    }
+    while (hd < tl) {
+      const curr = q[hd++];
+      const cx = curr % w;
+      const cy = (curr - cx) / w;
+      if (cx > 0) push(curr - 1);
+      if (cx < w - 1) push(curr + 1);
+      if (cy > 0) push(curr - w);
+      if (cy < h - 1) push(curr + w);
+    }
+    const enclosed = new Uint8Array(n);
+    for (let i = 0; i < n; i++) enclosed[i] = ext[i] ? 0 : 1;
+    collect(enclosed, true);
+  };
+
+  // Fast white-paper-first path for instant locking
+  if (mode === 'nid') {
+    runWhitePaperPass();
+    if (!(bestHasBlackBorder && bestScore >= 96)) {
+      runNidBlackBorderPass();
+    }
+  } else {
+    runWhitePaperPass();
+    runSurfaceSubtractionPass();
+  }
+
+  const fastLocked =
+    mode === 'nid'
+      ? (bestHasBlackBorder && bestScore >= 92) || bestScore >= 102
+      : bestScore >= 96;
+
+  if (!fastLocked) {
+    if (mode === 'nid') {
+      runSurfaceSubtractionPass();
+    }
+
+    // Strategy 2: Strictly neutral white/light document/card (rejects green/blue/colored plastic lamination sleeves)
+    if (!isLightOrWhiteDesk || avgBorderScore < 138) {
+      const strictMask = new Uint8Array(n);
+      const strictScoreThresh = Math.max(72, Math.min(200, otsu - 8));
+      for (let i = 0; i < n; i++) {
+        const maxAllowedChroma = sLum[i] > 155 ? 36 : 30;
+        const greenTint = mode === 'nid' && sG[i] - Math.max(sR[i], sB[i]) >= 11;
+        strictMask[i] =
+          !greenTint && whiteScore[i] >= strictScoreThresh && sLum[i] >= 110 && chromaArr[i] <= maxAllowedChroma
+            ? 1
+            : 0;
+      }
+      collect(strictMask);
+    }
+
+    const skipHeavy =
+      mode === 'nid' ? bestHasBlackBorder && bestScore >= 86 : bestScore >= 90;
+
+    if (!skipHeavy) {
+      // Strategy 3: Adaptive Sobel Barrier Flood-Fill (detects ANY document color/fold/pattern & white-on-white seams)
+      const edgeThresh = isLightOrWhiteDesk ? 11 : 16;
+      const barrier = new Uint8Array(n);
+      for (let y = 1; y < h - 1; y++) {
+        const row = y * w;
+        for (let x = 1; x < w - 1; x++) {
+          const i = row + x;
+          if (gradVec[i] >= edgeThresh) {
+            barrier[i] = 1;
+            barrier[i - 1] = 1;
+            barrier[i + 1] = 1;
+            barrier[i - w] = 1;
+            barrier[i + w] = 1;
+          }
+        }
+      }
+
+      const sealedBarrier = new Uint8Array(n);
+      for (let y = 1; y < h - 1; y++) {
+        const row = y * w;
+        for (let x = 1; x < w - 1; x++) {
+          const i = row + x;
+          if (
+            barrier[i] ||
+            (barrier[i - 1] && barrier[i + 1]) ||
+            (barrier[i - w] && barrier[i + w]) ||
+            (barrier[i - w - 1] && barrier[i + w + 1]) ||
+            (barrier[i - w + 1] && barrier[i + w - 1])
+          ) {
+            sealedBarrier[i] = 1;
+          }
+        }
+      }
+
+      const outside = new Uint8Array(n);
+      const bfs = new Int32Array(n);
+      let head = 0;
+      let tail = 0;
+      const tryStep = (fromIdx: number, nextIdx: number) => {
+        if (outside[nextIdx] || sealedBarrier[nextIdx]) return;
+        const stepLumDiff = Math.abs(sLum[nextIdx] - sLum[fromIdx]);
+        const stepColorDiff =
+          Math.abs(sR[nextIdx] - sR[fromIdx]) +
+          Math.abs(sG[nextIdx] - sG[fromIdx]) +
+          Math.abs(sB[nextIdx] - sB[fromIdx]);
+        if (stepLumDiff <= 13 && stepColorDiff <= 28) {
+          outside[nextIdx] = 1;
+          bfs[tail++] = nextIdx;
+        }
+      };
+
+      for (let x = 0; x < w; x++) {
+        if (!sealedBarrier[x] && !outside[x]) { outside[x] = 1; bfs[tail++] = x; }
+        const bi = (h - 1) * w + x;
+        if (!sealedBarrier[bi] && !outside[bi]) { outside[bi] = 1; bfs[tail++] = bi; }
+      }
+      for (let y = 1; y < h - 1; y++) {
+        const li = y * w;
+        if (!sealedBarrier[li] && !outside[li]) { outside[li] = 1; bfs[tail++] = li; }
+        const ri = y * w + (w - 1);
+        if (!sealedBarrier[ri] && !outside[ri]) { outside[ri] = 1; bfs[tail++] = ri; }
+      }
+
+      while (head < tail) {
+        const curr = bfs[head++];
+        const cx = curr % w;
+        const cy = (curr - cx) / w;
+        if (cx > 0) tryStep(curr, curr - 1);
+        if (cx < w - 1) tryStep(curr, curr + 1);
+        if (cy > 0) tryStep(curr, curr - w);
+        if (cy < h - 1) tryStep(curr, curr + w);
+      }
+
+      const enclosedMask = new Uint8Array(n);
+      for (let i = 0; i < n; i++) {
+        enclosedMask[i] = outside[i] ? 0 : 1;
+      }
+      collect(enclosedMask);
+
+      // Strategy 4: Desk-relative bright/tinted sheet fallback (handles kraft/cream/yellow/pastel documents & dim light)
+      if (!isLightOrWhiteDesk || avgBorderScore < 145) {
+        const relThresh = Math.max(60, Math.min(182, Math.max(otsu - 14, Math.round(avgBorderScore + 16))));
+        const warmMask = new Uint8Array(n);
+        for (let i = 0; i < n; i++) {
+          warmMask[i] = (whiteScore[i] >= relThresh && sLum[i] >= 88) || sLum[i] >= avgBorderLum + 26 ? 1 : 0;
+        }
+        collect(warmMask);
+      }
+
+      // Strategy 5: Colored / Tinted / Printed Document on neutral desk surface
+      const avgBorderMaxC = Math.max(mTopR, mTopG, mTopB) - Math.min(mTopR, mTopG, mTopB);
+      if (avgBorderMaxC <= 32 && mode === 'document') {
+        const chromaMask = new Uint8Array(n);
+        for (let i = 0; i < n; i++) {
+          if (chromaArr[i] >= 26 || Math.abs(sLum[i] - avgBorderLum) >= 32) {
+            chromaMask[i] = 1;
+          }
+        }
+        collect(chromaMask);
+      }
     }
   }
 
-  if (bestQuad) {
-    bestQuad = trimLaminationPlasticRim(bestQuad, gradVec, sR, sG, sB, sLum, w, h, mode);
+  if (!bestQuad) return null;
+  let finalQuad = trimLaminationPlasticRim(bestQuad, gradVec, sR, sG, sB, sLum, w, h, mode);
+  if (mode === 'nid') {
+    finalQuad = tightenNidQuadAroundBlackBorder(finalQuad, rgba, lumRaw, w, h);
   }
-
-  return bestQuad;
+  return { quad: finalQuad, score: bestScore, hasBlackBorder: bestHasBlackBorder };
 }
 
 /**
@@ -1273,6 +1823,7 @@ export function snapQuadToDocumentEdges(
   const sG = new Uint8Array(n);
   const sB = new Uint8Array(n);
   const sLum = new Uint8Array(n);
+  const lumRaw = new Uint8Array(n);
 
   for (let y = 0; y < h; y++) {
     const ym = y > 0 ? y - 1 : 0;
@@ -1281,9 +1832,11 @@ export function snapQuadToDocumentEdges(
       const xm = x > 0 ? x - 1 : 0;
       const xp = x < w - 1 ? x + 1 : w - 1;
       const i = y * w + x;
+      const p4 = i * 4;
+      lumRaw[i] = Math.round(0.299 * rgba[p4] + 0.587 * rgba[p4 + 1] + 0.114 * rgba[p4 + 2]);
       const pts = [
         (ym * w + xm) * 4, (ym * w + x) * 4, (ym * w + xp) * 4,
-        (y * w + xm) * 4,  i * 4,            (y * w + xp) * 4,
+        (y * w + xm) * 4,  p4,               (y * w + xp) * 4,
         (yp * w + xm) * 4, (yp * w + x) * 4, (yp * w + xp) * 4,
       ];
       const r = (rgba[pts[0]] + 2 * rgba[pts[1]] + rgba[pts[2]] + 2 * rgba[pts[3]] + 4 * rgba[pts[4]] + 2 * rgba[pts[5]] + rgba[pts[6]] + 2 * rgba[pts[7]] + rgba[pts[8]]) >> 4;
@@ -1315,8 +1868,12 @@ export function snapQuadToDocumentEdges(
     }
   }
 
-  const snapped = snapQuadToPeakEdges(seedQuad, gradVec, w, h, 10);
-  const trimmed = trimLaminationPlasticRim(snapped, gradVec, sR, sG, sB, sLum, w, h, mode);
+  const snapped = snapQuadToPeakEdges(seedQuad, gradVec, w, h, mode === 'nid' ? 4 : 10);
+  const rawTrimmed = trimLaminationPlasticRim(snapped, gradVec, sR, sG, sB, sLum, w, h, mode);
+  const trimmed =
+    mode === 'nid'
+      ? tightenNidQuadAroundBlackBorder(rawTrimmed, rgba, lumRaw, w, h)
+      : rawTrimmed;
   const maxJump = mode === 'document' ? 0.22 : 0.3;
 
   for (let i = 0; i < 4; i++) {
@@ -1486,7 +2043,10 @@ function trimLaminationPlasticRim(
             (pChroma2 >= 16 && (deskDiff2 <= 42 || deskChroma2 <= 22 || !hasDeskSamples || lum2 < paperLum - 6)) ||
             (deskDiff2 <= 26 && Math.abs(lum2 - baseDeskL) <= 28 && (pRgb2 >= 22 || pChroma2 >= 12))
           : sat2 >= 22 ||
-            lum2 < 118 ||
+            (lum2 < 118 && !(sat2 <= 38 && (() => {
+              const inIdx = sampleAtOffset(t, 5);
+              return inIdx !== null && sLum[inIdx] >= 126 && pixelSat(inIdx) <= 34;
+            })())) ||
             (deskDiff2 <= 24 && Math.abs(lum2 - baseDeskL) <= 26);
 
       if (!startsOnPlasticOrDesk) continue;
@@ -1670,9 +2230,9 @@ function trimLaminationPlasticRim(
       const minRetainedArea = Math.max(0.04, origArea * (mode === 'document' ? 0.68 : 0.45));
       if (
         isConvexQuad(trimmed) &&
-        hasValidCornerAngles(trimmed) &&
+        hasValidCornerAngles(trimmed, w, h) &&
         trimmedArea >= minRetainedArea &&
-        trimmedArea <= 0.94
+        trimmedArea <= 0.96
       ) {
         return trimmed;
       }

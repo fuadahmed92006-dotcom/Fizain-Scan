@@ -266,7 +266,7 @@ export async function generateDocumentA4Pdf(opts: DocumentPdfOptions): Promise<G
 
     let drawW = maxW;
     let drawH = drawW / ratio;
-    if (scaleFactor >= 0.999 && Math.abs(ratio - a4Ratio) <= 0.04) {
+    if (scaleFactor >= 0.999 && Math.abs(ratio - a4Ratio) <= 0.015) {
       drawW = pageW;
       drawH = pageH;
     } else if (drawH > maxH) {
