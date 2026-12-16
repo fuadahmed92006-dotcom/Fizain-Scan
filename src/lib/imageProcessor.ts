@@ -164,10 +164,19 @@ function buildRgbPaperBackgroundMap(
           const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
           const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
           const sat = maxC - minC;
+          const hsvSat = maxC > 0 ? sat / maxC : 0;
           const lum = (77 * r + 150 * g + 29 * b) >> 8;
+          const isNeutralPaper = hsvSat <= (isNid ? 0.34 : 0.24) && sat <= satCap && lum >= (isNid ? 70 : 92);
           const isWarmAgedDoc =
-            !isNid && r >= g - 2 && g >= b - 8 && r - b <= 98 && r - g <= 52 && sat <= 98 && lum >= 82;
-          if ((sat <= satCap && lum >= 70) || isWarmAgedDoc) {
+            !isNid &&
+            hsvSat <= 0.28 &&
+            lum >= 108 &&
+            r >= g - 2 &&
+            g >= b - 5 &&
+            b >= r * 0.66 &&
+            r - g <= 28 &&
+            sat <= 64;
+          if (isNeutralPaper || isWarmAgedDoc) {
             if (candLen < 128) {
               const packed = ((lum << 24) | (r << 16) | (g << 8) | b) >>> 0;
               // Inline insertion sort keeps small cell buffers (<= 49 entries) sorted with zero overhead
@@ -425,7 +434,8 @@ function buildPhotoRegionMask(
   w: number,
   h: number,
   bgGrid: RgbBackgroundGrid,
-  isNid = false
+  isNid = false,
+  skipMask?: Uint8Array | null
 ): Float32Array | null {
   const tile = 24;
   const gw = Math.max(4, Math.ceil(w / tile));
@@ -463,6 +473,8 @@ function buildPhotoRegionMask(
         const row1 = by1 * bgW;
         let prevBright = true;
         for (let x = x0; x < x1; x += 2) {
+          const pIdx = y * w + x;
+          if (skipMask && skipMask[pIdx]) continue;
           const fx = x * scaleX;
           const bx0 = fx | 0;
           const bx1 = bx0 + 1 < bgW ? bx0 + 1 : bgW - 1;
@@ -484,7 +496,7 @@ function buildPhotoRegionMask(
             bgB[row0 + bx0] * w00 + bgB[row0 + bx1] * w10 + bgB[row1 + bx0] * w01 + bgB[row1 + bx1] * w11
           );
 
-          const p = (y * w + x) * 4;
+          const p = pIdx * 4;
           const r = Math.min(255, (data[p] / lr) * 255);
           const g = Math.min(255, (data[p + 1] / lg) * 255);
           const b = Math.min(255, (data[p + 2] / lb) * 255);
@@ -584,7 +596,9 @@ function buildPhotoRegionMask(
     const boxW = maxGx - minGx + 1;
     const boxH = maxGy - minGy + 1;
     const minSpanOk = boxW >= 2 && boxH >= 2;
-    if (comp.length >= minTiles && minSpanOk) {
+    const touchesOuterRim = minGx === 0 || minGy === 0 || maxGx === gw - 1 || maxGy === gh - 1;
+    const rimOk = isNid || !touchesOuterRim || comp.length >= 14;
+    if (comp.length >= minTiles && minSpanOk && rimOk) {
       for (const idx of comp) filtered[idx] = 1;
       // Cohesively protect bright shirts, studio grey backdrops & collar highlights inside rectangular portraits
       const fillDensity = comp.length / (boxW * boxH);
@@ -1050,7 +1064,9 @@ function stripOuterPlasticRim(
   const maxDepth =
     scanType === 'nid'
       ? Math.max(8, Math.round(Math.min(w, h) * 0.048))
-      : Math.min(preIllum ? 28 : 18, Math.max(10, Math.round(Math.min(w, h) * (preIllum ? 0.02 : 0.012))));
+      : preIllum
+        ? Math.min(96, Math.max(18, Math.round(Math.min(w, h) * 0.055)))
+        : Math.min(24, Math.max(10, Math.round(Math.min(w, h) * 0.015)));
   const visited = new Uint8Array(w * h);
   const cleaned = new Uint8Array(w * h);
   if (prevCleanedMask) {
@@ -1118,10 +1134,20 @@ function stripOuterPlasticRim(
         const g = data[p + 1];
         const b = data[p + 2];
         const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        const sat = Math.max(r, g, b) - Math.min(r, g, b);
+        const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+        const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+        const sat = maxC - minC;
+        const hsvSat = maxC > 0 ? sat / maxC : 0;
         const isWarmDocPaper =
-          scanType === 'document' && r >= g - 2 && g >= b - 8 && r - b <= 98 && r - g <= 52 && sat <= 98;
-        if (lum >= 82 && (sat <= 52 || isWarmDocPaper)) innerPts.push({ lum, r, g, b });
+          scanType === 'document' &&
+          hsvSat <= 0.28 &&
+          lum >= 108 &&
+          r >= g - 2 &&
+          g >= b - 5 &&
+          b >= r * 0.66 &&
+          r - g <= 28 &&
+          sat <= 64;
+        if (lum >= 92 && ((hsvSat <= 0.24 && sat <= 52) || isWarmDocPaper)) innerPts.push({ lum, r, g, b });
       }
     }
     innerPts.sort((a, b) => a.lum - b.lum);
@@ -1417,15 +1443,22 @@ function stripOuterPlasticRim(
 
     if (preIllum) {
       if (isOutMatch) return true;
+      const hsvSat = maxC > 0 ? sat / maxC : 0;
+      if (fromEdgeSeed && (pChroma >= 20 || hsvSat >= 0.28)) return true;
       // Never erase dark or colored printed headers/designs that do not match outside desk samples
       const isDarkOrColoredDesign = lum < Math.max(138, paperRefLum - 38) || sat > 20;
       if (isDarkOrColoredDesign) {
-        return !hasOutSamples && edgeDist <= 1 && lum < paperRefLum - 22;
+        if (!hasOutSamples && edgeDist <= 2 && lum < paperRefLum - 22) return true;
+        return (
+          parentDist <= 22 &&
+          (pChroma >= 24 || hsvSat >= 0.30) &&
+          (distFromRim <= 32 || matchesOutsideBg(pr, pg, pb, x, y))
+        );
       }
       if (edgeDist <= 2 && (lum < paperRefLum - 18 || pChroma >= 16)) return true;
       if (fromEdgeSeed && (lum < paperRefLum - 28 || pChroma >= 20)) return true;
       if (
-        (lum < paperRefLum - 30 || pChroma >= 20) &&
+        (lum < paperRefLum - 30 || pChroma >= 20 || hsvSat >= 0.26) &&
         (parentDist <= 30 || (distFromRim <= 22 && lum >= 140))
       ) {
         return true;
@@ -1674,13 +1707,19 @@ function stripOuterPlasticRim(
           }
         }
         const p = idx * 4;
-        const lum = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
-        const sat = Math.max(data[p], data[p + 1], data[p + 2]) - Math.min(data[p], data[p + 1], data[p + 2]);
+        const r = data[p];
+        const g = data[p + 1];
+        const b = data[p + 2];
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+        const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+        const sat = maxC - minC;
+        const hsvSat = maxC > 0 ? sat / maxC : 0;
         const shouldClean =
           scanType === 'document'
             ? !protectedBannerSides[side] &&
               !isCleanPaperPixel(idx) &&
-              (matchesOutsideBg(data[p], data[p + 1], data[p + 2], x, y) || (lum >= 140 && lum < 210 && sat <= 20))
+              (matchesOutsideBg(r, g, b, x, y) || hsvSat >= 0.28 || (lum >= 140 && lum < 210 && sat <= 20))
             : sat > 24 && lum >= 115;
         if (shouldClean) {
           data[p] = 255;
@@ -2677,7 +2716,7 @@ export async function processAndEnhanceScan(
       outW,
       outH,
       skipMask,
-      options.scanType === 'nid' ? 0.055 : 0.06,
+      options.scanType === 'nid' ? 0.055 : 0.08,
       nidBorder
     );
     if (cropped) {
@@ -2772,7 +2811,7 @@ export async function processAndEnhanceScan(
   const bgDs = isNid ? 14 : Math.max(30, Math.round(Math.min(outW, outH) * 0.022));
   const bgGrid = buildRgbPaperBackgroundMap(data, outW, outH, skipMask, bgDs, isNid);
   const isAgedPaper = isDoc && bgGrid.isAgedPaper;
-  const photoMask = buildPhotoRegionMask(data, outW, outH, bgGrid, isNid);
+  const photoMask = buildPhotoRegionMask(data, outW, outH, bgGrid, isNid, skipMask);
 
   const contrast = options.contrast ?? (isDoc ? DEFAULT_DOC_CONTRAST : DEFAULT_NID_CONTRAST);
   const brightness = options.brightness ?? (isDoc ? DEFAULT_DOC_BRIGHTNESS : DEFAULT_NID_BRIGHTNESS);
@@ -2854,8 +2893,8 @@ export async function processAndEnhanceScan(
   const bgBArr = bgGrid.b;
   const scaleX = (bgW - 1) / Math.max(1, outW);
   const scaleY = (bgH - 1) / Math.max(1, outH);
-  const whiteSnapLo = isNid ? 214 : isAgedPaper ? 216 : smoothColorDoc ? 226 : 218;
-  const whiteSnapSpan = 1 / ((isNid ? 235 : smoothColorDoc ? 244 : 238) - whiteSnapLo);
+  const whiteSnapLo = isNid ? 214 : isAgedPaper ? 216 : smoothColorDoc ? 220 : 216;
+  const whiteSnapSpan = 1 / ((isNid ? 235 : smoothColorDoc ? 242 : 238) - whiteSnapLo);
   const rustLumLo = isAgedPaper ? 158 : 186;
   const rustLumHi = isAgedPaper ? 212 : 228;
   const rustMinLo = isAgedPaper ? 112 : 148;
@@ -2893,12 +2932,18 @@ export async function processAndEnhanceScan(
 
     // Invert only the ~100 coarse background cells per row (~14x fewer divisions than per-pixel)
     for (let bx = 0; bx < bgW; bx++) {
-      const br = bgRArr[r0 + bx] * invWy + bgRArr[r1 + bx] * wy;
-      const bg = bgGArr[r0 + bx] * invWy + bgGArr[r1 + bx] * wy;
-      const bb = bgBArr[r0 + bx] * invWy + bgBArr[r1 + bx] * wy;
-      bgColR[bx] = 255 / (br > minBg ? br : minBg);
-      bgColG[bx] = 255 / (bg > minBg ? bg : minBg);
-      bgColB[bx] = 255 / (bb > minBg ? bb : minBg);
+      const br = Math.max(minBg, bgRArr[r0 + bx] * invWy + bgRArr[r1 + bx] * wy);
+      const bg = Math.max(minBg, bgGArr[r0 + bx] * invWy + bgGArr[r1 + bx] * wy);
+      const bb = Math.max(minBg, bgBArr[r0 + bx] * invWy + bgBArr[r1 + bx] * wy);
+      const bgLum = Math.max(minBg, 0.299 * br + 0.587 * bg + 0.114 * bb);
+      const invLum = 255 / bgLum;
+      const rawR = 255 / br;
+      const rawG = 255 / bg;
+      const rawB = 255 / bb;
+      // Bound per-channel WB ratio relative to luminance gain so stray background hues never inject random color casts
+      bgColR[bx] = Math.max(invLum * 0.82, Math.min(invLum * 1.24, rawR));
+      bgColG[bx] = Math.max(invLum * 0.86, Math.min(invLum * 1.18, rawG));
+      bgColB[bx] = Math.max(invLum * 0.82, Math.min(invLum * 1.28, rawB));
     }
     for (let x = 0; x < outW; x++) {
       const bx0 = xBx0[x];
@@ -2942,8 +2987,8 @@ export async function processAndEnhanceScan(
       const nLumPre = 0.299 * nR + 0.587 * nG + 0.114 * nB;
 
       let colorProtect = 0;
-      const satStart = smoothColorDoc ? 7 : 14;
-      const satSpan = smoothColorDoc ? 23 : 28;
+      const satStart = smoothColorDoc ? (nLumPre >= 204 ? 15 : 7) : 14;
+      const satSpan = smoothColorDoc ? (nLumPre >= 204 ? 24 : 23) : 28;
       if (nSat > satStart) {
         if (nSat >= satStart + satSpan) {
           colorProtect = 1;

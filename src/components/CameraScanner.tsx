@@ -820,7 +820,7 @@ export function CameraScanner({
         } else {
           const dist = maxCornerMove(cur, target);
           if (dist > 0.0008) {
-            const alpha = dist < 0.015 ? 0.36 : dist < 0.05 ? 0.6 : 0.85;
+            const alpha = dist < 0.015 ? 0.44 : dist < 0.05 ? 0.72 : 1.0;
             const next = lerpQuad(cur, target, alpha);
             smoothQuadRef.current = next;
             setLiveQuad(next);
@@ -1049,12 +1049,12 @@ export function CameraScanner({
               (localScore >= 66 && steadyTicksRef.current >= 2 && holdMs >= 130);
           } else {
             readyToSnap =
-              (localScore >= 70 &&
+              (localScore >= 68 &&
                 steadyTicksRef.current >= 2 &&
-                holdMs >= 115 &&
-                motionMad < 4.8 &&
-                (!hasNativeEdges || nativeSharp.score >= 8.5)) ||
-              (localScore >= 62 && steadyTicksRef.current >= 3 && holdMs >= 180);
+                holdMs >= 95 &&
+                motionMad < 5.0 &&
+                (!hasNativeEdges || nativeSharp.score >= 8.2)) ||
+              (localScore >= 62 && steadyTicksRef.current >= 3 && holdMs >= 160);
           }
 
           if (autoCapture) {
