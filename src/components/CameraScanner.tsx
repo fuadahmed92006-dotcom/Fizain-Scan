@@ -337,8 +337,8 @@ export function CameraScanner({
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: requestedFacing },
-            width: { ideal: isPortraitScreen ? 2160 : 3840 },
-            height: { ideal: isPortraitScreen ? 3840 : 2160 },
+            width: { ideal: isPortraitScreen ? 1080 : 1920 },
+            height: { ideal: isPortraitScreen ? 1920 : 1080 },
             aspectRatio: { ideal: isPortraitScreen ? 9 / 16 : 16 / 9 },
           },
           audio: false,
@@ -458,12 +458,17 @@ export function CameraScanner({
     };
   }, [facingMode, startCamera, stopStream]);
 
-  // Always display the full uncropped camera sensor frame (object-contain) so all 4 page corners remain visible
+  // Display edge-to-edge full screen when stream & screen ratios closely match; otherwise contain uncropped 9:16 / 16:9
   const videoDisplayLayout = useMemo(() => {
     const cw = Math.max(100, viewportSize.w);
     const ch = Math.max(100, viewportSize.h);
     if (!videoDims || !videoDims.w || !videoDims.h) {
       return { w: cw, h: ch, isCover: false };
+    }
+    const vRatio = videoDims.w / videoDims.h;
+    const cRatio = cw / ch;
+    if (Math.abs(vRatio - cRatio) <= 0.11) {
+      return { w: cw, h: ch, isCover: true };
     }
     const containScale = Math.min(cw / videoDims.w, ch / videoDims.h);
     return {
@@ -562,7 +567,7 @@ export function CameraScanner({
             }
             const blob = await Promise.race<Blob | null>([
               ic.takePhoto(photoSettings),
-              new Promise<null>((r) => window.setTimeout(() => r(null), 950)),
+              new Promise<null>((r) => window.setTimeout(() => r(null), 700)),
             ]);
             if (blob) {
               const url = await blobToDataUrl(blob);
@@ -790,13 +795,13 @@ export function CameraScanner({
             : localResult.score >= 88)
       );
 
-      // Clear false desk/wall perspective whenever live vision confirms no paper or card is visible
+      // Clear false desk/wall perspective only when live vision recently rejected frame AND local detection is weak
       if (
         freshAiStatus &&
         !freshAiStatus.isDocument &&
-        now - freshAiStatus.at < 1500 &&
+        now - freshAiStatus.at < 800 &&
         motionMad < 6 &&
-        !localStrong
+        (localResult?.score ?? 0) < 70
       ) {
         targetQuadRef.current = null;
         smoothQuadRef.current = null;
@@ -1001,21 +1006,21 @@ export function CameraScanner({
         const hasBlackBorder = Boolean(localResult?.hasBlackBorder);
         let readyToSnap = false;
         if (scanMode === 'nid') {
-          // Capture within 1 second once NID has flat angle, sharp focus, and steady hold
+          // Capture immediately once NID has sharp corners and steady hold
           readyToSnap =
-            (hasBlackBorder && steadyTicksRef.current >= 2 && holdMs >= 90) ||
-            ((aiConfirmed || localScore >= 70) && steadyTicksRef.current >= 2 && holdMs >= 130) ||
-            (Boolean(localQuad) && !freshAiStatus?.hasPlasticSleeve && steadyTicksRef.current >= 2 && holdMs >= 180);
+            (hasBlackBorder && steadyTicksRef.current >= 2 && holdMs >= 45) ||
+            ((aiConfirmed || localScore >= 68) && steadyTicksRef.current >= 2 && holdMs >= 70) ||
+            (Boolean(localQuad) && !freshAiStatus?.hasPlasticSleeve && steadyTicksRef.current >= 2 && holdMs >= 100);
         } else {
-          // Capture full document cleanly within 1 second once flat & sharp
+          // Capture immediately once full white document has flat sharp corners
           readyToSnap =
-            (localScore >= 72 &&
+            (localScore >= 70 &&
               steadyTicksRef.current >= 2 &&
-              holdMs >= 110 &&
-              motionMad < 4.2 &&
-              (!hasNativeEdges || nativeSharp.score >= 10.0)) ||
-            ((aiConfirmed || localScore >= 64) && steadyTicksRef.current >= 2 && holdMs >= 160) ||
-            (Boolean(localQuad) && steadyTicksRef.current >= 3 && holdMs >= 220);
+              holdMs >= 45 &&
+              motionMad < 4.4 &&
+              (!hasNativeEdges || nativeSharp.score >= 9.5)) ||
+            ((aiConfirmed || localScore >= 64) && steadyTicksRef.current >= 2 && holdMs >= 80) ||
+            (Boolean(localQuad) && steadyTicksRef.current >= 2 && holdMs >= 120);
         }
 
         if (autoCapture) {

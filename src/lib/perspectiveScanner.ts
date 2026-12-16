@@ -1432,7 +1432,8 @@ function scoreQuadCandidate(
       if (daP <= 0.2 || dbP <= 0.2) continue;
 
       let midBandDistinct = 0;
-      let farWhiteReturn = 0;
+      let sawPrintedBand = false;
+      let farWhiteAfterBand = false;
       for (const distOut of [5, 10, 16, 22]) {
         const lx = a.x * (w - 1) + (dax / daP) * distOut;
         const ly = a.y * (h - 1) + (day / daP) * distOut;
@@ -1456,14 +1457,15 @@ function scoreQuadCandidate(
         const avgFlB = (sB[fli] + sB[fri]) * 0.5;
         const diff =
           (Math.abs(sR[mi] - avgFlR) + Math.abs(sG[mi] - avgFlG) + Math.abs(sB[mi] - avgFlB)) * 0.3333;
-        if (diff >= 13 && (sLum[mi] < Math.max(132, interiorMeanLum - 26) || chromaArr[mi] >= 16)) {
+        if (diff >= 15 && (sLum[mi] < Math.max(126, interiorMeanLum - 30) || chromaArr[mi] >= 18)) {
           midBandDistinct++;
+          sawPrintedBand = true;
         }
-        if (distOut >= 10 && chromaArr[mi] <= paperMaxChroma && sLum[mi] >= Math.max(96, interiorMeanLum - 40)) {
-          farWhiteReturn++;
+        if (sawPrintedBand && distOut >= 10 && chromaArr[mi] <= 26 && sLum[mi] >= Math.max(132, interiorMeanLum - 22)) {
+          farWhiteAfterBand = true;
         }
       }
-      if (farWhiteReturn >= 1 || midBandDistinct >= 2) {
+      if (farWhiteAfterBand || midBandDistinct >= 2) {
         clippedBannerPenalty -= 34;
       }
     }
@@ -2274,8 +2276,8 @@ export function detectDocumentQuadDetailed(
 
   const fastLocked =
     mode === 'nid'
-      ? (bestHasBlackBorder && bestScore >= 92) || bestScore >= 102
-      : bestScore >= (isLightOrWhiteDesk ? 112 : 96);
+      ? (bestHasBlackBorder && bestScore >= 90) || bestScore >= 100
+      : bestScore >= (isLightOrWhiteDesk ? 104 : 90);
 
   if (!fastLocked) {
     if (mode === 'nid') {
