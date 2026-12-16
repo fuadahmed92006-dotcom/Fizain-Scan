@@ -1,11 +1,4 @@
-import { auth } from './firebase';
-import {
-  deleteDraftFromR2,
-  loadDraftFromR2,
-  ONE_HOUR_MS,
-  saveDraftToR2,
-  uploadScanImageToR2,
-} from './r2Storage';
+import { ONE_HOUR_MS } from './r2Storage';
 import type { ColorMode, ScanDocumentPage, ScanJob, WorkspaceMode } from '../types';
 
 export { ONE_HOUR_MS };
@@ -44,8 +37,46 @@ const memoryScans = new Map<
 >();
 const memoryPending = new Map<string, PendingSyncEntry>();
 const memoryPageScales = new Map<string, number[]>();
+const deletedScanTombstones = new Map<string, number>();
 let memoryWorkspaceState: PersistedWorkspaceState | null = null;
 let legacyPurged = false;
+
+const DELETED_TOMBSTONE_TTL_MS = 10 * 60 * 1000;
+
+export function markScanDeleted(uid: string, scanId: string): void {
+  if (!scanId) return;
+  const expiresAt = Date.now() + DELETED_TOMBSTONE_TTL_MS;
+  deletedScanTombstones.set(`${uid}::${scanId}`, expiresAt);
+  deletedScanTombstones.set(`${LOCAL_PROJECTS_UID}::${scanId}`, expiresAt);
+  memoryPending.delete(`${uid}::${scanId}`);
+  memoryPending.delete(`${LOCAL_PROJECTS_UID}::${scanId}`);
+
+  for (const targetUid of uid === LOCAL_PROJECTS_UID ? [LOCAL_PROJECTS_UID] : [uid, LOCAL_PROJECTS_UID]) {
+    const rec = memoryScans.get(targetUid);
+    if (rec) {
+      delete rec.pagesByScanId[scanId];
+      rec.scans = rec.scans.filter((s) => s.id !== scanId);
+    }
+  }
+}
+
+export function isScanDeleted(uid: string, scanId: string): boolean {
+  if (!scanId) return false;
+  const now = Date.now();
+  const key = `${uid}::${scanId}`;
+  const exp = deletedScanTombstones.get(key);
+  if (exp !== undefined) {
+    if (exp > now) return true;
+    deletedScanTombstones.delete(key);
+  }
+  const localKey = `${LOCAL_PROJECTS_UID}::${scanId}`;
+  const localExp = deletedScanTombstones.get(localKey);
+  if (localExp !== undefined) {
+    if (localExp > now) return true;
+    deletedScanTombstones.delete(localKey);
+  }
+  return false;
+}
 
 export function purgeLegacyBrowserStorage(): void {
   if (legacyPurged || typeof window === 'undefined') return;
@@ -93,86 +124,7 @@ export function clearWorkspaceState(): void {
   memoryWorkspaceState = null;
 }
 
-async function prepareDraftImagesForR2<T>(
-  uid: string,
-  studioKey: string,
-  data: T,
-  expiresAtMs: number
-): Promise<T> {
-  if (!data || typeof data !== 'object') return data;
-  const clone = structuredClone(data) as Record<string, unknown>;
-  const draftScanId = `draft_${studioKey}`;
-
-  if (studioKey === 'nid') {
-    for (const sideKey of ['front', 'back'] as const) {
-      const side = clone[sideKey] as Record<string, unknown> | null | undefined;
-      if (!side) continue;
-      if (typeof side.raw === 'string' && side.raw.startsWith('data:')) {
-        try {
-          side.raw = await uploadScanImageToR2({
-            uid,
-            scanId: draftScanId,
-            slot: `${sideKey}_raw`,
-            imageSource: side.raw,
-            expiresAtMs,
-          });
-        } catch {
-          // Keep in-memory copy if upload temporarily fails
-        }
-      }
-      if (typeof side.enhanced === 'string' && side.enhanced.startsWith('data:')) {
-        try {
-          side.enhanced = await uploadScanImageToR2({
-            uid,
-            scanId: draftScanId,
-            slot: `${sideKey}_enhanced`,
-            imageSource: side.enhanced,
-            expiresAtMs,
-          });
-        } catch {
-          // Keep in-memory copy if upload temporarily fails
-        }
-      }
-    }
-  } else if (studioKey === 'document' && Array.isArray(clone.pages)) {
-    const pages = clone.pages as Array<Record<string, unknown>>;
-    await Promise.all(
-      pages.map(async (page, idx) => {
-        if (typeof page.rawImage === 'string' && page.rawImage.startsWith('data:')) {
-          try {
-            page.rawImage = await uploadScanImageToR2({
-              uid,
-              scanId: draftScanId,
-              slot: `p${idx}_raw`,
-              imageSource: page.rawImage,
-              expiresAtMs,
-            });
-          } catch {
-            // Keep in-memory copy if upload temporarily fails
-          }
-        }
-        if (typeof page.enhancedImage === 'string' && page.enhancedImage.startsWith('data:')) {
-          try {
-            page.enhancedImage = await uploadScanImageToR2({
-              uid,
-              scanId: draftScanId,
-              slot: `p${idx}_enhanced`,
-              imageSource: page.enhancedImage,
-              expiresAtMs,
-            });
-          } catch {
-            // Keep in-memory copy if upload temporarily fails
-          }
-        }
-      })
-    );
-  }
-
-  return clone as T;
-}
-
 const clearedDraftKeys = new Set<string>();
-const pendingR2DraftTimers = new Map<string, number>();
 
 export function peekStudioDraftSync<T>(
   studioKey: 'nid' | 'document' | 'passport',
@@ -208,38 +160,6 @@ export async function saveStudioDraft<T>(
 
   clearedDraftKeys.delete(memKey);
   memoryDrafts.set(memKey, { data, expiresAtMs });
-
-  const signedInUser = auth?.currentUser;
-  if (signedInUser && uidKey === signedInUser.uid) {
-    const existingTimer = pendingR2DraftTimers.get(memKey);
-    if (existingTimer) {
-      window.clearTimeout(existingTimer);
-    }
-    const timer = window.setTimeout(() => {
-      pendingR2DraftTimers.delete(memKey);
-      if (clearedDraftKeys.has(memKey)) return;
-      const latest = memoryDrafts.get(memKey);
-      if (!latest || latest.expiresAtMs <= Date.now()) return;
-      void (async () => {
-        try {
-          const prepared = await prepareDraftImagesForR2(
-            signedInUser.uid,
-            studioKey,
-            latest.data,
-            latest.expiresAtMs
-          );
-          if (clearedDraftKeys.has(memKey)) return;
-          await saveDraftToR2(studioKey, {
-            data: prepared,
-            expiresAtMs: latest.expiresAtMs,
-          });
-        } catch (err) {
-          console.warn('Real-time R2 draft save deferred:', err);
-        }
-      })();
-    }, 650);
-    pendingR2DraftTimers.set(memKey, timer);
-  }
   return expiresAtMs;
 }
 
@@ -264,25 +184,6 @@ export async function loadStudioDraft<T>(
     return { data: rec.data as T, expiresAtMs: rec.expiresAtMs };
   }
 
-  const signedInUser = auth?.currentUser;
-  if (signedInUser && uidKey === signedInUser.uid) {
-    try {
-      const r2Draft = await loadDraftFromR2<{ data?: T; expiresAtMs?: number }>(studioKey);
-      if (clearedDraftKeys.has(memKey)) return null;
-      if (r2Draft && r2Draft.data && Number(r2Draft.expiresAtMs || 0) > now) {
-        const exp = Number(r2Draft.expiresAtMs);
-        memoryDrafts.set(memKey, { data: r2Draft.data, expiresAtMs: exp });
-        return {
-          data: r2Draft.data,
-          expiresAtMs: exp,
-        };
-      }
-      clearedDraftKeys.add(memKey);
-    } catch {
-      // Ignore transient load error
-    }
-  }
-
   return null;
 }
 
@@ -292,23 +193,13 @@ export async function clearStudioDraft(
 ): Promise<void> {
   const uidKey = ownerUid || LOCAL_PROJECTS_UID;
   const memKey = `draft_${uidKey}::${studioKey}`;
-  const pendingTimer = pendingR2DraftTimers.get(memKey);
-  if (pendingTimer) {
-    window.clearTimeout(pendingTimer);
-    pendingR2DraftTimers.delete(memKey);
-  }
   clearedDraftKeys.add(memKey);
   memoryDrafts.delete(memKey);
-
-  const signedInUser = auth?.currentUser;
-  if (signedInUser && uidKey === signedInUser.uid) {
-    void deleteDraftFromR2(studioKey).catch(() => {});
-  }
 }
 
 export async function cacheScansLocally(uid: string, scans: ScanJob[]): Promise<void> {
   const now = Date.now();
-  const active = scans.filter((s) => s.expiresAtMs > now);
+  const active = scans.filter((s) => s.expiresAtMs > now && !isScanDeleted(uid, s.id));
   const existing = memoryScans.get(uid);
   const maxExpiry = active.reduce((acc, s) => Math.max(acc, s.expiresAtMs), now + ONE_HOUR_MS);
   memoryScans.set(uid, {
@@ -347,7 +238,7 @@ export async function loadCachedScansLocally(uid: string): Promise<ScanJob[]> {
   const rec = memoryScans.get(uid);
   if (!rec) return [];
   const now = Date.now();
-  const active = rec.scans.filter((s) => s.expiresAtMs > now);
+  const active = rec.scans.filter((s) => s.expiresAtMs > now && !isScanDeleted(uid, s.id));
   if (active.length !== rec.scans.length) {
     rec.scans = active;
   }
@@ -366,6 +257,7 @@ export async function enqueuePendingSync(
   job: Omit<ScanJob, 'createdAt' | 'updatedAt'>,
   pages?: Array<{ imageData: string; extractedText: string; language: string }>
 ): Promise<void> {
+  if (isScanDeleted(uid, job.id)) return;
   const key = `${uid}::${job.id}`;
   memoryPending.set(key, {
     key,
@@ -380,7 +272,7 @@ export async function getPendingSyncEntries(uid: string): Promise<PendingSyncEnt
   const now = Date.now();
   const valid: PendingSyncEntry[] = [];
   for (const [key, item] of memoryPending.entries()) {
-    if (item.expiresAtMs <= now) {
+    if (item.expiresAtMs <= now || isScanDeleted(uid, item.job.id)) {
       memoryPending.delete(key);
     } else if (item.uid === uid) {
       valid.push(item);
@@ -399,13 +291,15 @@ export async function upsertCachedScanLocally(
   pages?: Array<{ imageData: string; extractedText: string; language: string }>
 ): Promise<void> {
   const now = Date.now();
-  if (scan.expiresAtMs <= now) return;
+  if (scan.expiresAtMs <= now || isScanDeleted(uid, scan.id)) return;
   const existing = memoryScans.get(uid) ?? {
     scans: [],
     pagesByScanId: {},
     expiresAtMs: scan.expiresAtMs,
   };
-  const filtered = existing.scans.filter((s) => s.id !== scan.id && s.expiresAtMs > now);
+  const filtered = existing.scans.filter(
+    (s) => s.id !== scan.id && s.expiresAtMs > now && !isScanDeleted(uid, s.id)
+  );
   filtered.unshift(scan);
   const nextPagesMap = { ...existing.pagesByScanId };
   if (pages && pages.length > 0) {

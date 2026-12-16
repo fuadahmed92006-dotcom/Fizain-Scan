@@ -209,11 +209,20 @@ export async function uploadScanImageToR2(params: {
       'X-Scan-Id': scanId,
     });
 
-    const res = await fetch(`${R2_WORKER_URL}/objects/${encodeObjectPath(key)}`, {
+    const uploadUrl = `${R2_WORKER_URL}/objects/${encodeObjectPath(key)}`;
+    let res = await fetch(uploadUrl, {
       method: 'PUT',
       headers,
       body: blob,
     });
+
+    if (!res.ok && res.status >= 500) {
+      res = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers,
+        body: blob,
+      });
+    }
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');

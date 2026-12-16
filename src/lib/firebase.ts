@@ -38,9 +38,11 @@ import {
   cacheScanPagesLocally,
   cacheScansLocally,
   getPendingSyncPages,
+  isScanDeleted,
   LOCAL_PROJECTS_UID,
   loadCachedScanPagesLocally,
   markCachedScanPrintedLocally,
+  markScanDeleted,
   ONE_HOUR_MS,
   removeCachedScanLocally,
   removePendingSyncEntry,
@@ -48,7 +50,6 @@ import {
 } from './localDraftStore';
 import {
   deleteProjectFromR2,
-  saveProjectManifestToR2,
   sweepExpiredFromR2,
   uploadScanImageToR2,
 } from './r2Storage';
@@ -273,6 +274,7 @@ const upsertQueues = new Map<string, Promise<void>>();
 const profileReadyPromises = new Map<string, Promise<UserProfile>>();
 const ensuredProfileUids = new Set<string>();
 const knownScanMeta = new Map<string, { printStatus?: string; backImageData?: string }>();
+const lastSyncedPagesSigByKey = new Map<string, string>();
 
 export function ensureUserProfile(
   user: User,
@@ -375,6 +377,7 @@ export function subscribeUserScans(
       const now = Date.now() + (serverTimeOffsetMs ?? 0);
       const active: ScanJob[] = [];
       for (const docSnap of snapshot.docs) {
+        if (isScanDeleted(uid, docSnap.id)) continue;
         const data = docSnap.data() as ScanJob;
         if (data.ownerId !== uid) continue;
         knownScanMeta.set(`${uid}:${docSnap.id}`, {
@@ -503,7 +506,7 @@ export async function createScanJob(job: Omit<ScanJob, 'createdAt' | 'updatedAt'
     ensureFirestoreSafeImage(r2Back),
   ]);
 
-  const payload = await writeNewScanDocOnly(
+  await writeNewScanDocOnly(
     safeOwnerId,
     safeId,
     job,
@@ -511,12 +514,6 @@ export async function createScanJob(job: Omit<ScanJob, 'createdAt' | 'updatedAt'
     safeFront,
     safeBack
   );
-  if (auth.currentUser?.uid === safeOwnerId) {
-    void saveProjectManifestToR2(safeId, {
-      ...payload,
-      createdAtMs: Date.now(),
-    }).catch(() => {});
-  }
 }
 
 export async function updateScanJobFields(
@@ -576,62 +573,75 @@ async function runUpsertProjectJob(
     return;
   }
 
-  // Only block on profile check once per session
-  if (!ensuredProfileUids.has(currentUser.uid)) {
-    await ensureUserProfile(currentUser, {
-      defaultColorMode: job.colorMode,
-      darkMode: false,
-    });
+  const safeId = sanitizeDocId(job.id, job.scanType === 'nid' ? 'nid' : 'doc');
+  if (isScanDeleted(job.ownerId, safeId)) {
+    return;
   }
 
-  const safeId = sanitizeDocId(job.id, job.scanType === 'nid' ? 'nid' : 'doc');
   const docKey = `${job.ownerId}:${safeId}`;
   const adjustedExpiresAt = getServerAdjustedExpiresAt(job.expiresAtMs);
 
-  // Upload any local images directly to Cloudflare R2 in parallel
+  // Run profile check (once per session) IN PARALLEL with Cloudflare R2 image uploads
+  const profilePromise = !ensuredProfileUids.has(currentUser.uid)
+    ? ensureUserProfile(currentUser, {
+        defaultColorMode: job.colorMode,
+        darkMode: false,
+      })
+    : Promise.resolve(null);
+
   let r2Pages = pages;
   let r2Front = job.frontImageData;
   let r2Back = job.backImageData || '';
 
-  if (pages && pages.length > 0) {
-    r2Pages = await Promise.all(
-      pages.map(async (p, idx) => ({
-        ...p,
-        imageData: p.imageData
-          ? await uploadScanImageToR2({
+  const uploadTask = (async () => {
+    if (pages && pages.length > 0) {
+      r2Pages = await Promise.all(
+        pages.map(async (p, idx) => ({
+          ...p,
+          imageData: p.imageData
+            ? await uploadScanImageToR2({
+                uid: job.ownerId,
+                scanId: safeId,
+                slot: `page_${idx + 1}`,
+                imageSource: p.imageData,
+                expiresAtMs: adjustedExpiresAt,
+              })
+            : '',
+        }))
+      );
+      r2Front = r2Pages[0]?.imageData || r2Front;
+    } else {
+      const [uploadedFront, uploadedBack] = await Promise.all([
+        r2Front
+          ? uploadScanImageToR2({
               uid: job.ownerId,
               scanId: safeId,
-              slot: `page_${idx + 1}`,
-              imageSource: p.imageData,
+              slot: 'front',
+              imageSource: r2Front,
               expiresAtMs: adjustedExpiresAt,
             })
-          : '',
-      }))
-    );
-    r2Front = r2Pages[0]?.imageData || r2Front;
-  } else {
-    const [uploadedFront, uploadedBack] = await Promise.all([
-      r2Front
-        ? uploadScanImageToR2({
-            uid: job.ownerId,
-            scanId: safeId,
-            slot: 'front',
-            imageSource: r2Front,
-            expiresAtMs: adjustedExpiresAt,
-          })
-        : Promise.resolve(''),
-      r2Back
-        ? uploadScanImageToR2({
-            uid: job.ownerId,
-            scanId: safeId,
-            slot: 'back',
-            imageSource: r2Back,
-            expiresAtMs: adjustedExpiresAt,
-          })
-        : Promise.resolve(''),
-    ]);
-    r2Front = uploadedFront || r2Front;
-    r2Back = uploadedBack || r2Back;
+          : Promise.resolve(''),
+        r2Back
+          ? uploadScanImageToR2({
+              uid: job.ownerId,
+              scanId: safeId,
+              slot: 'back',
+              imageSource: r2Back,
+              expiresAtMs: adjustedExpiresAt,
+            })
+          : Promise.resolve(''),
+      ]);
+      r2Front = uploadedFront || r2Front;
+      r2Back = uploadedBack || r2Back;
+    }
+  })();
+
+  await Promise.all([profilePromise, uploadTask]);
+
+  // Guard against deletion that occurred while R2 uploads were in flight
+  if (isScanDeleted(job.ownerId, safeId)) {
+    void deleteProjectFromR2(safeId).catch(() => {});
+    return;
   }
 
   const [safeFront, safeBack] = await Promise.all([
@@ -650,18 +660,19 @@ async function runUpsertProjectJob(
     expiresAtMs: adjustedExpiresAt,
   };
 
-  // Run Cloudflare R2 manifest sync in parallel with Firestore writes
-  const manifestPromise = saveProjectManifestToR2(safeId, {
-    ...boundedJob,
-    pages: r2Pages ?? [],
-    createdAtMs: Date.now(),
-  });
-
   const docRef = doc(db, `users/${boundedJob.ownerId}/scans`, boundedJob.id);
+  const pagesSig = r2Pages
+    ? r2Pages
+        .map((p, idx) => `${idx}:${p.imageData}:${p.extractedText.length}:${p.extractedText.slice(-32)}:${p.language}`)
+        .join('|')
+    : '';
 
   const recreateJob = async () => {
+    if (isScanDeleted(boundedJob.ownerId, boundedJob.id)) return;
     await deleteDoc(docRef).catch(() => {});
     knownScanMeta.delete(docKey);
+    lastSyncedPagesSigByKey.delete(docKey);
+    if (isScanDeleted(boundedJob.ownerId, boundedJob.id)) return;
     await writeNewScanDocOnly(
       boundedJob.ownerId,
       boundedJob.id,
@@ -675,9 +686,11 @@ async function runUpsertProjectJob(
         isNewScan: true,
       });
     }
+    if (pagesSig) lastSyncedPagesSigByKey.set(docKey, pagesSig);
   };
 
   const firestoreTask = async () => {
+    if (isScanDeleted(boundedJob.ownerId, boundedJob.id)) return;
     let known = knownScanMeta.get(docKey);
     if (!known) {
       // Fast path for brand-new scan IDs: create immediately without extra getDoc round-trip
@@ -695,6 +708,7 @@ async function runUpsertProjectJob(
             isNewScan: true,
           });
         }
+        if (pagesSig) lastSyncedPagesSigByKey.set(docKey, pagesSig);
         return;
       } catch (err) {
         if (!isPermissionDeniedError(err)) {
@@ -713,12 +727,16 @@ async function runUpsertProjectJob(
       }
     }
 
+    if (isScanDeleted(boundedJob.ownerId, boundedJob.id)) return;
+
     const backChanged =
       boundedJob.scanType === 'nid' && safeBack !== (known.backImageData || '');
     if (known.printStatus === 'printed' || backChanged) {
       await recreateJob();
       return;
     }
+
+    const pagesChanged = Boolean(r2Pages && pagesSig !== lastSyncedPagesSigByKey.get(docKey));
 
     try {
       await Promise.all([
@@ -735,10 +753,13 @@ async function runUpsertProjectJob(
           frontImageData: boundedJob.frontImageData,
           pageCount: boundedJob.pageCount,
         }),
-        r2Pages
+        pagesChanged && r2Pages
           ? saveScanDocumentPages(boundedJob.ownerId, boundedJob.id, r2Pages, adjustedExpiresAt)
           : Promise.resolve(),
       ]);
+      if (pagesChanged && pagesSig) {
+        lastSyncedPagesSigByKey.set(docKey, pagesSig);
+      }
     } catch (error) {
       if (isNotFoundError(error) || isPermissionDeniedError(error)) {
         await recreateJob();
@@ -749,7 +770,6 @@ async function runUpsertProjectJob(
   };
 
   await Promise.all([
-    manifestPromise,
     firestoreTask(),
     upsertCachedScanLocally(boundedJob.ownerId, boundedJob as ScanJob, r2Pages),
   ]);
@@ -898,33 +918,49 @@ export async function markScanAsPrinted(uid: string, scanId: string): Promise<vo
   }
 }
 
-export async function deleteScanJob(uid: string, scanId: string): Promise<void> {
+export async function deleteScanJob(
+  uid: string,
+  scanId: string,
+  options?: { pageCount?: number }
+): Promise<void> {
+  markScanDeleted(uid, scanId);
   knownScanMeta.delete(`${uid}:${scanId}`);
-  await removeCachedScanLocally(uid, scanId);
-  await removePendingSyncEntry(uid, scanId);
-  await removeCachedScanLocally(LOCAL_PROJECTS_UID, scanId);
-  await removePendingSyncEntry(LOCAL_PROJECTS_UID, scanId);
+  lastSyncedPagesSigByKey.delete(`${uid}:${scanId}`);
+  await Promise.all([
+    removeCachedScanLocally(uid, scanId),
+    removePendingSyncEntry(uid, scanId),
+    removeCachedScanLocally(LOCAL_PROJECTS_UID, scanId),
+    removePendingSyncEntry(LOCAL_PROJECTS_UID, scanId),
+  ]);
   if (uid === LOCAL_PROJECTS_UID) return;
 
   const path = `users/${uid}/scans/${scanId}`;
   const pagesPath = `${path}/pages`;
+
+  const deleteParentPromise = deleteDoc(doc(db, `users/${uid}/scans`, scanId)).catch((error) => {
+    if (isNotFoundError(error)) return;
+    handleFirestoreError(error, OperationType.DELETE, path);
+  });
+
+  const deletePagesPromise =
+    options?.pageCount !== undefined && options.pageCount <= 1
+      ? Promise.resolve()
+      : getDocs(query(collection(db, pagesPath), where('ownerId', '==', uid), limit(50)))
+          .then(async (pagesSnap) => {
+            if (pagesSnap.empty) return;
+            const batch = writeBatch(db);
+            for (const pDoc of pagesSnap.docs) {
+              batch.delete(pDoc.ref);
+            }
+            await batch.commit();
+          })
+          .catch(() => {});
+
   const r2DeletePromise = deleteProjectFromR2(scanId).catch((err) => {
     console.warn('Cloudflare R2 delete warning:', err);
   });
 
-  try {
-    const pagesSnap = await getDocs(query(collection(db, pagesPath), where('ownerId', '==', uid), limit(50)));
-    const batch = writeBatch(db);
-    for (const pDoc of pagesSnap.docs) {
-      batch.delete(pDoc.ref);
-    }
-    batch.delete(doc(db, `users/${uid}/scans`, scanId));
-    await batch.commit();
-  } catch (error) {
-    await r2DeletePromise;
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
-  await r2DeletePromise;
+  await Promise.all([deleteParentPromise, deletePagesPromise, r2DeletePromise]);
 }
 
 export async function sweepExpiredProjects(uid: string): Promise<void> {

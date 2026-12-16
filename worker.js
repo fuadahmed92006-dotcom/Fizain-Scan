@@ -502,8 +502,10 @@ export default {
       }
 
       if (request.method === 'DELETE') {
-        const deletedFiles = await deletePrefix(env.BUCKET, `${userPrefix}${scanId}/`);
-        await env.BUCKET.delete(manifestKey);
+        const [deletedFiles] = await Promise.all([
+          deletePrefix(env.BUCKET, `${userPrefix}${scanId}/`),
+          env.BUCKET.delete(manifestKey),
+        ]);
         return jsonResponse(request, env, 200, {
           ok: true,
           scanId,

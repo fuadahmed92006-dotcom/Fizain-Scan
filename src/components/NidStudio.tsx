@@ -42,6 +42,7 @@ import {
 import {
   clearStudioDraft,
   enqueuePendingSync,
+  isScanDeleted,
   LOCAL_PROJECTS_UID,
   loadStudioDraft,
   ONE_HOUR_MS,
@@ -309,6 +310,7 @@ export function NidStudio({
 
   useEffect(() => {
     if (editingJob && editingJob.scanType === 'nid') {
+      lastCompletedSyncSigRef.current = '';
       setTitle(editingJob.title);
       setCopies(editingJob.copies);
       setPickupCode(editingJob.pickupCode);
@@ -943,11 +945,13 @@ export function NidStudio({
 
   // Real-time automatic Google account sync whenever NID sides or settings update
   const lastAutoSyncedSigRef = useRef<string>('');
+  const lastCompletedSyncSigRef = useRef<string>('');
   const lastAutoSyncedImgSigRef = useRef<string>('');
   const loadedSyncedKeyRef = useRef<string>('');
   const lastPushNotifiedKeyRef = useRef<string>('');
   useEffect(() => {
     if (!draftHydrated || !user || (!front && !back)) return;
+    if (savedIdRef.current && isScanDeleted(user.uid, savedIdRef.current)) return;
     const imgSig = `${front ? `${front.enhanced.length}:${front.enhanced.slice(-48)}` : ''}|${back ? `${back.enhanced.length}:${back.enhanced.slice(-48)}` : ''}`;
     const sig = `${user.uid}|${imgSig}|${title}|${colorMode}|${copies}|${pickupCode}`;
 
@@ -957,6 +961,7 @@ export function NidStudio({
       if (loadedSyncedKeyRef.current !== loadedKey) {
         loadedSyncedKeyRef.current = loadedKey;
         lastAutoSyncedSigRef.current = sig;
+        lastCompletedSyncSigRef.current = sig;
         lastAutoSyncedImgSigRef.current = imgSig;
         return;
       }
@@ -967,7 +972,7 @@ export function NidStudio({
     if (sig === lastAutoSyncedSigRef.current) return;
 
     const imageChanged = imgSig !== lastAutoSyncedImgSigRef.current;
-    const debounceMs = imageChanged ? 120 : 350;
+    const debounceMs = imageChanged ? 30 : 250;
     let cancelled = false;
 
     const timer = window.setTimeout(() => {
@@ -978,6 +983,7 @@ export function NidStudio({
           if (cancelled || (!rawFront && !rawBack)) return;
 
           const id = savedIdRef.current || `nid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          if (isScanDeleted(user.uid, id)) return;
           const expiresAtMs = Date.now() + ONE_HOUR_MS - 30_000;
           const jobPayload: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
             id,
@@ -1014,6 +1020,7 @@ export function NidStudio({
 
           try {
             await upsertProjectJob(jobPayload);
+            lastCompletedSyncSigRef.current = sig;
             await removePendingSyncEntry(user.uid, id);
             onOfflineSaved?.(jobPayload as ScanJob);
             const pushKey = `${id}:${Boolean(rawFront)}:${Boolean(rawBack)}:${jobPayload.title}`;
@@ -1178,15 +1185,21 @@ export function NidStudio({
 
       try {
         const isUpdate = Boolean(savedId);
-        await upsertProjectJob(jobPayload);
+        const currentImgSig = `${front.enhanced.length}:${front.enhanced.slice(-48)}|${back.enhanced.length}:${back.enhanced.slice(-48)}`;
+        const currentSig = `${user.uid}|${currentImgSig}|${title}|${colorMode}|${copies}|${pickupCode}`;
+        if (!(isUpdate && lastCompletedSyncSigRef.current === currentSig)) {
+          await upsertProjectJob(jobPayload);
+          lastCompletedSyncSigRef.current = currentSig;
+          lastAutoSyncedSigRef.current = currentSig;
+        }
         await upsertCachedScanLocally(user.uid, jobPayload as ScanJob);
         await removePendingSyncEntry(user.uid, id);
         await clearStudioDraft('nid', ownerUid);
         setSavedId(id);
         setStatusMessage(
           isUpdate
-            ? 'Updated synced NID project in Cloudflare R2 & Firebase.'
-            : 'Saved to Cloudflare R2 & synced across devices for 1 hour.'
+            ? 'Updated synced NID project in Firebase & Cloudflare R2.'
+            : 'Saved to Firebase & Cloudflare R2 · Synced across devices for 1 hour.'
         );
         onSaved(id, pickupCode);
         void notifyScanDevices(user, {
@@ -1304,6 +1317,8 @@ export function NidStudio({
     setBrightness(DEFAULT_NID_BRIGHTNESS);
     setPageOrientation('portrait');
     setSavedId(null);
+    lastAutoSyncedSigRef.current = '';
+    lastCompletedSyncSigRef.current = '';
     setPickupCode(makePickupCode());
     setStatusMessage(null);
     setErrorMessage(null);

@@ -27,16 +27,17 @@ import {
   clearStudioDraft,
   enqueuePendingSync,
   getPendingSyncEntries,
+  isScanDeleted,
   LOCAL_PROJECTS_UID,
   loadCachedScansLocally,
   loadStudioDraft,
   loadWorkspaceState,
+  markScanDeleted,
   ONE_HOUR_MS,
   removePendingSyncEntry,
   saveWorkspaceState,
   upsertCachedScanLocally,
 } from './lib/localDraftStore';
-import { listProjectsFromR2 } from './lib/r2Storage';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { NidStudio } from './components/NidStudio';
 import { DocumentStudio } from './components/DocumentStudio';
@@ -150,13 +151,13 @@ function FizainScanWorkspace() {
 
       const byId = new Map<string, ScanJob>();
       for (const item of baseItems) {
-        if (item.ownerId === uid && item.expiresAtMs > now) {
+        if (item.ownerId === uid && item.expiresAtMs > now && !isScanDeleted(uid, item.id)) {
           byId.set(item.id, item);
         }
       }
       // Pending local updates take precedence over stale cloud snapshots until flushed
       for (const entry of pending) {
-        if (entry.job.ownerId === uid && entry.expiresAtMs > now) {
+        if (entry.job.ownerId === uid && entry.expiresAtMs > now && !isScanDeleted(uid, entry.job.id)) {
           byId.set(entry.job.id, entry.job as ScanJob);
         }
       }
@@ -462,13 +463,9 @@ function FizainScanWorkspace() {
       }
     );
 
-    // 2. Hydrate from Cloudflare R2 + sweep expired (>1h) projects across both Firestore & R2
+    // 2. Sweep expired (>1h) projects & promote any local drafts to Firestore
     void (async () => {
       await sweepExpiredProjects(uid);
-      const r2Projects = await listProjectsFromR2<ScanJob>().catch(() => []);
-      if (active && r2Projects.length > 0 && auth.currentUser?.uid === uid && !hasFirestoreSnapshotRef.current) {
-        await mergeWithLocalFallback(uid, r2Projects);
-      }
       if (!active || auth.currentUser?.uid !== uid) return;
       await ensureDraftsPromoted(uid);
       await claimLocalProjectsForUser(uid);
@@ -765,12 +762,20 @@ function FizainScanWorkspace() {
     setEditingJob(null);
   }, []);
 
+  const handleProjectDeleted = useCallback((scanId: string) => {
+    const uid = auth.currentUser?.uid ?? LOCAL_PROJECTS_UID;
+    markScanDeleted(uid, scanId);
+    latestCloudScansRef.current = latestCloudScansRef.current.filter((s) => s.id !== scanId);
+    setScans((prev) => prev.filter((s) => s.id !== scanId));
+    setEditingJob((prev) => (prev?.id === scanId ? null : prev));
+  }, []);
+
   const handleNidSaved = useCallback((_id: string, code: string) => {
-    setNotice(`NID project saved to Cloudflare R2 (Ref ${code}) · Auto-deletes after 1 hour.`);
+    setNotice(`NID project saved to Firebase & R2 (Ref ${code}) · Auto-deletes after 1 hour.`);
   }, []);
 
   const handleDocSaved = useCallback((_id: string, code: string) => {
-    setNotice(`Document project saved to Cloudflare R2 (Ref ${code}) · Auto-deletes after 1 hour.`);
+    setNotice(`Document project saved to Firebase & R2 (Ref ${code}) · Auto-deletes after 1 hour.`);
   }, []);
 
   return (
@@ -1141,7 +1146,7 @@ function FizainScanWorkspace() {
           </div>
         ) : null}
 
-        {/* Saved 1-Hour Projects (backed by Cloudflare R2 & Firebase) */}
+        {/* Saved 1-Hour Projects (synced in real time via Firebase & R2 image storage) */}
         {(user || scans.length > 0) && (scans.length > 0 || !cameraOpen) && (
           <SyncQueuePanel
             uid={activeUid}
@@ -1151,6 +1156,7 @@ function FizainScanWorkspace() {
             onEditJob={handleEditJob}
             onStartNewScan={openFreshCameraOptions}
             onProjectsChanged={() => void refreshLocalProjects(activeUid)}
+            onProjectDeleted={handleProjectDeleted}
           />
         )}
 

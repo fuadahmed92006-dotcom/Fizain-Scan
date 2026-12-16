@@ -48,6 +48,7 @@ import { extractNameFromText } from '../lib/nameExtractor';
 import {
   clearStudioDraft,
   enqueuePendingSync,
+  isScanDeleted,
   loadJobPageScales,
   LOCAL_PROJECTS_UID,
   loadStudioDraft,
@@ -170,6 +171,7 @@ export function DocumentStudio({
   const colorModeRef = useRef<ColorMode>(colorMode);
   const draftExpiresAtRef = useRef<number | undefined>(undefined);
   const lastAutoSyncedSigRef = useRef<string>('');
+  const lastCompletedSyncSigRef = useRef<string>('');
   const lastPushNotifiedKeyRef = useRef<string>('');
   const reprocessSeqRef = useRef<Record<string, number>>({});
   const sliderTimerRef = useRef<Record<string, number>>({});
@@ -344,6 +346,7 @@ export function DocumentStudio({
     }
 
     let cancelled = false;
+    lastCompletedSyncSigRef.current = '';
     setTitle(editingJob.title);
     setCopies(editingJob.copies);
     setPickupCode(editingJob.pickupCode);
@@ -889,6 +892,7 @@ export function DocumentStudio({
   // Real-time automatic Google account sync whenever pages or settings update
   useEffect(() => {
     if (!draftHydrated || !user || pages.length === 0) return;
+    if (savedIdRef.current && isScanDeleted(user.uid, savedIdRef.current)) return;
     const readyPages = pages.every((p) => Boolean(p.enhancedImage));
     if (!readyPages) return;
 
@@ -907,6 +911,7 @@ export function DocumentStudio({
       if (loadedSyncedKeyRef.current !== loadedKey) {
         loadedSyncedKeyRef.current = loadedKey;
         lastAutoSyncedSigRef.current = sig;
+        lastCompletedSyncSigRef.current = sig;
         lastAutoSyncedImgSigRef.current = imgSig;
         return;
       }
@@ -916,7 +921,7 @@ export function DocumentStudio({
     if (sig === lastAutoSyncedSigRef.current) return;
 
     const imageChanged = imgSig !== lastAutoSyncedImgSigRef.current;
-    const debounceMs = imageChanged ? 120 : 350;
+    const debounceMs = imageChanged ? 30 : 250;
     let cancelled = false;
 
     const timer = window.setTimeout(() => {
@@ -938,6 +943,7 @@ export function DocumentStudio({
             .slice(0, 25000);
           const id =
             savedIdRef.current || `doc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          if (isScanDeleted(user.uid, id)) return;
           const expiresAtMs = Date.now() + ONE_HOUR_MS - 30_000;
           const jobPayload: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
             id,
@@ -975,6 +981,7 @@ export function DocumentStudio({
 
           try {
             await upsertProjectJob(jobPayload, r2Pages);
+            lastCompletedSyncSigRef.current = sig;
             await removePendingSyncEntry(user.uid, id);
             onOfflineSaved?.(jobPayload as ScanJob);
             const pushKey = `${id}:${r2Pages.length}:${jobPayload.title}`;
@@ -1160,7 +1167,19 @@ export function DocumentStudio({
 
       try {
         const isUpdate = Boolean(savedId);
-        await upsertProjectJob(jobPayload, r2Pages);
+        const currentImgSig = pages
+          .map((p) => {
+            const img = p.enhancedImage || '';
+            return `${p.id}:${img.length}:${img.slice(-48)}`;
+          })
+          .join(',');
+        const currentTextSig = pages.map((p) => `${p.extractedText.length}:${p.extractedText.slice(-32)}`).join(',');
+        const currentSig = `${user.uid}|${currentImgSig}|${currentTextSig}|${title}|${colorMode}|${copies}|${pickupCode}`;
+        if (!(isUpdate && lastCompletedSyncSigRef.current === currentSig)) {
+          await upsertProjectJob(jobPayload, r2Pages);
+          lastCompletedSyncSigRef.current = currentSig;
+          lastAutoSyncedSigRef.current = currentSig;
+        }
         await upsertCachedScanLocally(user.uid, jobPayload as ScanJob, r2Pages);
         saveJobPageScales(id, pages.map((p) => p.pageScale ?? 100));
         await removePendingSyncEntry(user.uid, id);
@@ -1168,8 +1187,8 @@ export function DocumentStudio({
         setSavedId(id);
         setStatusMessage(
           isUpdate
-            ? `Updated synced ${r2Pages.length === 1 ? 'document' : `${r2Pages.length}-page document`} in Cloudflare R2 & Projects.`
-            : `Saved ${r2Pages.length === 1 ? 'document' : `${r2Pages.length}-page document`} to Cloudflare R2. Auto-deletes after 1 hour.`
+            ? `Updated synced ${r2Pages.length === 1 ? 'document' : `${r2Pages.length}-page document`} in Firebase & Cloudflare R2.`
+            : `Saved ${r2Pages.length === 1 ? 'document' : `${r2Pages.length}-page document`} to Firebase & Cloudflare R2. Auto-deletes after 1 hour.`
         );
         onSaved(id, pickupCode);
         void notifyScanDevices(user, {
@@ -1294,6 +1313,7 @@ export function DocumentStudio({
     setTitleEditedManually(false);
     setSavedId(null);
     lastAutoSyncedSigRef.current = '';
+    lastCompletedSyncSigRef.current = '';
     setPickupCode(makePickupCode());
     setStatusMessage(null);
     setErrorMessage(null);

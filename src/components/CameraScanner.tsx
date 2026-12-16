@@ -211,24 +211,11 @@ export function CameraScanner({
   }, [manualPending]);
 
   useEffect(() => {
-    let orientTimer: number | null = null;
     const updateViewportOrient = () => {
       const nextLandscape = window.innerWidth >= window.innerHeight;
       setIsLandscapeViewport(nextLandscape);
-      const v = videoRef.current;
       if (nextLandscape !== lastLandscapeRef.current) {
         lastLandscapeRef.current = nextLandscape;
-        liveMetaRef.current = {};
-        aiCornersRef.current = null;
-        aiStatusRef.current = null;
-        if (orientTimer) window.clearTimeout(orientTimer);
-        orientTimer = window.setTimeout(() => {
-          const streamLandscape =
-            v && v.videoWidth && v.videoHeight ? v.videoWidth >= v.videoHeight : nextLandscape;
-          if (streamRef.current && streamLandscape !== nextLandscape) {
-            void startCameraRef.current?.(facingMode);
-          }
-        }, 220);
       }
     };
     const handleDeviceOrientation = (ev: DeviceOrientationEvent) => {
@@ -261,31 +248,18 @@ export function CameraScanner({
     window.addEventListener('orientationchange', updateViewportOrient);
     screen.orientation?.addEventListener?.('change', updateViewportOrient);
 
-    const orientationApi = screen.orientation as unknown as {
-      lock?: (orientation: string) => Promise<void>;
-      unlock?: () => void;
-    };
     if (mode === 'nid') {
-      void orientationApi?.lock?.('landscape')?.catch?.(() => {});
       window.addEventListener('deviceorientation', handleDeviceOrientation);
       window.addEventListener('devicemotion', handleDeviceMotion);
     }
     return () => {
-      if (orientTimer) window.clearTimeout(orientTimer);
       window.removeEventListener('resize', updateViewportOrient);
       window.removeEventListener('orientationchange', updateViewportOrient);
       screen.orientation?.removeEventListener?.('change', updateViewportOrient);
       window.removeEventListener('deviceorientation', handleDeviceOrientation);
       window.removeEventListener('devicemotion', handleDeviceMotion);
-      if (mode === 'nid') {
-        try {
-          orientationApi?.unlock?.();
-        } catch {
-          // Ignore unlock failures on browsers that don't support locking
-        }
-      }
     };
-  }, [facingMode, mode]);
+  }, [mode]);
 
   const stopStream = useCallback(() => {
     if (streamRef.current) {
@@ -336,13 +310,12 @@ export function CameraScanner({
       setCameraError(null);
 
       try {
-        const isPortraitScreen = window.innerHeight >= window.innerWidth;
-        const targetRatio = isPortraitScreen ? 9 / 16 : 16 / 9;
+        const targetRatio = 9 / 16;
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: requestedFacing },
-            width: { ideal: isPortraitScreen ? 1440 : 2560 },
-            height: { ideal: isPortraitScreen ? 2560 : 1440 },
+            width: { ideal: 1080 },
+            height: { ideal: 1920 },
             aspectRatio: { ideal: targetRatio },
           },
           audio: false,
@@ -353,12 +326,12 @@ export function CameraScanner({
           const curSet = videoTrack.getSettings();
           if (curSet.width && curSet.height) {
             const curRatio = curSet.width / curSet.height;
-            if (Math.abs(curRatio - targetRatio) > 0.1) {
+            if (Math.abs(curRatio - targetRatio) > 0.08) {
               await videoTrack
                 .applyConstraints({
                   aspectRatio: { ideal: targetRatio },
-                  width: { ideal: isPortraitScreen ? 1080 : 1920 },
-                  height: { ideal: isPortraitScreen ? 1920 : 1080 },
+                  width: { ideal: 1080 },
+                  height: { ideal: 1920 },
                 })
                 .catch(() => {});
             }
@@ -477,27 +450,22 @@ export function CameraScanner({
     };
   }, [facingMode, startCamera, stopStream]);
 
-  // Fill full screen edge-to-edge in 9:16 portrait / 16:9 horizontal when orientations align without heavy zoom crop
+  // Always keep live camera viewfinder strictly 9:16 (like Google Drive Scan), centered inside the scanner stage
   const videoDisplayLayout = useMemo(() => {
     const cw = Math.max(100, viewportSize.w);
     const ch = Math.max(100, viewportSize.h);
-    if (!videoDims || !videoDims.w || !videoDims.h) {
-      return { w: cw, h: ch, isCover: false };
+    const targetAspect = 9 / 16;
+    let w: number;
+    let h: number;
+    if (cw / ch > targetAspect) {
+      h = ch;
+      w = Math.max(100, Math.round(ch * targetAspect));
+    } else {
+      w = cw;
+      h = Math.max(100, Math.round(cw / targetAspect));
     }
-    const vRatio = videoDims.w / videoDims.h;
-    const cRatio = cw / ch;
-    const sameOrientation = (videoDims.w >= videoDims.h) === (cw >= ch);
-    const ratioStretch = Math.max(vRatio / cRatio, cRatio / vRatio);
-    if (sameOrientation && ratioStretch <= 1.38) {
-      return { w: cw, h: ch, isCover: true };
-    }
-    const containScale = Math.min(cw / videoDims.w, ch / videoDims.h);
-    return {
-      w: Math.max(100, Math.round(videoDims.w * containScale)),
-      h: Math.max(100, Math.round(videoDims.h * containScale)),
-      isCover: false,
-    };
-  }, [videoDims, viewportSize]);
+    return { w, h, isCover: true };
+  }, [viewportSize]);
 
   const handleToggleWideZoom = useCallback(async () => {
     const track = streamRef.current?.getVideoTracks()[0];
@@ -514,14 +482,14 @@ export function CameraScanner({
     }
   }, [hardwareMinZoom, wideZoomActive]);
 
-  // Extract exact visible sensor sub-region so live corner probes & overlays align 1:1 with full-screen display
+  // Extract exact visible 9:16 sensor sub-region so live corner probes & overlays align 1:1 with the 9:16 viewfinder
   const getVisibleSourceRegion = useCallback(
     (srcW: number, srcH: number) => {
       if (!videoDisplayLayout.isCover) {
         return { sx: 0, sy: 0, sw: srcW, sh: srcH, cw: srcW, ch: srcH };
       }
-      const cw = Math.max(100, viewportSize.w);
-      const ch = Math.max(100, viewportSize.h);
+      const cw = Math.max(100, videoDisplayLayout.w);
+      const ch = Math.max(100, videoDisplayLayout.h);
       const coverScale = Math.max(cw / srcW, ch / srcH);
       const sw = Math.min(srcW, Math.max(64, Math.round(cw / coverScale)));
       const sh = Math.min(srcH, Math.max(64, Math.round(ch / coverScale)));
@@ -529,7 +497,7 @@ export function CameraScanner({
       const sy = Math.max(0, Math.round((srcH - sh) / 2));
       return { sx, sy, sw, sh, cw: sw, ch: sh };
     },
-    [videoDisplayLayout.isCover, viewportSize.h, viewportSize.w]
+    [videoDisplayLayout.h, videoDisplayLayout.isCover, videoDisplayLayout.w]
   );
 
   const mapViewportQuadToSensorQuad = useCallback(
@@ -563,6 +531,7 @@ export function CameraScanner({
         let fovScaleX = 1;
         let fovScaleY = 1;
 
+        let alreadyCroppedToViewport = false;
         const ImageCaptureCtor = (window as unknown as { ImageCapture?: new (t: MediaStreamTrack) => ImageCaptureLike })
           .ImageCapture;
         const track = streamRef.current?.getVideoTracks()[0];
@@ -598,17 +567,43 @@ export function CameraScanner({
               const vRatio = vW / Math.max(1, vH);
               const pRatio = dw / Math.max(1, dh);
               if ((dw >= dh) === videoIsLandscape && Math.abs(pRatio - vRatio) <= 0.34) {
-                photoW = dw;
-                photoH = dh;
-                capturedUrl = url;
-                if (Math.abs(pRatio - vRatio) > 0.03) {
-                  // Remap center-cropped 9:16/16:9 preview coordinates into full 3:4/4:3 photo sensor coordinates
-                  if (pRatio > vRatio) {
-                    fovScaleX = vRatio / pRatio;
-                    fovOffsetX = (1 - fovScaleX) * 0.5;
-                  } else {
-                    fovScaleY = pRatio / vRatio;
-                    fovOffsetY = (1 - fovScaleY) * 0.5;
+                if (dw > dh) {
+                  // Landscape sensor (e.g. desktop webcam): crop to the exact center 9:16 portrait viewfinder frame
+                  const cropRegion = getVisibleSourceRegion(dw, dh);
+                  const cropCanvas = document.createElement('canvas');
+                  cropCanvas.width = cropRegion.sw;
+                  cropCanvas.height = cropRegion.sh;
+                  const cropCtx = cropCanvas.getContext('2d');
+                  if (cropCtx) {
+                    cropCtx.drawImage(
+                      decoded,
+                      cropRegion.sx,
+                      cropRegion.sy,
+                      cropRegion.sw,
+                      cropRegion.sh,
+                      0,
+                      0,
+                      cropRegion.sw,
+                      cropRegion.sh
+                    );
+                    capturedUrl = cropCanvas.toDataURL('image/jpeg', 0.99);
+                    photoW = cropRegion.sw;
+                    photoH = cropRegion.sh;
+                    alreadyCroppedToViewport = true;
+                  }
+                } else {
+                  photoW = dw;
+                  photoH = dh;
+                  capturedUrl = url;
+                  if (Math.abs(pRatio - vRatio) > 0.03) {
+                    // Remap center-cropped 9:16 preview coordinates into full 3:4 photo sensor coordinates
+                    if (pRatio > vRatio) {
+                      fovScaleX = vRatio / pRatio;
+                      fovOffsetX = (1 - fovScaleX) * 0.5;
+                    } else {
+                      fovScaleY = pRatio / vRatio;
+                      fovOffsetY = (1 - fovScaleY) * 0.5;
+                    }
                   }
                 }
               }
@@ -619,49 +614,54 @@ export function CameraScanner({
         }
 
         if (!capturedUrl) {
+          const region = getVisibleSourceRegion(vW, vH);
           const canvas = document.createElement('canvas');
-          canvas.width = vW;
-          canvas.height = vH;
+          canvas.width = region.sw;
+          canvas.height = region.sh;
           const ctx = canvas.getContext('2d', { willReadFrequently: true });
           if (!ctx) return;
 
           const grabSharpFrame = () => {
-            ctx.drawImage(video, 0, 0, vW, vH);
-            const pw = Math.min(240, vW);
-            const ph = Math.min(160, vH);
-            const px = Math.max(0, Math.round((vW - pw) * 0.5));
-            const py = Math.max(0, Math.round((vH - ph) * 0.5));
+            ctx.drawImage(video, region.sx, region.sy, region.sw, region.sh, 0, 0, region.sw, region.sh);
+            const pw = Math.min(240, region.sw);
+            const ph = Math.min(160, region.sh);
+            const px = Math.max(0, Math.round((region.sw - pw) * 0.5));
+            const py = Math.max(0, Math.round((region.sh - ph) * 0.5));
             return computeNativeSharpnessScore(ctx.getImageData(px, py, pw, ph).data, pw, ph).score;
           };
 
           let bestScore = grabSharpFrame();
           // Sample up to 3 rapid frames spaced 30ms apart on manual tap, motion, or borderline sharpness and keep the crispest
           if (openManualEditor || latestMotionMadRef.current >= 1.8 || bestScore < 14) {
-            let bestData = ctx.getImageData(0, 0, vW, vH);
+            let bestData = ctx.getImageData(0, 0, region.sw, region.sh);
             for (let b = 0; b < 2; b++) {
               await new Promise((r) => window.setTimeout(r, 30));
               const nextScore = grabSharpFrame();
               if (nextScore > bestScore + 0.35) {
                 bestScore = nextScore;
-                bestData = ctx.getImageData(0, 0, vW, vH);
+                bestData = ctx.getImageData(0, 0, region.sw, region.sh);
               }
             }
             ctx.putImageData(bestData, 0, 0);
           }
           capturedUrl = canvas.toDataURL('image/jpeg', 0.99);
-          photoW = vW;
-          photoH = vH;
+          photoW = region.sw;
+          photoH = region.sh;
+          alreadyCroppedToViewport = true;
         }
 
-        const vpMapped = detectedViewportQuad
-          ? mapViewportQuadToSensorQuad(detectedViewportQuad, vW, vH)
-          : null;
-        let sensorQuad = vpMapped
-          ? (vpMapped.map((p) => ({
+        let sensorQuad: QuadPoints | null = null;
+        if (detectedViewportQuad) {
+          if (alreadyCroppedToViewport) {
+            sensorQuad = detectedViewportQuad;
+          } else {
+            const vpMapped = mapViewportQuadToSensorQuad(detectedViewportQuad, vW, vH);
+            sensorQuad = vpMapped.map((p) => ({
               x: Math.max(0.005, Math.min(0.995, fovOffsetX + p.x * fovScaleX)),
               y: Math.max(0.005, Math.min(0.995, fovOffsetY + p.y * fovScaleY)),
-            })) as QuadPoints)
-          : null;
+            })) as QuadPoints;
+          }
+        }
 
         const scanTypeMode = mode === 'nid' ? 'nid' : 'document';
         if (sensorQuad && !openManualEditor) {
@@ -710,7 +710,7 @@ export function CameraScanner({
         setCapturing(false);
       }
     },
-    [cameraActive, disabled, mapViewportQuadToSensorQuad, mode, onCapture, stopStream]
+    [cameraActive, disabled, getVisibleSourceRegion, mapViewportQuadToSensorQuad, mode, onCapture, stopStream]
   );
 
   // 1) 60fps corner interpolation for clean, jitter-free perspective brackets
@@ -1278,43 +1278,27 @@ export function CameraScanner({
     );
   }
 
-  const isWideViewfinder = videoDisplayLayout.w >= videoDisplayLayout.h;
-
   const targetGuideEl =
     cameraActive && !liveQuad ? (
-      <div
-        className={`pointer-events-none absolute inset-0 flex items-center justify-center ${
-          isLandscapeViewport ? 'px-24 py-12' : 'px-5 pt-16 pb-28'
-        }`}
-      >
+      <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-5 py-10">
         {mode === 'nid' ? (
-          isLandscapeViewport || isWideViewfinder ? (
-            <div className="h-[76%] max-w-[82%] aspect-[1.586/1] border-2 border-dashed border-sky-300/80 rounded-xl flex items-center justify-center bg-sky-500/5">
-              <span className="px-3 py-1 rounded-md bg-black/55 text-xs font-medium text-sky-100">
-                Align Full NID Card Here
-              </span>
-            </div>
-          ) : (
-            <div
-              className={`${
-                physicalHorizontal
-                  ? 'h-[68%] max-w-[84%] aspect-[1/1.586]'
-                  : 'w-[84%] max-w-[420px] aspect-[1.586/1]'
-              } border-2 border-dashed border-sky-300/80 rounded-xl flex items-center justify-center bg-sky-500/5 transition-all duration-200`}
+          <div
+            className={`${
+              physicalHorizontal
+                ? 'h-[68%] max-w-[84%] aspect-[1/1.586]'
+                : 'w-[86%] max-w-[380px] aspect-[1.586/1]'
+            } border-2 border-dashed border-sky-300/80 rounded-xl flex items-center justify-center bg-sky-500/5 transition-all duration-200`}
+          >
+            <span
+              className={`px-3 py-1 rounded-md bg-black/55 text-xs font-medium text-sky-100 whitespace-nowrap ${
+                physicalHorizontal ? '-rotate-90' : ''
+              }`}
             >
-              <span
-                className={`px-3 py-1 rounded-md bg-black/55 text-xs font-medium text-sky-100 whitespace-nowrap ${
-                  physicalHorizontal ? '-rotate-90' : ''
-                }`}
-              >
-                {physicalHorizontal ? 'Full NID Area (Horizontal)' : 'Fit Full NID · Rotate Sideways'}
-              </span>
-            </div>
-          )
-        ) : isWideViewfinder ? (
-          <div className="h-[82%] max-w-[86%] aspect-[297/210] border border-dashed border-white/45 rounded-lg" />
+              {physicalHorizontal ? 'Full NID Area (Horizontal)' : 'Align Full NID Card Here'}
+            </span>
+          </div>
         ) : (
-          <div className="h-[84%] max-w-[88%] aspect-[210/297] border border-dashed border-white/45 rounded-lg" />
+          <div className="w-[86%] max-h-[82%] aspect-[210/297] border border-dashed border-white/45 rounded-lg" />
         )}
       </div>
     ) : null;
@@ -1325,7 +1309,7 @@ export function CameraScanner({
       className="absolute inset-0 h-full w-full overflow-hidden flex items-center justify-center bg-black"
     >
       <div
-        className="relative flex items-center justify-center overflow-hidden"
+        className="relative flex items-center justify-center overflow-hidden ring-1 ring-white/15"
         style={{ width: `${videoDisplayLayout.w}px`, height: `${videoDisplayLayout.h}px` }}
       >
         <video
