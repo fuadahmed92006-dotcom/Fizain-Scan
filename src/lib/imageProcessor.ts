@@ -346,13 +346,15 @@ function applySharpen(
   w: number,
   h: number,
   amount = 0.28,
-  photoMask?: Float32Array | null
+  photoMask?: Float32Array | null,
+  smoothColors = false
 ): void {
   const copy = new Uint8ClampedArray(data);
   // Signed Int32Array === -1 keeps exact #ffffff comparisons in V8's fast 31-bit Smi path
   const copy32 = new Int32Array(copy.buffer);
   const stride = w * 4;
-  const photoAmt = Math.min(0.14, amount * 0.45);
+  const photoAmt = Math.min(0.11, amount * 0.34);
+  const colorGraphicAmt = Math.min(0.16, amount * 0.45);
   const hasPhoto = Boolean(photoMask);
   for (let y = 1; y < h - 1; y++) {
     const rowP = y * w;
@@ -368,9 +370,19 @@ function applySharpen(
       const cLum = (77 * c0 + 150 * c1 + 29 * c2) >> 8;
       // Avoid sharpening subtle residual paper-grain noise while giving dark text/edges extra crispness
       if (cLum >= 234) continue;
-      const isPhoto = hasPhoto && photoMask![pIdx] > 0.35;
-      const localAmount = isPhoto ? photoAmt : cLum < 185 ? Math.min(0.56, amount * 1.24) : amount;
-      const minDelta = isPhoto ? 7 : 5;
+      const maxC = c0 > c1 ? (c0 > c2 ? c0 : c2) : c1 > c2 ? c1 : c2;
+      const minC = c0 < c1 ? (c0 < c2 ? c0 : c2) : c1 < c2 ? c1 : c2;
+      const cSat = maxC - minC;
+      const isPhoto = hasPhoto && photoMask![pIdx] > 0.28;
+      const isSmoothColorSurface = smoothColors && !isPhoto && cSat >= 24;
+      const localAmount = isPhoto
+        ? photoAmt
+        : isSmoothColorSurface
+          ? colorGraphicAmt
+          : cLum < 185
+            ? Math.min(0.46, amount * 1.15)
+            : amount;
+      const minDelta = isPhoto || isSmoothColorSurface ? 8 : 5;
 
       const top = i - stride;
       const bot = i + stride;
@@ -554,8 +566,8 @@ function buildPhotoRegionMask(
       if (gy < minGy) minGy = gy;
       if (gy > maxGy) maxGy = gy;
     }
-    const minTiles = isNid ? 14 : 16;
-    const minSpanOk = maxGx - minGx + 1 >= 3 && maxGy - minGy + 1 >= 3;
+    const minTiles = isNid ? 10 : 8;
+    const minSpanOk = maxGx - minGx + 1 >= 2 && maxGy - minGy + 1 >= 2;
     if (comp.length >= minTiles && minSpanOk) {
       for (const idx of comp) filtered[idx] = 1;
       anyFiltered = true;
@@ -563,9 +575,9 @@ function buildPhotoRegionMask(
   }
   if (!anyFiltered) return null;
 
-  // Fill any completely enclosed highlight holes inside detected photos/portraits (e.g. bright forehead/nose)
+  // Fill any enclosed highlight/background holes inside detected photos & portraits (e.g. bright forehead/shirt/studio backdrop)
   const filled = new Uint8Array(filtered);
-  if (isNid) {
+  {
     const ext = new Uint8Array(gw * gh);
     let eHead = 0;
     let eTail = 0;
@@ -1092,21 +1104,22 @@ function stripOuterPlasticRim(
     }
   }
 
-  // Protect true full-bleed colored printed headers/banners that differ from the outside desk
-  // and continue uniformly past maxDepth inward
+  // Protect true full-bleed dark or colored printed headers/banners that differ from BOTH paper and outside desk
   if (scanType === 'document' && preIllum && outsideSides) {
     const checkSideBanner = (e: 0 | 1 | 2 | 3) => {
       if (distinctOutside[e].length < 2) return false;
       const rim = sideRims[e];
       const out = outsideSides[e];
-      if (chromaDist(rim.r, rim.g, rim.b, paperR, paperG, paperB) < 28) return false;
+      const rimPaperC = chromaDist(rim.r, rim.g, rim.b, paperR, paperG, paperB);
+      const rimPaperRgb = rgbDist(rim.r, rim.g, rim.b, paperR, paperG, paperB);
+      if (rimPaperC < 24 && rimPaperRgb < 42) return false;
       if (
-        rgbDist(rim.r, rim.g, rim.b, out.medR, out.medG, out.medB) < 34 ||
-        chromaDist(rim.r, rim.g, rim.b, out.medR, out.medG, out.medB) < 22
+        rgbDist(rim.r, rim.g, rim.b, out.medR, out.medG, out.medB) < 28 &&
+        chromaDist(rim.r, rim.g, rim.b, out.medR, out.medG, out.medB) < 18
       ) {
         return false;
       }
-      let edgeSatCnt = 0;
+      let edgeDistinctCnt = 0;
       let deepMatchCnt = 0;
       let total = 0;
       const probeD = Math.min(maxDepth, Math.floor(Math.min(w, h) * 0.25));
@@ -1118,15 +1131,18 @@ function stripOuterPlasticRim(
         const dy = e === 2 ? ey - probeD : e === 0 ? ey + probeD : ey;
         const ep = (ey * w + ex) * 4;
         const dp = (dy * w + dx) * 4;
-        if (chromaDist(data[ep], data[ep + 1], data[ep + 2], paperR, paperG, paperB) >= 26) {
-          edgeSatCnt++;
+        if (
+          chromaDist(data[ep], data[ep + 1], data[ep + 2], paperR, paperG, paperB) >= 24 ||
+          rgbDist(data[ep], data[ep + 1], data[ep + 2], paperR, paperG, paperB) >= 42
+        ) {
+          edgeDistinctCnt++;
         }
-        if (rgbDist(data[dp], data[dp + 1], data[dp + 2], rim.r, rim.g, rim.b) <= 30) {
+        if (rgbDist(data[dp], data[dp + 1], data[dp + 2], rim.r, rim.g, rim.b) <= 32) {
           deepMatchCnt++;
         }
         total++;
       }
-      return total > 0 && edgeSatCnt / total >= 0.72 && deepMatchCnt / total >= 0.65;
+      return total > 0 && edgeDistinctCnt / total >= 0.68 && deepMatchCnt / total >= 0.6;
     };
     protectedBannerSides[0] = checkSideBanner(0);
     protectedBannerSides[1] = checkSideBanner(1);
@@ -1739,7 +1755,7 @@ function removeDocumentGlitchBlotches(
       if (i32[i] === -1) continue;
       const p = i * 4;
       if (data[p] >= 238 && data[p + 1] >= 238 && data[p + 2] >= 238) continue;
-      if (hasPhoto && innerY && x > 14 && x < w - 15 && photoMask![i] >= 0.28) continue;
+      if (hasPhoto && innerY && x > 10 && x < w - 11 && photoMask![i] >= 0.14) continue;
       fg[i] = 1;
       fgCount++;
     }
@@ -1866,7 +1882,7 @@ function removeDocumentGlitchBlotches(
         lum < 238;
       if (isRustPx) {
         rustCount++;
-      } else if (sat >= (lum >= 205 ? 74 : isAgedPaper ? 56 : 38) && lum < 226) {
+      } else if (sat >= (lum >= 205 ? 64 : isAgedPaper ? 48 : 26) && lum < 226) {
         vividColorCount++;
       }
 
@@ -2647,28 +2663,37 @@ export async function processAndEnhanceScan(
 
   const contrast = options.contrast ?? (isDoc ? DEFAULT_DOC_CONTRAST : DEFAULT_NID_CONTRAST);
   const brightness = options.brightness ?? (isDoc ? DEFAULT_DOC_BRIGHTNESS : DEFAULT_NID_BRIGHTNESS);
+  const isBw = options.colorMode === 'bw';
   const minBg = isDoc ? 88 : 102;
   const wbBlend = 0.99;
   const invWbBlend = 0.01;
 
+  // In Color mode, avoid aggressive shadow/black clipping so colored headers, banners, and photos stay smooth and faithful
+  const smoothColorDoc = isDoc && !isBw;
   const baseWhite = isDoc
-    ? Math.max(206, Math.min(246, 229 - brightness * 0.5))
+    ? smoothColorDoc
+      ? Math.max(216, Math.min(246, 232 - brightness * 0.45))
+      : Math.max(206, Math.min(246, 229 - brightness * 0.5))
     : Math.max(196, Math.min(244, 224 - brightness * 0.5));
-  const baseBlack = Math.max(-10, Math.min(54, (contrast - 1.0) * 62));
+  const baseBlack = smoothColorDoc
+    ? Math.max(-8, Math.min(22, (contrast - 1.0) * 24))
+    : Math.max(-10, Math.min(54, (contrast - 1.0) * 62));
   const gammaBase = isDoc
-    ? Math.max(0.75, Math.min(1.88, Math.pow(contrast, 0.92)))
+    ? smoothColorDoc
+      ? Math.max(0.75, Math.min(1.42, Math.pow(contrast, 0.58)))
+      : Math.max(0.75, Math.min(1.88, Math.pow(contrast, 0.92)))
     : Math.max(0.75, Math.min(1.62, Math.pow(contrast, 0.78)));
-  const photoContrast = 1 + (contrast - 1) * (isNid ? 0.18 : 0.22);
-  const photoBright = brightness * (isNid ? 0.18 : 0.22);
+  const photoContrast = 1 + (contrast - 1) * (isNid ? 0.16 : 0.14);
+  const photoBright = brightness * (isNid ? 0.16 : 0.12);
 
-  // Precompute 17-bucket quantized tone-curve LUT (eliminates ~8M-11M Math.pow calls per scan)
-  const LUT_BUCKETS = 17;
+  // Precompute 33-bucket smooth tone-curve LUT (eliminates quantization banding across colored banners & gradients)
+  const LUT_BUCKETS = 33;
   const gammaLut = new Float32Array(LUT_BUCKETS * 256);
   for (let b = 0; b < LUT_BUCKETS; b++) {
     const cp = b / (LUT_BUCKETS - 1);
-    const effWhite = baseWhite + (248 - baseWhite) * cp * 0.85;
-    const effBlack = baseBlack * (1 - cp * 0.65);
-    const effGamma = 1 + (gammaBase - 1) * (1 - cp * 0.45);
+    const effWhite = baseWhite + (250 - baseWhite) * cp * (smoothColorDoc ? 0.92 : 0.85);
+    const effBlack = baseBlack * (1 - cp * (smoothColorDoc ? 0.88 : 0.65));
+    const effGamma = 1 + (gammaBase - 1) * (1 - cp * (smoothColorDoc ? 0.72 : 0.45));
     const invSpan = 1 / Math.max(32, effWhite - effBlack);
     const off = b * 256;
     for (let v = 0; v < 256; v++) {
@@ -2682,13 +2707,15 @@ export async function processAndEnhanceScan(
       nidInkLut[v] = Math.pow(1 - v / 194, 0.82) * 0.40;
     }
   }
-  // Gently deepen neutral & slightly warm gray/faded document ink while leaving near-white paper untouched
+  // Gently deepen neutral gray/faded document ink while leaving colored banners & near-white paper untouched
   const docInkLut = isDoc ? new Float32Array(217) : null;
   if (docInkLut) {
-    const inkScale = Math.max(0.28, Math.min(1.05, (contrast - 0.85) / 0.72));
+    const inkScale = smoothColorDoc
+      ? Math.max(0.24, Math.min(0.86, (contrast - 0.85) / 0.85))
+      : Math.max(0.28, Math.min(1.05, (contrast - 0.85) / 0.72));
     for (let v = 0; v <= 216; v++) {
       const fadeOut = 1 - smoothstep(148, 216, v);
-      const coreBoost = 0.42 + 0.16 * (1 - v / 216);
+      const coreBoost = (smoothColorDoc ? 0.36 : 0.42) + 0.14 * (1 - v / 216);
       docInkLut[v] = coreBoost * fadeOut * inkScale;
     }
   }
@@ -2700,7 +2727,6 @@ export async function processAndEnhanceScan(
   const bgBArr = bgGrid.b;
   const scaleX = (bgW - 1) / Math.max(1, outW);
   const scaleY = (bgH - 1) / Math.max(1, outH);
-  const isBw = options.colorMode === 'bw';
   const whiteSnapLo = isNid ? 214 : isAgedPaper ? 216 : 218;
   const whiteSnapSpan = 1 / ((isNid ? 235 : 238) - whiteSnapLo);
   const rustLumLo = isAgedPaper ? 158 : 186;
@@ -2786,22 +2812,30 @@ export async function processAndEnhanceScan(
       const nMax = nR > nG ? (nR > nB ? nR : nB) : nG > nB ? nG : nB;
       const nMin = nR < nG ? (nR < nB ? nR : nB) : nG < nB ? nG : nB;
       const nSat = nMax - nMin;
+      const nLumPre = 0.299 * nR + 0.587 * nG + 0.114 * nB;
 
       let colorProtect = 0;
-      if (nSat > 14) {
-        if (nSat >= 42) {
+      const satStart = smoothColorDoc ? 7 : 14;
+      const satSpan = smoothColorDoc ? 23 : 28;
+      if (nSat > satStart) {
+        if (nSat >= satStart + satSpan) {
           colorProtect = 1;
         } else {
-          const st = (nSat - 14) * (1 / 28);
+          const st = (nSat - satStart) / satSpan;
           colorProtect = st * st * (3 - 2 * st);
         }
+      }
+      // Protect cool navy/slate dark headers & banners even when desaturated by dim indoor light
+      if (smoothColorDoc && nB > nR + 3 && nLumPre < 168) {
+        const blueBias = Math.min(1, (nB - nR - 3) / 14);
+        if (blueBias > colorProtect) colorProtect = blueBias;
       }
 
       const pm = hasPhoto ? photoMask![p] : 0;
 
       if (isNid && nSat > 8) {
         // Fade pale pastel NID security tints into crisp white paper while preserving ink & stamps
-        const nLum = 0.299 * nR + 0.587 * nG + 0.114 * nB;
+        const nLum = nLumPre;
         if (nLum > 192 && nMin > 134 && nSat < 132) {
           const pastelBg =
             smoothstep(192, 220, nLum) *
@@ -2826,7 +2860,7 @@ export async function processAndEnhanceScan(
         nR - nG <= 68
       ) {
         // Lift only genuinely pale, strongly warm yellow/amber rust & foxing stains without fading ink
-        const nLum = 0.299 * nR + 0.587 * nG + 0.114 * nB;
+        const nLum = nLumPre;
         if (nLum > rustLumLo && nMin > rustMinLo && nSat < rustSatHi1) {
           const rustStrength =
             smoothstep(rustLumLo, rustLumHi, nLum) *
@@ -2845,7 +2879,7 @@ export async function processAndEnhanceScan(
         }
       }
 
-      const lutOff = colorProtect <= 0 ? 0 : ((colorProtect * 16 + 0.5) | 0) * 256;
+      const lutOff = colorProtect <= 0 ? 0 : ((colorProtect * (LUT_BUCKETS - 1) + 0.5) | 0) * 256;
       let cR = gammaLut[lutOff + (nR >= 255 ? 255 : nR <= 0 ? 0 : (nR + 0.5) | 0)];
       let cG = gammaLut[lutOff + (nG >= 255 ? 255 : nG <= 0 ? 0 : (nG + 0.5) | 0)];
       let cB = gammaLut[lutOff + (nB >= 255 ? 255 : nB <= 0 ? 0 : (nB + 0.5) | 0)];
@@ -2861,15 +2895,15 @@ export async function processAndEnhanceScan(
         cB += (255 - cB) * whiteSnap;
       }
 
-      // Gently deepen neutral dark & anti-aliased thin NID ink (borders, Bengali matra, slashes, barcode)
+      // Gently deepen neutral dark & anti-aliased thin ink while leaving colors smooth
       if (nidInkLut && mLum < 194 && colorProtect < 0.28) {
         const inkStrength = nidInkLut[(mLum + 0.5) | 0] * (1 - colorProtect * (1 / 0.28));
         const scaleInk = 1 - inkStrength;
         cR *= scaleInk;
         cG *= scaleInk;
         cB *= scaleInk;
-      } else if (docInkLut && mLum < 216 && colorProtect < 0.38) {
-        const inkStrength = docInkLut[(mLum + 0.5) | 0] * (1 - colorProtect * (1 / 0.38));
+      } else if (docInkLut && mLum < 216 && colorProtect < 0.34) {
+        const inkStrength = docInkLut[(mLum + 0.5) | 0] * (1 - colorProtect * (1 / 0.34));
         const scaleInk = 1 - inkStrength;
         cR *= scaleInk;
         cG *= scaleInk;
@@ -2877,9 +2911,9 @@ export async function processAndEnhanceScan(
       }
 
       if (pm > 0.001) {
-        const pR0 = (oR * 0.72 + nR * 0.28 - 128) * photoContrast + 128 + photoBright;
-        const pG0 = (oG * 0.72 + nG * 0.28 - 128) * photoContrast + 128 + photoBright;
-        const pB0 = (oB * 0.72 + nB * 0.28 - 128) * photoContrast + 128 + photoBright;
+        const pR0 = (oR * 0.42 + nR * 0.58 - 128) * photoContrast + 128 + photoBright;
+        const pG0 = (oG * 0.42 + nG * 0.58 - 128) * photoContrast + 128 + photoBright;
+        const pB0 = (oB * 0.42 + nB * 0.58 - 128) * photoContrast + 128 + photoBright;
         const pR = pR0 < 0 ? 0 : pR0 > 255 ? 255 : pR0;
         const pG = pG0 < 0 ? 0 : pG0 > 255 ? 255 : pG0;
         const pB = pB0 < 0 ? 0 : pB0 > 255 ? 255 : pB0;
@@ -2903,7 +2937,7 @@ export async function processAndEnhanceScan(
     }
   }
 
-  applySharpen(data, outW, outH, isNid ? 0.38 : 0.34, photoMask);
+  applySharpen(data, outW, outH, isNid ? 0.36 : smoothColorDoc ? 0.28 : 0.34, photoMask, smoothColorDoc);
   const allCleanedMask = stripOuterPlasticRim(
     data,
     outW,
@@ -3069,7 +3103,7 @@ export async function processAndEnhanceScan(
     }
   }
 
-  return outCanvas.toDataURL('image/jpeg', 0.92);
+  return outCanvas.toDataURL('image/jpeg', 0.95);
 }
 
 /**
@@ -3094,7 +3128,7 @@ export async function rotateImageDataUrl(
   ctx.translate(c.width / 2, c.height / 2);
   ctx.rotate((degrees * Math.PI) / 180);
   ctx.drawImage(img, -w / 2, -h / 2, w, h);
-  return c.toDataURL('image/jpeg', 0.92);
+  return c.toDataURL('image/jpeg', 0.95);
 }
 
 /**
@@ -3120,7 +3154,7 @@ export async function toGrayscaleDataUrl(dataUrl: string): Promise<string> {
     d[i + 2] = bw;
   }
   ctx.putImageData(imgData, 0, 0);
-  return c.toDataURL('image/jpeg', 0.92);
+  return c.toDataURL('image/jpeg', 0.95);
 }
 
 /**

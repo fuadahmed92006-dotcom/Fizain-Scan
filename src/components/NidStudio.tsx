@@ -45,10 +45,12 @@ import {
   LOCAL_PROJECTS_UID,
   loadStudioDraft,
   ONE_HOUR_MS,
+  peekStudioDraftSync,
   removePendingSyncEntry,
   saveStudioDraft,
   upsertCachedScanLocally,
 } from '../lib/localDraftStore';
+import { pushOverlayBackHandler } from '../lib/backNavigation';
 
 interface NidStudioProps {
   user: User | null;
@@ -131,7 +133,11 @@ export function NidStudio({
   onOfflineSaved,
   onRegisterSaveNow,
 }: NidStudioProps) {
-  const [draftHydrated, setDraftHydrated] = useState(Boolean(editingJob));
+  const [draftHydrated, setDraftHydrated] = useState(
+    () =>
+      Boolean(editingJob) ||
+      peekStudioDraftSync('nid', user?.uid ?? LOCAL_PROJECTS_UID).status !== 'unknown'
+  );
   const [title, setTitle] = useState('National ID Card');
   const [titleEditedManually, setTitleEditedManually] = useState(false);
   const [copies, setCopies] = useState(1);
@@ -205,6 +211,32 @@ export function NidStudio({
       setDraftHydrated(true);
       return;
     }
+    const peeked = peekStudioDraftSync<NidDraftPayload>('nid', ownerUid);
+    if (peeked.status === 'cleared') {
+      setDraftHydrated(true);
+      return;
+    }
+    if (peeked.status === 'memory') {
+      const d = peeked.data;
+      draftExpiresAtRef.current = peeked.expiresAtMs;
+      if (d.front || d.back) {
+        setTitle(d.title || 'National ID Card');
+        setTitleEditedManually(Boolean(d.titleEditedManually));
+        setCopies(d.copies || 1);
+        setContrast(d.contrast ?? DEFAULT_NID_CONTRAST);
+        setBrightness(d.brightness ?? DEFAULT_NID_BRIGHTNESS);
+        setPageOrientation(d.pageOrientation === 'landscape' ? 'landscape' : 'portrait');
+        setFront(d.front);
+        setBack(d.back);
+        setActiveCapture(d.activeCapture);
+        setPickupCode(d.pickupCode || makePickupCode());
+        setSavedId(d.savedId || null);
+        setStatusMessage('Restored your scanned NID (1-hour auto-delete).');
+      }
+      setDraftHydrated(true);
+      return;
+    }
+
     let cancelled = false;
     void loadStudioDraft<NidDraftPayload>('nid', ownerUid)
       .then((res) => {
@@ -935,7 +967,7 @@ export function NidStudio({
     if (sig === lastAutoSyncedSigRef.current) return;
 
     const imageChanged = imgSig !== lastAutoSyncedImgSigRef.current;
-    const debounceMs = imageChanged ? 250 : 550;
+    const debounceMs = imageChanged ? 120 : 350;
     let cancelled = false;
 
     const timer = window.setTimeout(() => {
@@ -976,9 +1008,14 @@ export function NidStudio({
             setSavedId(id);
           }
 
+          // Optimistically publish into Projects immediately while cloud sync runs
+          await upsertCachedScanLocally(user.uid, jobPayload as ScanJob);
+          onOfflineSaved?.(jobPayload as ScanJob);
+
           try {
             await upsertProjectJob(jobPayload);
             await removePendingSyncEntry(user.uid, id);
+            onOfflineSaved?.(jobPayload as ScanJob);
             const pushKey = `${id}:${Boolean(rawFront)}:${Boolean(rawBack)}:${jobPayload.title}`;
             if (lastPushNotifiedKeyRef.current !== pushKey) {
               lastPushNotifiedKeyRef.current = pushKey;
@@ -1017,7 +1054,7 @@ export function NidStudio({
     };
   }, [draftHydrated, user, front, back, title, colorMode, copies, pickupCode, editingJob?.id, onOfflineSaved]);
 
-  // Register imperative instant-save handler for Back button & Home logo clicks
+  // Register imperative instant-save handler for Back button & Home logo clicks (never blocks UI)
   useEffect(() => {
     if (!onRegisterSaveNow) return;
     onRegisterSaveNow(async () => {
@@ -1055,29 +1092,56 @@ export function NidStudio({
         expiresAtMs: Date.now() + ONE_HOUR_MS - 30_000,
       };
 
-      await upsertCachedScanLocally(targetUid, jobPayload as ScanJob);
-      if (snap.user) {
-        try {
-          await upsertProjectJob(jobPayload);
-          await removePendingSyncEntry(snap.user.uid, id);
-          void notifyScanDevices(snap.user, {
-            title: 'NID Project Ready',
-            body: `${jobPayload.title} (Ref ${snap.pickupCode})`,
-            scanId: id,
-            eventType: 'saved',
-            pickupCode: snap.pickupCode,
-          });
-        } catch {
-          await enqueuePendingSync(snap.user.uid, jobPayload);
-        }
-      } else {
-        await enqueuePendingSync(targetUid, jobPayload);
-      }
-      await clearStudioDraft('nid', snap.ownerUid);
+      await Promise.all([
+        upsertCachedScanLocally(targetUid, jobPayload as ScanJob),
+        enqueuePendingSync(targetUid, jobPayload),
+        clearStudioDraft('nid', snap.ownerUid),
+      ]);
       onOfflineSaved?.(jobPayload as ScanJob);
+
+      if (snap.user) {
+        const signedUser = snap.user;
+        void upsertProjectJob(jobPayload)
+          .then(() => removePendingSyncEntry(signedUser.uid, id))
+          .then(() => {
+            onOfflineSaved?.(jobPayload as ScanJob);
+            void notifyScanDevices(signedUser, {
+              title: 'NID Project Ready',
+              body: `${jobPayload.title} (Ref ${snap.pickupCode})`,
+              scanId: id,
+              eventType: 'saved',
+              pickupCode: snap.pickupCode,
+            });
+          })
+          .catch(() => {
+            // Remains in pending queue for automatic background sync
+          });
+      }
     });
     return () => onRegisterSaveNow(null);
   }, [onOfflineSaved, onRegisterSaveNow]);
+
+  // Allow hardware/browser Back button to dismiss open review/crop overlays or secondary camera first
+  useEffect(() => {
+    if (adjustingPending) {
+      return pushOverlayBackHandler(() => setAdjustingPending(false));
+    }
+    if (pendingPreview) {
+      return pushOverlayBackHandler(() => {
+        setPendingPreview(null);
+        setAdjustingPending(false);
+        if (!front && !back) {
+          onExitScanner?.();
+        }
+      });
+    }
+    if (adjustingSide) {
+      return pushOverlayBackHandler(() => setAdjustingSide(null));
+    }
+    if (activeCapture && (front || back)) {
+      return pushOverlayBackHandler(() => setActiveCapture(null));
+    }
+  }, [adjustingPending, pendingPreview, adjustingSide, activeCapture, front, back, onExitScanner]);
 
   const handleSaveToCloud = async () => {
     if (!front || !back) return;

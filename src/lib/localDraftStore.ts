@@ -171,6 +171,27 @@ async function prepareDraftImagesForR2<T>(
   return clone as T;
 }
 
+const clearedDraftKeys = new Set<string>();
+const pendingR2DraftTimers = new Map<string, number>();
+
+export function peekStudioDraftSync<T>(
+  studioKey: 'nid' | 'document' | 'passport',
+  ownerUid: string = LOCAL_PROJECTS_UID
+): { status: 'cleared' } | { status: 'memory'; data: T; expiresAtMs: number } | { status: 'unknown' } {
+  const uidKey = ownerUid || LOCAL_PROJECTS_UID;
+  const memKey = `draft_${uidKey}::${studioKey}`;
+  if (clearedDraftKeys.has(memKey)) {
+    return { status: 'cleared' };
+  }
+  const rec = memoryDrafts.get(memKey);
+  if (!rec) return { status: 'unknown' };
+  if (rec.expiresAtMs <= Date.now()) {
+    memoryDrafts.delete(memKey);
+    return { status: 'cleared' };
+  }
+  return { status: 'memory', data: rec.data as T, expiresAtMs: rec.expiresAtMs };
+}
+
 export async function saveStudioDraft<T>(
   studioKey: 'nid' | 'document' | 'passport',
   data: T,
@@ -185,19 +206,39 @@ export async function saveStudioDraft<T>(
   const uidKey = ownerUid || LOCAL_PROJECTS_UID;
   const memKey = `draft_${uidKey}::${studioKey}`;
 
+  clearedDraftKeys.delete(memKey);
   memoryDrafts.set(memKey, { data, expiresAtMs });
 
   const signedInUser = auth?.currentUser;
   if (signedInUser && uidKey === signedInUser.uid) {
-    try {
-      const prepared = await prepareDraftImagesForR2(signedInUser.uid, studioKey, data, expiresAtMs);
-      await saveDraftToR2(studioKey, {
-        data: prepared,
-        expiresAtMs,
-      });
-    } catch (err) {
-      console.warn('Real-time R2 draft save deferred:', err);
+    const existingTimer = pendingR2DraftTimers.get(memKey);
+    if (existingTimer) {
+      window.clearTimeout(existingTimer);
     }
+    const timer = window.setTimeout(() => {
+      pendingR2DraftTimers.delete(memKey);
+      if (clearedDraftKeys.has(memKey)) return;
+      const latest = memoryDrafts.get(memKey);
+      if (!latest || latest.expiresAtMs <= Date.now()) return;
+      void (async () => {
+        try {
+          const prepared = await prepareDraftImagesForR2(
+            signedInUser.uid,
+            studioKey,
+            latest.data,
+            latest.expiresAtMs
+          );
+          if (clearedDraftKeys.has(memKey)) return;
+          await saveDraftToR2(studioKey, {
+            data: prepared,
+            expiresAtMs: latest.expiresAtMs,
+          });
+        } catch (err) {
+          console.warn('Real-time R2 draft save deferred:', err);
+        }
+      })();
+    }, 650);
+    pendingR2DraftTimers.set(memKey, timer);
   }
   return expiresAtMs;
 }
@@ -208,30 +249,41 @@ export async function loadStudioDraft<T>(
 ): Promise<{ data: T; expiresAtMs: number } | null> {
   const uidKey = ownerUid || LOCAL_PROJECTS_UID;
   const now = Date.now();
+  const memKey = `draft_${uidKey}::${studioKey}`;
+
+  if (clearedDraftKeys.has(memKey)) {
+    return null;
+  }
+
+  const rec = memoryDrafts.get(memKey);
+  if (rec) {
+    if (rec.expiresAtMs <= now) {
+      memoryDrafts.delete(memKey);
+      return null;
+    }
+    return { data: rec.data as T, expiresAtMs: rec.expiresAtMs };
+  }
 
   const signedInUser = auth?.currentUser;
   if (signedInUser && uidKey === signedInUser.uid) {
     try {
       const r2Draft = await loadDraftFromR2<{ data?: T; expiresAtMs?: number }>(studioKey);
+      if (clearedDraftKeys.has(memKey)) return null;
       if (r2Draft && r2Draft.data && Number(r2Draft.expiresAtMs || 0) > now) {
+        const exp = Number(r2Draft.expiresAtMs);
+        memoryDrafts.set(memKey, { data: r2Draft.data, expiresAtMs: exp });
         return {
           data: r2Draft.data,
-          expiresAtMs: Number(r2Draft.expiresAtMs),
+          expiresAtMs: exp,
         };
       }
+      clearedDraftKeys.add(memKey);
     } catch {
-      // Fallback to active memory cache
+      // Ignore transient load error
     }
   }
 
-  const memKey = `draft_${uidKey}::${studioKey}`;
-  const rec = memoryDrafts.get(memKey);
-  if (!rec) return null;
-  if (rec.expiresAtMs <= now) {
-    memoryDrafts.delete(memKey);
-    return null;
-  }
-  return { data: rec.data as T, expiresAtMs: rec.expiresAtMs };
+  return null;
 }
 
 export async function clearStudioDraft(
@@ -239,11 +291,18 @@ export async function clearStudioDraft(
   ownerUid: string = LOCAL_PROJECTS_UID
 ): Promise<void> {
   const uidKey = ownerUid || LOCAL_PROJECTS_UID;
-  memoryDrafts.delete(`draft_${uidKey}::${studioKey}`);
+  const memKey = `draft_${uidKey}::${studioKey}`;
+  const pendingTimer = pendingR2DraftTimers.get(memKey);
+  if (pendingTimer) {
+    window.clearTimeout(pendingTimer);
+    pendingR2DraftTimers.delete(memKey);
+  }
+  clearedDraftKeys.add(memKey);
+  memoryDrafts.delete(memKey);
 
   const signedInUser = auth?.currentUser;
   if (signedInUser && uidKey === signedInUser.uid) {
-    await deleteDraftFromR2(studioKey).catch(() => {});
+    void deleteDraftFromR2(studioKey).catch(() => {});
   }
 }
 

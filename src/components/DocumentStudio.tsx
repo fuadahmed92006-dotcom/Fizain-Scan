@@ -52,11 +52,13 @@ import {
   LOCAL_PROJECTS_UID,
   loadStudioDraft,
   ONE_HOUR_MS,
+  peekStudioDraftSync,
   removePendingSyncEntry,
   saveJobPageScales,
   saveStudioDraft,
   upsertCachedScanLocally,
 } from '../lib/localDraftStore';
+import { pushOverlayBackHandler } from '../lib/backNavigation';
 
 interface DocumentStudioProps {
   user: User | null;
@@ -141,7 +143,11 @@ export function DocumentStudio({
   onOfflineSaved,
   onRegisterSaveNow,
 }: DocumentStudioProps) {
-  const [draftHydrated, setDraftHydrated] = useState(Boolean(editingJob));
+  const [draftHydrated, setDraftHydrated] = useState(
+    () =>
+      Boolean(editingJob) ||
+      peekStudioDraftSync('document', user?.uid ?? LOCAL_PROJECTS_UID).status !== 'unknown'
+  );
   const [pages, setPages] = useState<DocumentPageState[]>([]);
   const [activePageIndex, setActivePageIndex] = useState(0);
   const [cameraTarget, setCameraTarget] = useState<CameraTarget | null>(null);
@@ -204,6 +210,47 @@ export function DocumentStudio({
       setDraftHydrated(true);
       return;
     }
+    const peeked = peekStudioDraftSync<DocumentDraftPayload>('document', ownerUid);
+    if (peeked.status === 'cleared') {
+      setDraftHydrated(true);
+      return;
+    }
+    if (peeked.status === 'memory') {
+      const d = peeked.data;
+      draftExpiresAtRef.current = peeked.expiresAtMs;
+      if (Array.isArray(d.pages) && d.pages.length > 0) {
+        setPages(
+          d.pages.map((p) => ({
+            id: p.id || makePageId(),
+            rawImage: p.rawImage,
+            enhancedImage: p.enhancedImage ?? null,
+            quad: p.quad ?? null,
+            boundingBox: p.boundingBox ?? { ymin: 0, xmin: 0, ymax: 1000, xmax: 1000 },
+            uprightRotation:
+              p.uprightRotation === 90 || p.uprightRotation === 180 || p.uprightRotation === 270
+                ? p.uprightRotation
+                : 0,
+            extractedText: p.extractedText || '',
+            language: p.language || 'Auto-detected',
+            contrast: typeof p.contrast === 'number' ? p.contrast : DEFAULT_DOC_CONTRAST,
+            brightness: typeof p.brightness === 'number' ? p.brightness : DEFAULT_DOC_BRIGHTNESS,
+            pageScale: p.pageScale ?? 100,
+            extracting: false,
+            loadedSynced: Boolean(p.loadedSynced),
+          }))
+        );
+        setActivePageIndex(Math.max(0, Math.min(d.pages.length - 1, d.activePageIndex || 0)));
+        setTitle(d.title || 'Scanned Document');
+        setTitleEditedManually(Boolean(d.titleEditedManually));
+        setCopies(d.copies || 1);
+        setPickupCode(d.pickupCode || makePickupCode());
+        setSavedId(d.savedId || null);
+        setStatusMessage(`Restored ${d.pages.length}-page scan (1-hour auto-delete).`);
+      }
+      setDraftHydrated(true);
+      return;
+    }
+
     let cancelled = false;
     void loadStudioDraft<DocumentDraftPayload>('document', ownerUid)
       .then((res) => {
@@ -869,7 +916,7 @@ export function DocumentStudio({
     if (sig === lastAutoSyncedSigRef.current) return;
 
     const imageChanged = imgSig !== lastAutoSyncedImgSigRef.current;
-    const debounceMs = imageChanged ? 250 : 550;
+    const debounceMs = imageChanged ? 120 : 350;
     let cancelled = false;
 
     const timer = window.setTimeout(() => {
@@ -922,9 +969,14 @@ export function DocumentStudio({
           }
           saveJobPageScales(id, pages.map((p) => p.pageScale ?? 100));
 
+          // Optimistically publish into Projects immediately while cloud sync runs
+          await upsertCachedScanLocally(user.uid, jobPayload as ScanJob, r2Pages);
+          onOfflineSaved?.(jobPayload as ScanJob);
+
           try {
             await upsertProjectJob(jobPayload, r2Pages);
             await removePendingSyncEntry(user.uid, id);
+            onOfflineSaved?.(jobPayload as ScanJob);
             const pushKey = `${id}:${r2Pages.length}:${jobPayload.title}`;
             if (lastPushNotifiedKeyRef.current !== pushKey) {
               lastPushNotifiedKeyRef.current = pushKey;
@@ -974,7 +1026,7 @@ export function DocumentStudio({
     onOfflineSaved,
   ]);
 
-  // Register imperative instant-save handler for Back button & Home logo clicks
+  // Register imperative instant-save handler for Back button & Home logo clicks (never blocks UI)
   useEffect(() => {
     if (!onRegisterSaveNow) return;
     onRegisterSaveNow(async () => {
@@ -1021,30 +1073,45 @@ export function DocumentStudio({
         expiresAtMs: Date.now() + ONE_HOUR_MS - 30_000,
       };
 
-      await upsertCachedScanLocally(targetUid, jobPayload as ScanJob, rawPages);
       saveJobPageScales(id, snap.pages.map((p) => p.pageScale ?? 100));
-      if (snap.user) {
-        try {
-          await upsertProjectJob(jobPayload, rawPages);
-          await removePendingSyncEntry(snap.user.uid, id);
-          void notifyScanDevices(snap.user, {
-            title: 'Document Ready',
-            body: `${jobPayload.title} (${rawPages.length} ${rawPages.length === 1 ? 'page' : 'pages'} · Ref ${snap.pickupCode})`,
-            scanId: id,
-            eventType: 'saved',
-            pickupCode: snap.pickupCode,
-          });
-        } catch {
-          await enqueuePendingSync(snap.user.uid, jobPayload, rawPages);
-        }
-      } else {
-        await enqueuePendingSync(targetUid, jobPayload, rawPages);
-      }
-      await clearStudioDraft('document', snap.ownerUid);
+      await Promise.all([
+        upsertCachedScanLocally(targetUid, jobPayload as ScanJob, rawPages),
+        enqueuePendingSync(targetUid, jobPayload, rawPages),
+        clearStudioDraft('document', snap.ownerUid),
+      ]);
       onOfflineSaved?.(jobPayload as ScanJob);
+
+      if (snap.user) {
+        const signedUser = snap.user;
+        void upsertProjectJob(jobPayload, rawPages)
+          .then(() => removePendingSyncEntry(signedUser.uid, id))
+          .then(() => {
+            onOfflineSaved?.(jobPayload as ScanJob);
+            void notifyScanDevices(signedUser, {
+              title: 'Document Ready',
+              body: `${jobPayload.title} (${rawPages.length} ${rawPages.length === 1 ? 'page' : 'pages'} · Ref ${snap.pickupCode})`,
+              scanId: id,
+              eventType: 'saved',
+              pickupCode: snap.pickupCode,
+            });
+          })
+          .catch(() => {
+            // Remains in pending queue for automatic background sync
+          });
+      }
     });
     return () => onRegisterSaveNow(null);
   }, [onOfflineSaved, onRegisterSaveNow]);
+
+  // Allow hardware/browser Back button to dismiss crop modal or retake/add-page camera first
+  useEffect(() => {
+    if (adjustingPageId) {
+      return pushOverlayBackHandler(() => setAdjustingPageId(null));
+    }
+    if (cameraTarget !== null && pages.length > 0) {
+      return pushOverlayBackHandler(() => setCameraTarget(null));
+    }
+  }, [adjustingPageId, cameraTarget, pages.length]);
 
   const handleSaveToCloud = async () => {
     if (pages.length === 0 || !activeSheetImage) return;

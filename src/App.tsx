@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
-import { ArrowLeft, Bell, BellOff, Camera, CreditCard, FileText, Loader2, LogOut, Moon, RefreshCw, Sun, X } from 'lucide-react';
+import { ArrowLeft, Bell, BellOff, Camera, CreditCard, FileText, LogOut, Moon, RefreshCw, Sun, X } from 'lucide-react';
 import type { ColorMode, ExportMode, ScanJob, TextAlignMode, WorkspaceMode } from './types';
+import { consumeTopOverlayBackHandler, hasOverlayBackHandler } from './lib/backNavigation';
 import {
   disableDevicePushNotifications,
   enableDevicePushNotifications,
@@ -110,7 +111,6 @@ function FizainScanWorkspace() {
   const [editingJob, setEditingJob] = useState<ScanJob | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
-  const [navSaving, setNavSaving] = useState(false);
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
 
@@ -124,6 +124,9 @@ function FizainScanWorkspace() {
   const latestCloudScansRef = useRef<ScanJob[]>([]);
   const mergeSeqRef = useRef(0);
   const flushingUidsRef = useRef(new Set<string>());
+  const lastPushedDepthRef = useRef(0);
+  const ignorePopCountRef = useRef(0);
+  const ignorePopResetTimerRef = useRef<number | null>(null);
 
   const mergeWithLocalFallback = useCallback(
     async (uid: string, cloudItems: ScanJob[], opts?: { fromFirestore?: boolean }) => {
@@ -570,87 +573,140 @@ function FizainScanWorkspace() {
     }
   };
 
-  const saveActiveProjectNow = useCallback(async () => {
+  const flushActiveProjectInBackground = useCallback(() => {
     const targetUid = auth.currentUser?.uid ?? user?.uid ?? LOCAL_PROJECTS_UID;
-    if (studioSaveNowRef.current) {
-      try {
-        await studioSaveNowRef.current();
-      } catch {
-        // Fallback to draft promotion if direct studio flush fails
+    const saveTask = studioSaveNowRef.current
+      ? studioSaveNowRef.current().catch(() => {})
+      : Promise.resolve();
+    void saveTask.then(async () => {
+      const count = await ensureDraftsPromoted(targetUid);
+      if (count > 0 && auth.currentUser?.uid) {
+        void flushPendingSync(auth.currentUser.uid);
       }
-    }
-    const count = await ensureDraftsPromoted(targetUid);
-    if (count > 0 && auth.currentUser?.uid) {
-      void flushPendingSync(auth.currentUser.uid);
-    }
-    await refreshLocalProjects(targetUid);
+      await refreshLocalProjects(targetUid);
+    });
   }, [ensureDraftsPromoted, flushPendingSync, refreshLocalProjects, user?.uid]);
 
-  const handleCloseCamera = async () => {
-    setNavSaving(true);
-    try {
-      await saveActiveProjectNow();
-      setEditingJob(null);
-      setScanType(null);
-      setColorSelected(false);
-      setCameraOpen(false);
-    } finally {
-      setNavSaving(false);
-    }
-  };
+  const navDepth = !cameraOpen ? 0 : editingJob ? 1 : !colorSelected ? 1 : !scanType ? 2 : 3;
 
-  const handleTopLeftBack = async () => {
-    if (navSaving) return;
-    setNavSaving(true);
-    try {
-      await saveActiveProjectNow();
-      if (scanType) {
-        if (editingJob) {
-          setEditingJob(null);
-          setScanType(null);
-          setColorSelected(false);
-          setCameraOpen(false);
-        } else {
-          setEditingJob(null);
-          setScanType(null);
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.history) return;
+    const prevDepth = lastPushedDepthRef.current;
+    if (navDepth > prevDepth) {
+      window.history.pushState({ fizainDepth: navDepth }, '');
+      lastPushedDepthRef.current = navDepth;
+    } else if (navDepth < prevDepth) {
+      const delta = prevDepth - navDepth;
+      lastPushedDepthRef.current = navDepth;
+      const stateDepth = Number((window.history.state as { fizainDepth?: number } | null)?.fizainDepth || 0);
+      const stepsBack = Math.min(delta, stateDepth);
+      if (stepsBack > 0) {
+        ignorePopCountRef.current += 1;
+        if (ignorePopResetTimerRef.current) {
+          window.clearTimeout(ignorePopResetTimerRef.current);
         }
-      } else if (colorSelected) {
-        setColorSelected(false);
-      } else {
-        setCameraOpen(false);
+        ignorePopResetTimerRef.current = window.setTimeout(() => {
+          ignorePopCountRef.current = 0;
+          ignorePopResetTimerRef.current = null;
+        }, 160);
+        window.history.go(-stepsBack);
       }
-    } finally {
-      setNavSaving(false);
     }
-  };
+  }, [navDepth]);
 
-  const handleLogoHomeClick = async () => {
-    if (navSaving) return;
+  const handleCloseCamera = useCallback(() => {
+    flushActiveProjectInBackground();
+    setEditingJob(null);
+    setScanType(null);
+    setColorSelected(false);
+    setCameraOpen(false);
+  }, [flushActiveProjectInBackground]);
+
+  const handleTopLeftBack = useCallback(() => {
+    if (scanType) {
+      flushActiveProjectInBackground();
+      if (editingJob) {
+        setEditingJob(null);
+        setScanType(null);
+        setColorSelected(false);
+        setCameraOpen(false);
+      } else {
+        setEditingJob(null);
+        setScanType(null);
+      }
+    } else if (colorSelected) {
+      setColorSelected(false);
+    } else {
+      setCameraOpen(false);
+    }
+  }, [scanType, editingJob, colorSelected, flushActiveProjectInBackground]);
+
+  const handleLogoHomeClick = () => {
     setNotice(null);
     setAccountMenuOpen(false);
     if (!cameraOpen && !scanType && !editingJob) {
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
-    setNavSaving(true);
-    try {
-      await saveActiveProjectNow();
-      setEditingJob(null);
-      setScanType(null);
-      setColorSelected(false);
-      setCameraOpen(false);
-    } finally {
-      setNavSaving(false);
-    }
+    flushActiveProjectInBackground();
+    setEditingJob(null);
+    setScanType(null);
+    setColorSelected(false);
+    setCameraOpen(false);
   };
 
-  const openFreshCameraOptions = async () => {
+  useEffect(() => {
+    const onPopState = (e: PopStateEvent) => {
+      if (ignorePopCountRef.current > 0) {
+        ignorePopCountRef.current -= 1;
+        return;
+      }
+      if (hasOverlayBackHandler()) {
+        consumeTopOverlayBackHandler();
+        window.history.pushState({ fizainDepth: lastPushedDepthRef.current }, '');
+        return;
+      }
+      if (lastPushedDepthRef.current === 0) return;
+
+      const rawStateDepth = (e.state as { fizainDepth?: number } | null)?.fizainDepth;
+      const targetDepth =
+        typeof rawStateDepth === 'number'
+          ? Math.max(0, Math.min(lastPushedDepthRef.current - 1, rawStateDepth))
+          : Math.max(0, lastPushedDepthRef.current - 1);
+
+      lastPushedDepthRef.current = targetDepth;
+      if (scanType) {
+        flushActiveProjectInBackground();
+      }
+      if (targetDepth <= 0) {
+        setEditingJob(null);
+        setScanType(null);
+        setColorSelected(false);
+        setCameraOpen(false);
+      } else if (targetDepth === 1) {
+        setEditingJob(null);
+        setScanType(null);
+        setColorSelected(false);
+        setCameraOpen(true);
+      } else {
+        setEditingJob(null);
+        setScanType(null);
+        setColorSelected(true);
+        setCameraOpen(true);
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [scanType, flushActiveProjectInBackground]);
+
+  const openFreshCameraOptions = () => {
     const targetUid = auth.currentUser?.uid ?? user?.uid ?? LOCAL_PROJECTS_UID;
-    await saveActiveProjectNow();
-    await Promise.all([
-      clearStudioDraft('nid', targetUid),
-      clearStudioDraft('document', targetUid),
-    ]);
+    if (scanType) {
+      flushActiveProjectInBackground();
+    }
+    void clearStudioDraft('nid', targetUid);
+    void clearStudioDraft('document', targetUid);
     setEditingJob(null);
     setScanType(null);
     setColorSelected(false);
@@ -661,7 +717,7 @@ function FizainScanWorkspace() {
     setNotice(null);
     setAuthError(null);
     if (cameraOpen) {
-      await handleCloseCamera();
+      handleCloseCamera();
       return;
     }
     if (!user) {
@@ -674,7 +730,7 @@ function FizainScanWorkspace() {
         }
       }
     }
-    await openFreshCameraOptions();
+    openFreshCameraOptions();
   };
 
   const handleColorPick = (mode: ColorMode) => {
@@ -726,27 +782,21 @@ function FizainScanWorkspace() {
             {cameraOpen && (
               <button
                 type="button"
-                onClick={() => void handleTopLeftBack()}
-                disabled={navSaving}
+                onClick={handleTopLeftBack}
                 aria-label="Save project and go back"
                 title="Save project and go back"
-                className="min-h-[40px] px-3 inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-60 transition-colors cursor-pointer shrink-0"
+                className="min-h-[40px] px-3 inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer shrink-0"
               >
-                {navSaving ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <ArrowLeft className="w-4 h-4" />
-                )}
+                <ArrowLeft className="w-4 h-4" />
                 <span>Back</span>
               </button>
             )}
 
             <button
               type="button"
-              onClick={() => void handleLogoHomeClick()}
-              disabled={navSaving}
+              onClick={handleLogoHomeClick}
               title={cameraOpen ? 'Save project & go to Home' : 'Fizain Scan Home'}
-              className="text-left text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+              className="text-left text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               Fizain Scan
             </button>
@@ -890,7 +940,7 @@ function FizainScanWorkspace() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => void handleCloseCamera()}
+                    onClick={handleCloseCamera}
                     aria-label="Close scanner options"
                     className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                   >
@@ -947,7 +997,8 @@ function FizainScanWorkspace() {
                   <button
                     type="button"
                     onClick={() => {
-                      void clearStudioDraft('nid', activeUid).then(() => setScanType('nid'));
+                      void clearStudioDraft('nid', activeUid);
+                      setScanType('nid');
                     }}
                     className="p-5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-2 cursor-pointer"
                   >
@@ -963,7 +1014,8 @@ function FizainScanWorkspace() {
                   <button
                     type="button"
                     onClick={() => {
-                      void clearStudioDraft('document', activeUid).then(() => setScanType('document'));
+                      void clearStudioDraft('document', activeUid);
+                      setScanType('document');
                     }}
                     className="p-5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 dark:hover:border-blue-500 text-left transition-colors space-y-2 cursor-pointer"
                   >
@@ -985,10 +1037,11 @@ function FizainScanWorkspace() {
                     <button
                       type="button"
                       onClick={() => {
-                        void clearStudioDraft('nid', activeUid).then(() => {
-                          setEditingJob(null);
-                          setScanType('nid');
-                        });
+                        if (scanType === 'nid') return;
+                        flushActiveProjectInBackground();
+                        void clearStudioDraft('nid', activeUid);
+                        setEditingJob(null);
+                        setScanType('nid');
                       }}
                       className={`min-h-[40px] px-4 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer ${
                         scanType === 'nid'
@@ -1002,10 +1055,11 @@ function FizainScanWorkspace() {
                     <button
                       type="button"
                       onClick={() => {
-                        void clearStudioDraft('document', activeUid).then(() => {
-                          setEditingJob(null);
-                          setScanType('document');
-                        });
+                        if (scanType === 'document') return;
+                        flushActiveProjectInBackground();
+                        void clearStudioDraft('document', activeUid);
+                        setEditingJob(null);
+                        setScanType('document');
                       }}
                       className={`min-h-[40px] px-4 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer ${
                         scanType === 'document'
@@ -1046,7 +1100,7 @@ function FizainScanWorkspace() {
 
                     <button
                       type="button"
-                      onClick={() => void handleCloseCamera()}
+                      onClick={handleCloseCamera}
                       aria-label="Close scanner and save to Projects"
                       className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                     >
@@ -1064,7 +1118,7 @@ function FizainScanWorkspace() {
                     editingJob={editingJob}
                     onClearEditing={handleClearEditing}
                     onRegisterSaveNow={handleRegisterSaveNow}
-                    onExitScanner={() => void handleTopLeftBack()}
+                    onExitScanner={handleTopLeftBack}
                     onSaved={handleNidSaved}
                     onOfflineSaved={handleOfflineSaved}
                   />
@@ -1077,7 +1131,7 @@ function FizainScanWorkspace() {
                     editingJob={editingJob}
                     onClearEditing={handleClearEditing}
                     onRegisterSaveNow={handleRegisterSaveNow}
-                    onExitScanner={() => void handleTopLeftBack()}
+                    onExitScanner={handleTopLeftBack}
                     onSaved={handleDocSaved}
                     onOfflineSaved={handleOfflineSaved}
                   />
@@ -1095,7 +1149,7 @@ function FizainScanWorkspace() {
             scans={scans}
             loading={scansLoading}
             onEditJob={handleEditJob}
-            onStartNewScan={() => void openFreshCameraOptions()}
+            onStartNewScan={openFreshCameraOptions}
             onProjectsChanged={() => void refreshLocalProjects(activeUid)}
           />
         )}

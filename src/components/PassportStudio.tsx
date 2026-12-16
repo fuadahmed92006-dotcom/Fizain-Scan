@@ -46,6 +46,7 @@ import {
   enqueuePendingSync,
   loadStudioDraft,
   ONE_HOUR_MS,
+  peekStudioDraftSync,
   saveStudioDraft,
 } from '../lib/localDraftStore';
 
@@ -132,7 +133,9 @@ export function PassportStudio({
   onSaved,
   onOfflineSaved,
 }: PassportStudioProps) {
-  const [draftHydrated, setDraftHydrated] = useState(Boolean(editingJob));
+  const [draftHydrated, setDraftHydrated] = useState(
+    () => Boolean(editingJob) || peekStudioDraftSync('passport').status !== 'unknown'
+  );
   const [bgColor, setBgColor] = useState<PassportBgColor>('skyblue');
   const [bgPrompt, setBgPrompt] = useState(() => buildPassportStudioPrompt('Sky Blue'));
   const [bgChosen, setBgChosen] = useState(false);

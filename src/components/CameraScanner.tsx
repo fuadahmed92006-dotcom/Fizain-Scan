@@ -301,11 +301,13 @@ export function CameraScanner({
       setCameraError(null);
 
       try {
+        const isPortraitScreen = window.innerHeight >= window.innerWidth;
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: requestedFacing },
-            width: { ideal: 1920 },
-            height: { ideal: 1440 },
+            width: { ideal: isPortraitScreen ? 2160 : 3840 },
+            height: { ideal: isPortraitScreen ? 3840 : 2160 },
+            aspectRatio: { ideal: isPortraitScreen ? 9 / 16 : 16 / 9 },
           },
           audio: false,
         });
@@ -319,6 +321,10 @@ export function CameraScanner({
               whiteBalanceMode?: string[];
               zoom?: { min?: number; max?: number; step?: number };
             };
+            const settings =
+              typeof videoTrack.getSettings === 'function'
+                ? (videoTrack.getSettings() as MediaTrackSettings & { zoom?: number })
+                : undefined;
             const advanced: Array<Record<string, unknown>> = [];
             if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
               advanced.push({ focusMode: 'continuous' });
@@ -331,8 +337,11 @@ export function CameraScanner({
             }
             if (caps.zoom && typeof caps.zoom.min === 'number') {
               setHardwareMinZoom(caps.zoom.min);
-              const normalZoom = Math.max(caps.zoom.min, Math.min(caps.zoom.max ?? 1, 1));
-              advanced.push({ zoom: normalZoom });
+              const currentZoom = typeof settings?.zoom === 'number' ? settings.zoom : 1;
+              if (currentZoom > 1.05) {
+                const normalZoom = Math.max(caps.zoom.min, Math.min(caps.zoom.max ?? 1, 1));
+                advanced.push({ zoom: normalZoom });
+              }
               setWideZoomActive(false);
             } else {
               setHardwareMinZoom(1);
@@ -460,14 +469,17 @@ export function CameraScanner({
         let capturedUrl: string | null = null;
         let photoW = vW;
         let photoH = vH;
-
-        const streamIsHighRes = Math.max(vW, vH) >= 1600;
+        let fovOffsetX = 0;
+        let fovOffsetY = 0;
+        let fovScaleX = 1;
+        let fovScaleY = 1;
 
         const ImageCaptureCtor = (window as unknown as { ImageCapture?: new (t: MediaStreamTrack) => ImageCaptureLike })
           .ImageCapture;
         const track = streamRef.current?.getVideoTracks()[0];
 
-        if (!streamIsHighRes && track && ImageCaptureCtor) {
+        // Always prefer full-resolution hardware still photo capture when supported
+        if (track && ImageCaptureCtor) {
           try {
             const ic = new ImageCaptureCtor(track);
             let photoSettings: { imageWidth?: number; imageHeight?: number } | undefined;
@@ -475,27 +487,36 @@ export function CameraScanner({
               const pCaps = await ic.getPhotoCapabilities().catch(() => null);
               if (pCaps?.imageWidth?.max && pCaps?.imageHeight?.max) {
                 photoSettings = {
-                  imageWidth: Math.min(4096, pCaps.imageWidth.max),
-                  imageHeight: Math.min(4096, pCaps.imageHeight.max),
+                  imageWidth: Math.min(4608, pCaps.imageWidth.max),
+                  imageHeight: Math.min(4608, pCaps.imageHeight.max),
                 };
               }
             }
             const blob = await Promise.race<Blob | null>([
               ic.takePhoto(photoSettings),
-              new Promise<null>((r) => window.setTimeout(() => r(null), 600)),
+              new Promise<null>((r) => window.setTimeout(() => r(null), 1200)),
             ]);
             if (blob) {
               const url = await blobToDataUrl(blob);
               const decoded = await loadImageElement(url);
               const dw = decoded.naturalWidth || photoW;
               const dh = decoded.naturalHeight || photoH;
-              if (
-                (dw >= dh) === videoIsLandscape &&
-                Math.abs(dw / Math.max(1, dh) - vW / Math.max(1, vH)) <= 0.08
-              ) {
+              const vRatio = vW / Math.max(1, vH);
+              const pRatio = dw / Math.max(1, dh);
+              if ((dw >= dh) === videoIsLandscape && Math.abs(pRatio - vRatio) <= 0.34) {
                 photoW = dw;
                 photoH = dh;
                 capturedUrl = url;
+                if (Math.abs(pRatio - vRatio) > 0.03) {
+                  // Remap center-cropped 9:16/16:9 preview coordinates into full 3:4/4:3 photo sensor coordinates
+                  if (pRatio > vRatio) {
+                    fovScaleX = vRatio / pRatio;
+                    fovOffsetX = (1 - fovScaleX) * 0.5;
+                  } else {
+                    fovScaleY = pRatio / vRatio;
+                    fovOffsetY = (1 - fovScaleY) * 0.5;
+                  }
+                }
               }
             }
           } catch {
@@ -531,13 +552,19 @@ export function CameraScanner({
               bestScore = nextScore;
             }
           }
-          capturedUrl = canvas.toDataURL('image/jpeg', 0.96);
+          capturedUrl = canvas.toDataURL('image/jpeg', 0.99);
           photoW = vW;
           photoH = vH;
         }
 
-        let sensorQuad = detectedViewportQuad
-          ? mapViewportQuadToSensorQuad(detectedViewportQuad, photoW, photoH)
+        const vpMapped = detectedViewportQuad
+          ? mapViewportQuadToSensorQuad(detectedViewportQuad, vW, vH)
+          : null;
+        let sensorQuad = vpMapped
+          ? (vpMapped.map((p) => ({
+              x: Math.max(0.005, Math.min(0.995, fovOffsetX + p.x * fovScaleX)),
+              y: Math.max(0.005, Math.min(0.995, fovOffsetY + p.y * fovScaleY)),
+            })) as QuadPoints)
           : null;
 
         const scanTypeMode = mode === 'nid' ? 'nid' : 'document';
@@ -651,9 +678,9 @@ export function CameraScanner({
       staleTimeTicksRef.current = 0;
 
       const { sx, sy, sw, sh, cw, ch } = getVisibleSourceRegion(video.videoWidth, video.videoHeight);
-      const maxProbe = scanMode === 'nid' ? 320 : 288;
-      const pw = cw >= ch ? maxProbe : Math.max(168, Math.round((cw / ch) * maxProbe));
-      const ph = ch >= cw ? maxProbe : Math.max(168, Math.round((ch / cw) * maxProbe));
+      const maxProbe = scanMode === 'nid' ? 288 : 256;
+      const pw = cw >= ch ? maxProbe : Math.max(152, Math.round((cw / ch) * maxProbe));
+      const ph = ch >= cw ? maxProbe : Math.max(152, Math.round((ch / cw) * maxProbe));
       if (probeCanvas.width !== pw || probeCanvas.height !== ph) {
         probeCanvas.width = pw;
         probeCanvas.height = ph;
@@ -689,19 +716,21 @@ export function CameraScanner({
       const localStrong = Boolean(
         localResult &&
           (scanMode === 'nid'
-            ? localResult.hasBlackBorder || localResult.score >= 86
+            ? localResult.hasBlackBorder || localResult.score >= 88
             : localResult.score >= 88)
       );
 
-      // Clear false desk quads when live vision recently confirmed no target is visible
+      // Clear false desk/wall perspective whenever live vision confirms no paper or card is visible
       if (
         freshAiStatus &&
         !freshAiStatus.isDocument &&
-        now - freshAiStatus.at < 700 &&
+        now - freshAiStatus.at < 1500 &&
         motionMad < 6 &&
         !localStrong
       ) {
         targetQuadRef.current = null;
+        smoothQuadRef.current = null;
+        setLiveQuad(null);
         steadyTicksRef.current = 0;
         steadySinceRef.current = 0;
         prevLockedQuadRef.current = null;
@@ -887,21 +916,21 @@ export function CameraScanner({
         const hasBlackBorder = Boolean(localResult?.hasBlackBorder);
         let readyToSnap = false;
         if (scanMode === 'nid') {
-          // Capture swiftly within ~0.2-0.8s once NID has flat angle, sharp focus, and steady hold
+          // Capture within 1 second once NID has flat angle, sharp focus, and steady hold
           readyToSnap =
-            (hasBlackBorder && steadyTicksRef.current >= 2 && holdMs >= 160) ||
-            ((aiConfirmed || localScore >= 72) && steadyTicksRef.current >= 2 && holdMs >= 220) ||
-            (Boolean(localQuad) && !freshAiStatus?.hasPlasticSleeve && steadyTicksRef.current >= 3 && holdMs >= 320);
+            (hasBlackBorder && steadyTicksRef.current >= 2 && holdMs >= 140) ||
+            ((aiConfirmed || localScore >= 72) && steadyTicksRef.current >= 2 && holdMs >= 190) ||
+            (Boolean(localQuad) && !freshAiStatus?.hasPlasticSleeve && steadyTicksRef.current >= 2 && holdMs >= 260);
         } else {
-          // Capture full document cleanly within 0.25-0.9s (fits easily in a 1s steady hold and well under 5s)
+          // Capture full document cleanly within 1 second once flat & sharp
           readyToSnap =
-            (localScore >= 80 &&
+            (localScore >= 76 &&
               steadyTicksRef.current >= 2 &&
-              holdMs >= 220 &&
-              motionMad < 3.0 &&
-              (!hasNativeEdges || nativeSharp.score >= 14.5)) ||
-            ((aiConfirmed || localScore >= 68) && steadyTicksRef.current >= 3 && holdMs >= 360) ||
-            (Boolean(localQuad) && steadyTicksRef.current >= 4 && holdMs >= 480);
+              holdMs >= 180 &&
+              motionMad < 3.4 &&
+              (!hasNativeEdges || nativeSharp.score >= 13.5)) ||
+            ((aiConfirmed || localScore >= 66) && steadyTicksRef.current >= 2 && holdMs >= 270) ||
+            (Boolean(localQuad) && steadyTicksRef.current >= 3 && holdMs >= 360);
         }
 
         if (autoCapture) {
@@ -919,7 +948,7 @@ export function CameraScanner({
         }
       } else {
         missedFramesRef.current += 1;
-        if (missedFramesRef.current > 3) {
+        if (missedFramesRef.current > 2) {
           targetQuadRef.current = null;
           steadyTicksRef.current = 0;
           steadySinceRef.current = 0;
@@ -969,19 +998,19 @@ export function CameraScanner({
         try {
           const sentAt = Date.now();
           const { sx, sy, sw, sh, cw, ch } = getVisibleSourceRegion(video.videoWidth, video.videoHeight);
-          const maxVis = 512;
-          const vwOut = cw >= ch ? maxVis : Math.max(320, Math.round((cw / ch) * maxVis));
-          const vhOut = ch >= cw ? maxVis : Math.max(320, Math.round((ch / cw) * maxVis));
+          const maxVis = 448;
+          const vwOut = cw >= ch ? maxVis : Math.max(280, Math.round((cw / ch) * maxVis));
+          const vhOut = ch >= cw ? maxVis : Math.max(280, Math.round((ch / cw) * maxVis));
           if (visionCanvas.width !== vwOut || visionCanvas.height !== vhOut) {
             visionCanvas.width = vwOut;
             visionCanvas.height = vhOut;
           }
 
           vCtx.drawImage(video, sx, sy, sw, sh, 0, 0, vwOut, vhOut);
-          const frameDataUrl = visionCanvas.toDataURL('image/jpeg', 0.78);
+          const frameDataUrl = visionCanvas.toDataURL('image/jpeg', 0.72);
 
           const controller = new AbortController();
-          const timeout = window.setTimeout(() => controller.abort(), 6500);
+          const timeout = window.setTimeout(() => controller.abort(), 5000);
           const res = await fetch('/api/scan/live-vision', {
             method: 'POST',
             signal: controller.signal,
@@ -1034,8 +1063,8 @@ export function CameraScanner({
             if (isDoc && Array.isArray(data.corners) && data.corners.length === 4) {
               const quad = orderQuadPoints(
                 data.corners.map((pt) => ({
-                  x: Math.max(0.008, Math.min(0.992, pt.x / 1000)),
-                  y: Math.max(0.008, Math.min(0.992, pt.y / 1000)),
+                  x: Math.max(0.005, Math.min(0.995, pt.x / 1000)),
+                  y: Math.max(0.005, Math.min(0.995, pt.y / 1000)),
                 }))
               );
               if (quadArea(quad) >= 0.04) {
@@ -1054,7 +1083,7 @@ export function CameraScanner({
         }
 
         if (!cancelled) {
-          await new Promise((r) => window.setTimeout(r, 120));
+          await new Promise((r) => window.setTimeout(r, 40));
         }
       }
     };

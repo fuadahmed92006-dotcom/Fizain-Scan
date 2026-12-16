@@ -271,6 +271,8 @@ function getServerAdjustedExpiresAt(requestedMs: number): number {
 
 const upsertQueues = new Map<string, Promise<void>>();
 const profileReadyPromises = new Map<string, Promise<UserProfile>>();
+const ensuredProfileUids = new Set<string>();
+const knownScanMeta = new Map<string, { printStatus?: string; backImageData?: string }>();
 
 export function ensureUserProfile(
   user: User,
@@ -284,6 +286,7 @@ export function ensureUserProfile(
     try {
       const snap = await getDoc(userRef);
       if (snap.exists()) {
+        ensuredProfileUids.add(user.uid);
         return snap.data() as UserProfile;
       }
       const profilePayload = {
@@ -296,6 +299,7 @@ export function ensureUserProfile(
         updatedAt: serverTimestamp(),
       };
       await setDoc(userRef, profilePayload);
+      ensuredProfileUids.add(user.uid);
       return {
         ...profilePayload,
         createdAt: Date.now(),
@@ -303,6 +307,7 @@ export function ensureUserProfile(
       };
     } catch (error) {
       profileReadyPromises.delete(user.uid);
+      ensuredProfileUids.delete(user.uid);
       handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}`);
     }
   })();
@@ -345,6 +350,7 @@ async function purgeExpiredFirestoreAndR2(uid: string, scanId: string): Promise<
       await batch.commit().catch(() => {});
     }
     await deleteDoc(doc(db, `users/${uid}/scans`, scanId)).catch(() => {});
+    knownScanMeta.delete(`${uid}:${scanId}`);
     await deleteProjectFromR2(scanId).catch(() => {});
     await removeCachedScanLocally(uid, scanId);
   } finally {
@@ -371,6 +377,10 @@ export function subscribeUserScans(
       for (const docSnap of snapshot.docs) {
         const data = docSnap.data() as ScanJob;
         if (data.ownerId !== uid) continue;
+        knownScanMeta.set(`${uid}:${docSnap.id}`, {
+          printStatus: data.printStatus,
+          backImageData: data.backImageData || '',
+        });
         if (data.expiresAtMs <= now) {
           // Immediately cascade-delete expired items (1h TTL) from both Firestore and Cloudflare R2
           if (data.expiresAtMs <= now - 5_000) {
@@ -394,10 +404,71 @@ export function subscribeUserScans(
   );
 }
 
+async function writeNewScanDocOnly(
+  safeOwnerId: string,
+  safeId: string,
+  job: Omit<ScanJob, 'createdAt' | 'updatedAt'>,
+  adjustedExpiresAt: number,
+  safeFront: string,
+  safeBack: string
+): Promise<Record<string, unknown>> {
+  const path = `users/${safeOwnerId}/scans/${safeId}`;
+  const buildPayload = (expiresAtMs: number) => ({
+    id: safeId,
+    ownerId: safeOwnerId,
+    title: truncateUtf8(job.title.trim() || 'Scanned Document', 140) || 'Scanned Document',
+    scanType: job.scanType,
+    colorMode: job.colorMode,
+    pickupCode: sanitizePickupCode(job.pickupCode),
+    copies: Math.max(1, Math.min(50, Math.round(job.copies))),
+    paperSize: 'A4' as const,
+    language: truncateUtf8(job.language || 'Auto-detected', 60) || 'Auto-detected',
+    extractedText: truncateUtf8(job.extractedText || '', 24500),
+    exportMode: job.exportMode,
+    fontSize: Math.max(8, Math.min(24, Number(job.fontSize))),
+    lineHeight: Math.max(1.0, Math.min(2.5, Number(job.lineHeight))),
+    textAlign: job.textAlign,
+    frontImageData: safeFront,
+    backImageData: safeBack,
+    pageCount: Math.max(1, Math.min(30, Math.round(job.pageCount ?? 1))),
+    printStatus: 'ready' as const,
+    expiresAtMs,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  const targetRef = doc(db, `users/${safeOwnerId}/scans`, safeId);
+  try {
+    const payload = buildPayload(adjustedExpiresAt);
+    await setDoc(targetRef, payload);
+    knownScanMeta.set(`${safeOwnerId}:${safeId}`, {
+      printStatus: 'ready',
+      backImageData: safeBack,
+    });
+    return payload;
+  } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      const offset = await fetchServerTimeOffsetMs();
+      const retryExpiresAt = Math.round(Date.now() + offset + ONE_HOUR_MS - EXPIRY_SAFETY_BUFFER_MS);
+      try {
+        const retryPayload = buildPayload(retryExpiresAt);
+        await setDoc(targetRef, retryPayload);
+        knownScanMeta.set(`${safeOwnerId}:${safeId}`, {
+          printStatus: 'ready',
+          backImageData: safeBack,
+        });
+        return retryPayload;
+      } catch (retryError) {
+        handleFirestoreError(retryError, OperationType.CREATE, path);
+      }
+    }
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
 export async function createScanJob(job: Omit<ScanJob, 'createdAt' | 'updatedAt'>): Promise<void> {
   const safeId = sanitizeDocId(job.id, job.scanType === 'nid' ? 'nid' : 'doc');
   const safeOwnerId = sanitizeDocId(job.ownerId, 'user');
-  const path = `users/${safeOwnerId}/scans/${safeId}`;
   const adjustedExpiresAt = getServerAdjustedExpiresAt(job.expiresAtMs);
 
   let r2Front = job.frontImageData;
@@ -427,55 +498,24 @@ export async function createScanJob(job: Omit<ScanJob, 'createdAt' | 'updatedAt'
     r2Back = uBack || r2Back;
   }
 
-  r2Front = await ensureFirestoreSafeImage(r2Front);
-  r2Back = await ensureFirestoreSafeImage(r2Back);
+  const [safeFront, safeBack] = await Promise.all([
+    ensureFirestoreSafeImage(r2Front),
+    ensureFirestoreSafeImage(r2Back),
+  ]);
 
-  const buildPayload = (expiresAtMs: number) => ({
-    id: safeId,
-    ownerId: safeOwnerId,
-    title: truncateUtf8(job.title.trim() || 'Scanned Document', 140) || 'Scanned Document',
-    scanType: job.scanType,
-    colorMode: job.colorMode,
-    pickupCode: sanitizePickupCode(job.pickupCode),
-    copies: Math.max(1, Math.min(50, Math.round(job.copies))),
-    paperSize: 'A4' as const,
-    language: truncateUtf8(job.language || 'Auto-detected', 60) || 'Auto-detected',
-    extractedText: truncateUtf8(job.extractedText || '', 24500),
-    exportMode: job.exportMode,
-    fontSize: Math.max(8, Math.min(24, Number(job.fontSize))),
-    lineHeight: Math.max(1.0, Math.min(2.5, Number(job.lineHeight))),
-    textAlign: job.textAlign,
-    frontImageData: r2Front,
-    backImageData: r2Back,
-    pageCount: Math.max(1, Math.min(30, Math.round(job.pageCount ?? 1))),
-    printStatus: 'ready' as const,
-    expiresAtMs,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-
-  const targetRef = doc(db, `users/${safeOwnerId}/scans`, safeId);
-  try {
-    const payload = buildPayload(adjustedExpiresAt);
-    await setDoc(targetRef, payload);
-    if (auth.currentUser?.uid === safeOwnerId) {
-      await saveProjectManifestToR2(safeId, {
-        ...payload,
-        createdAtMs: Date.now(),
-      }).catch(() => {});
-    }
-  } catch (error) {
-    if (isPermissionDeniedError(error)) {
-      const offset = await fetchServerTimeOffsetMs();
-      const retryExpiresAt = Math.round(Date.now() + offset + ONE_HOUR_MS - EXPIRY_SAFETY_BUFFER_MS);
-      try {
-        await setDoc(targetRef, buildPayload(retryExpiresAt));
-        return;
-      } catch (retryError) {
-        handleFirestoreError(retryError, OperationType.CREATE, path);
-      }
-    }
-    handleFirestoreError(error, OperationType.CREATE, path);
+  const payload = await writeNewScanDocOnly(
+    safeOwnerId,
+    safeId,
+    job,
+    adjustedExpiresAt,
+    safeFront,
+    safeBack
+  );
+  if (auth.currentUser?.uid === safeOwnerId) {
+    void saveProjectManifestToR2(safeId, {
+      ...payload,
+      createdAtMs: Date.now(),
+    }).catch(() => {});
   }
 }
 
@@ -536,16 +576,19 @@ async function runUpsertProjectJob(
     return;
   }
 
-  // Ensure the owner profile document exists before writing scans/pages (required by Firestore rules)
-  await ensureUserProfile(currentUser, {
-    defaultColorMode: job.colorMode,
-    darkMode: false,
-  });
+  // Only block on profile check once per session
+  if (!ensuredProfileUids.has(currentUser.uid)) {
+    await ensureUserProfile(currentUser, {
+      defaultColorMode: job.colorMode,
+      darkMode: false,
+    });
+  }
 
   const safeId = sanitizeDocId(job.id, job.scanType === 'nid' ? 'nid' : 'doc');
+  const docKey = `${job.ownerId}:${safeId}`;
   const adjustedExpiresAt = getServerAdjustedExpiresAt(job.expiresAtMs);
 
-  // Upload images directly to Cloudflare R2 in real time so full clarity is preserved
+  // Upload any local images directly to Cloudflare R2 in parallel
   let r2Pages = pages;
   let r2Front = job.frontImageData;
   let r2Back = job.backImageData || '';
@@ -607,69 +650,109 @@ async function runUpsertProjectJob(
     expiresAtMs: adjustedExpiresAt,
   };
 
-  // Persist real-time project manifest in Cloudflare R2
-  await saveProjectManifestToR2(safeId, {
+  // Run Cloudflare R2 manifest sync in parallel with Firestore writes
+  const manifestPromise = saveProjectManifestToR2(safeId, {
     ...boundedJob,
     pages: r2Pages ?? [],
     createdAtMs: Date.now(),
   });
 
   const docRef = doc(db, `users/${boundedJob.ownerId}/scans`, boundedJob.id);
-  const existingSnap = await getDoc(docRef);
 
   const recreateJob = async () => {
     await deleteDoc(docRef).catch(() => {});
-    await createScanJob(boundedJob);
+    knownScanMeta.delete(docKey);
+    await writeNewScanDocOnly(
+      boundedJob.ownerId,
+      boundedJob.id,
+      boundedJob,
+      adjustedExpiresAt,
+      safeFront,
+      safeBack
+    );
     if (r2Pages && r2Pages.length > 1) {
-      await saveScanDocumentPages(boundedJob.ownerId, boundedJob.id, r2Pages, adjustedExpiresAt);
+      await saveScanDocumentPages(boundedJob.ownerId, boundedJob.id, r2Pages, adjustedExpiresAt, {
+        isNewScan: true,
+      });
     }
-    await upsertCachedScanLocally(boundedJob.ownerId, boundedJob as ScanJob, r2Pages);
   };
 
-  if (!existingSnap.exists()) {
-    await createScanJob(boundedJob);
-    if (r2Pages && r2Pages.length > 1) {
-      await saveScanDocumentPages(boundedJob.ownerId, boundedJob.id, r2Pages, adjustedExpiresAt);
+  const firestoreTask = async () => {
+    let known = knownScanMeta.get(docKey);
+    if (!known) {
+      // Fast path for brand-new scan IDs: create immediately without extra getDoc round-trip
+      try {
+        await writeNewScanDocOnly(
+          boundedJob.ownerId,
+          boundedJob.id,
+          boundedJob,
+          adjustedExpiresAt,
+          safeFront,
+          safeBack
+        );
+        if (r2Pages && r2Pages.length > 1) {
+          await saveScanDocumentPages(boundedJob.ownerId, boundedJob.id, r2Pages, adjustedExpiresAt, {
+            isNewScan: true,
+          });
+        }
+        return;
+      } catch (err) {
+        if (!isPermissionDeniedError(err)) {
+          throw err;
+        }
+        const existingSnap = await getDoc(docRef).catch(() => null);
+        if (!existingSnap || !existingSnap.exists()) {
+          throw err;
+        }
+        const existingData = existingSnap.data() as Partial<ScanJob>;
+        known = {
+          printStatus: existingData.printStatus,
+          backImageData: existingData.backImageData || '',
+        };
+        knownScanMeta.set(docKey, known);
+      }
     }
-    await upsertCachedScanLocally(boundedJob.ownerId, boundedJob as ScanJob, r2Pages);
-    return;
-  }
 
-  const existingData = existingSnap.data() as Partial<ScanJob>;
-  const backChanged =
-    boundedJob.scanType === 'nid' &&
-    safeBack !== (existingData.backImageData || '');
-  if (existingData.printStatus === 'printed' || backChanged) {
-    await recreateJob();
-    return;
-  }
-
-  try {
-    await updateScanJobFields(boundedJob.ownerId, boundedJob.id, {
-      title: boundedJob.title,
-      colorMode: boundedJob.colorMode,
-      copies: boundedJob.copies,
-      language: boundedJob.language,
-      extractedText: boundedJob.extractedText,
-      exportMode: boundedJob.exportMode,
-      fontSize: boundedJob.fontSize,
-      lineHeight: boundedJob.lineHeight,
-      textAlign: boundedJob.textAlign,
-      frontImageData: boundedJob.frontImageData,
-      pageCount: boundedJob.pageCount,
-    });
-  } catch (error) {
-    if (isNotFoundError(error) || isPermissionDeniedError(error)) {
+    const backChanged =
+      boundedJob.scanType === 'nid' && safeBack !== (known.backImageData || '');
+    if (known.printStatus === 'printed' || backChanged) {
       await recreateJob();
       return;
     }
-    throw error;
-  }
 
-  if (r2Pages) {
-    await saveScanDocumentPages(boundedJob.ownerId, boundedJob.id, r2Pages, adjustedExpiresAt);
-  }
-  await upsertCachedScanLocally(boundedJob.ownerId, boundedJob as ScanJob, r2Pages);
+    try {
+      await Promise.all([
+        updateScanJobFields(boundedJob.ownerId, boundedJob.id, {
+          title: boundedJob.title,
+          colorMode: boundedJob.colorMode,
+          copies: boundedJob.copies,
+          language: boundedJob.language,
+          extractedText: boundedJob.extractedText,
+          exportMode: boundedJob.exportMode,
+          fontSize: boundedJob.fontSize,
+          lineHeight: boundedJob.lineHeight,
+          textAlign: boundedJob.textAlign,
+          frontImageData: boundedJob.frontImageData,
+          pageCount: boundedJob.pageCount,
+        }),
+        r2Pages
+          ? saveScanDocumentPages(boundedJob.ownerId, boundedJob.id, r2Pages, adjustedExpiresAt)
+          : Promise.resolve(),
+      ]);
+    } catch (error) {
+      if (isNotFoundError(error) || isPermissionDeniedError(error)) {
+        await recreateJob();
+        return;
+      }
+      throw error;
+    }
+  };
+
+  await Promise.all([
+    manifestPromise,
+    firestoreTask(),
+    upsertCachedScanLocally(boundedJob.ownerId, boundedJob as ScanJob, r2Pages),
+  ]);
 }
 
 export async function upsertProjectJob(
@@ -731,28 +814,23 @@ export async function saveScanDocumentPages(
     extractedText: string;
     language: string;
   }>,
-  expiresAtMs?: number
+  expiresAtMs?: number,
+  options?: { isNewScan?: boolean }
 ): Promise<void> {
+  if (options?.isNewScan && pages.length <= 1) {
+    return;
+  }
+
   const path = `users/${uid}/scans/${scanId}/pages`;
   try {
     const pagesQuery = query(collection(db, path), where('ownerId', '==', uid), limit(50));
-    const existingSnap = await getDocsFromServer(pagesQuery).catch(() => getDocs(pagesQuery));
-    if (!existingSnap.empty) {
-      const deleteBatch = writeBatch(db);
-      for (const existingDoc of existingSnap.docs) {
-        deleteBatch.delete(existingDoc.ref);
-      }
-      await deleteBatch.commit();
-    }
-
-    if (pages.length <= 1) {
-      return;
-    }
-
     const bounded = pages.slice(0, 30);
-    const uploadedPages =
-      auth.currentUser?.uid === uid
-        ? await Promise.all(
+    const shouldUpload = auth.currentUser?.uid === uid && bounded.length > 1;
+
+    const [existingSnap, uploadedPages] = await Promise.all([
+      options?.isNewScan ? Promise.resolve(null) : getDocs(pagesQuery),
+      shouldUpload
+        ? Promise.all(
             bounded.map(async (p, i) => ({
               ...p,
               imageData: p.imageData
@@ -766,25 +844,40 @@ export async function saveScanDocumentPages(
                 : '',
             }))
           )
-        : bounded;
+        : Promise.resolve(bounded),
+    ]);
 
-    const writeB = writeBatch(db);
-    for (let i = 0; i < uploadedPages.length; i++) {
-      const p = uploadedPages[i];
-      const pageId = `page_${i + 1}_${Date.now().toString(36)}`;
-      const ref = doc(db, path, pageId);
-      writeB.set(ref, {
-        id: pageId,
-        ownerId: uid,
-        pageIndex: i,
-        imageData: truncateUtf8(p.imageData, 340000),
-        extractedText: truncateUtf8(p.extractedText || '', 24500),
-        language: truncateUtf8(p.language || 'Auto-detected', 60) || 'Auto-detected',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+    const hasDeletes = Boolean(existingSnap && !existingSnap.empty);
+    const hasCreates = uploadedPages.length > 1;
+    if (!hasDeletes && !hasCreates) {
+      return;
     }
-    await writeB.commit();
+
+    const batch = writeBatch(db);
+    if (existingSnap && !existingSnap.empty) {
+      for (const existingDoc of existingSnap.docs) {
+        batch.delete(existingDoc.ref);
+      }
+    }
+    if (hasCreates) {
+      const stamp = Date.now().toString(36);
+      for (let i = 0; i < uploadedPages.length; i++) {
+        const p = uploadedPages[i];
+        const pageId = `page_${i + 1}_${stamp}`;
+        const ref = doc(db, path, pageId);
+        batch.set(ref, {
+          id: pageId,
+          ownerId: uid,
+          pageIndex: i,
+          imageData: truncateUtf8(p.imageData, 340000),
+          extractedText: truncateUtf8(p.extractedText || '', 24500),
+          language: truncateUtf8(p.language || 'Auto-detected', 60) || 'Auto-detected',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -806,6 +899,7 @@ export async function markScanAsPrinted(uid: string, scanId: string): Promise<vo
 }
 
 export async function deleteScanJob(uid: string, scanId: string): Promise<void> {
+  knownScanMeta.delete(`${uid}:${scanId}`);
   await removeCachedScanLocally(uid, scanId);
   await removePendingSyncEntry(uid, scanId);
   await removeCachedScanLocally(LOCAL_PROJECTS_UID, scanId);
@@ -820,14 +914,12 @@ export async function deleteScanJob(uid: string, scanId: string): Promise<void> 
 
   try {
     const pagesSnap = await getDocs(query(collection(db, pagesPath), where('ownerId', '==', uid), limit(50)));
-    if (!pagesSnap.empty) {
-      const batch = writeBatch(db);
-      for (const pDoc of pagesSnap.docs) {
-        batch.delete(pDoc.ref);
-      }
-      await batch.commit();
+    const batch = writeBatch(db);
+    for (const pDoc of pagesSnap.docs) {
+      batch.delete(pDoc.ref);
     }
-    await deleteDoc(doc(db, `users/${uid}/scans`, scanId));
+    batch.delete(doc(db, `users/${uid}/scans`, scanId));
+    await batch.commit();
   } catch (error) {
     await r2DeletePromise;
     handleFirestoreError(error, OperationType.DELETE, path);

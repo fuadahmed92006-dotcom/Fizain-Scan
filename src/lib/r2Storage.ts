@@ -83,12 +83,24 @@ export function getReadableScanImageUrls(src: string | null | undefined): string
   return unique;
 }
 
+let cachedTokenUid: string | null = null;
+let cachedTokenValue: string | null = null;
+let cachedTokenFetchedAt = 0;
+const TOKEN_CACHE_TTL_MS = 45_000;
+
 async function getBearerHeaders(extra: Record<string, string> = {}): Promise<Record<string, string>> {
   const user = auth?.currentUser;
   if (!user) {
     throw new Error('Authentication required for Cloudflare R2 storage.');
   }
-  const token = await user.getIdToken();
+  const now = Date.now();
+  let token = cachedTokenValue;
+  if (!token || cachedTokenUid !== user.uid || now - cachedTokenFetchedAt > TOKEN_CACHE_TTL_MS) {
+    token = await user.getIdToken();
+    cachedTokenUid = user.uid;
+    cachedTokenValue = token;
+    cachedTokenFetchedAt = now;
+  }
   return {
     Authorization: `Bearer ${token}`,
     ...extra,
@@ -102,8 +114,30 @@ function encodeObjectPath(key: string): string {
     .join('/');
 }
 
+function decodeDataUrlSync(src: string): { blob: Blob; contentType: string; ext: string } | null {
+  const commaIdx = src.indexOf(',');
+  if (commaIdx === -1) return null;
+  const header = src.slice(5, commaIdx);
+  if (!header.toLowerCase().includes(';base64')) return null;
+  const contentType = header.split(';')[0] || 'image/jpeg';
+  const base64 = src.slice(commaIdx + 1);
+  try {
+    const bin = atob(base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
+    return { blob: new Blob([bytes], { type: contentType }), contentType, ext };
+  } catch {
+    return null;
+  }
+}
+
 async function sourceToUploadBlob(src: string): Promise<{ blob: Blob; contentType: string; ext: string }> {
   if (src.startsWith('data:')) {
+    const fast = decodeDataUrlSync(src);
+    if (fast) return fast;
     const res = await fetch(src);
     const blob = await res.blob();
     const contentType = blob.type || 'image/jpeg';
@@ -121,10 +155,21 @@ async function sourceToUploadBlob(src: string): Promise<{ blob: Blob; contentTyp
   return { blob, contentType, ext };
 }
 
+const r2UploadInflight = new Map<string, Promise<string>>();
+const r2UploadedUrlBySig = new Map<string, { url: string; expiresAtMs: number }>();
+
+function makeImageSig(uid: string, scanId: string, slot: string, imageSource: string): string {
+  const len = imageSource.length;
+  const head = imageSource.slice(0, 64);
+  const mid = len > 256 ? imageSource.slice(len >> 1, (len >> 1) + 32) : '';
+  const tail = len > 64 ? imageSource.slice(-48) : '';
+  return `${uid}::${scanId}::${slot}::${len}::${head}::${mid}::${tail}`;
+}
+
 /**
  * Uploads an image (data URL, blob URL, or already-hosted image) to Cloudflare R2
  * under `scans/{uid}/{scanId}/{slot}.{ext}` with a strict 1-hour expiry.
- * Returns the Worker-proxied read URL (if already hosted in this same scan slot, normalizes to Worker URL).
+ * Deduplicates identical in-flight and recently completed uploads for instant re-syncs.
  */
 export async function uploadScanImageToR2(params: {
   uid: string;
@@ -141,30 +186,58 @@ export async function uploadScanImageToR2(params: {
     return toWorkerReadUrl(imageSource);
   }
 
-  const { blob, contentType, ext } = await sourceToUploadBlob(imageSource);
-  const safeSlot = slot.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const key = `scans/${uid}/${scanId}/${safeSlot}_${Date.now()}.${ext}`;
-  const expiresAtMs = Math.min(params.expiresAtMs || Date.now() + ONE_HOUR_MS, Date.now() + ONE_HOUR_MS);
-
-  const headers = await getBearerHeaders({
-    'Content-Type': contentType,
-    'X-Expires-At': String(expiresAtMs),
-    'X-Scan-Id': scanId,
-  });
-
-  const res = await fetch(`${R2_WORKER_URL}/objects/${encodeObjectPath(key)}`, {
-    method: 'PUT',
-    headers,
-    body: blob,
-  });
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`R2 image upload failed (${res.status}): ${errText}`);
+  const sig = makeImageSig(uid, scanId, slot, imageSource);
+  const cached = r2UploadedUrlBySig.get(sig);
+  if (cached && cached.expiresAtMs > Date.now() + 10_000) {
+    return cached.url;
   }
 
-  const data = (await res.json()) as { workerUrl?: string; publicUrl?: string };
-  return data.workerUrl || `${R2_WORKER_URL}/files/${encodeObjectPath(key)}`;
+  const inflight = r2UploadInflight.get(sig);
+  if (inflight) {
+    return inflight;
+  }
+
+  const task = (async (): Promise<string> => {
+    const { blob, contentType, ext } = await sourceToUploadBlob(imageSource);
+    const safeSlot = slot.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const key = `scans/${uid}/${scanId}/${safeSlot}_${Date.now()}.${ext}`;
+    const expiresAtMs = Math.min(params.expiresAtMs || Date.now() + ONE_HOUR_MS, Date.now() + ONE_HOUR_MS);
+
+    const headers = await getBearerHeaders({
+      'Content-Type': contentType,
+      'X-Expires-At': String(expiresAtMs),
+      'X-Scan-Id': scanId,
+    });
+
+    const res = await fetch(`${R2_WORKER_URL}/objects/${encodeObjectPath(key)}`, {
+      method: 'PUT',
+      headers,
+      body: blob,
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`R2 image upload failed (${res.status}): ${errText}`);
+    }
+
+    const data = (await res.json()) as { workerUrl?: string; publicUrl?: string };
+    const resultUrl = data.workerUrl || `${R2_WORKER_URL}/files/${encodeObjectPath(key)}`;
+    r2UploadedUrlBySig.set(sig, { url: resultUrl, expiresAtMs });
+    if (r2UploadedUrlBySig.size > 120) {
+      const firstKey = r2UploadedUrlBySig.keys().next().value;
+      if (firstKey) r2UploadedUrlBySig.delete(firstKey);
+    }
+    return resultUrl;
+  })();
+
+  r2UploadInflight.set(sig, task);
+  try {
+    return await task;
+  } finally {
+    if (r2UploadInflight.get(sig) === task) {
+      r2UploadInflight.delete(sig);
+    }
+  }
 }
 
 /**
