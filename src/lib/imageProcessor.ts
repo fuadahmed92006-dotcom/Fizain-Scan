@@ -918,7 +918,7 @@ function detectNidInnerBlackBorder(
         if (!isDoc && (sat > 52 || green >= 16)) continue;
         let lum = 0.299 * r + 0.587 * g + 0.114 * b;
         if (lum > darkCap) continue;
-        if (isDoc && sat > 62 && lum > 132) continue;
+        if (isDoc && sat > 120 && lum > 142) continue;
 
         // Track darkest center across a thin 1..7px border stroke
         let bestD = d;
@@ -1206,19 +1206,32 @@ function stripOuterPlasticRim(
 
   const matchesOutsideBg = (r: number, g: number, b: number, x: number, y: number): boolean => {
     if (!preIllum) return false;
-    const reach = maxDepth + 12;
+    const reach = maxDepth + 14;
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
     for (let e = 0; e < 4; e++) {
       const distSide = e === 0 ? y : e === 1 ? w - 1 - x : e === 2 ? h - 1 - y : x;
       if (distSide > reach) continue;
       const list = distinctOutside[e];
+      if (list.length === 0) continue;
+      const nearOuterRim = distSide <= 18;
+      const maxRgbTol = nearOuterRim ? 38 : 30;
+      const maxChromaTol = nearOuterRim ? 26 : 22;
       for (let k = 0; k < list.length; k++) {
         const s = list[k];
         const rd = rgbDist(r, g, b, s[0], s[1], s[2]);
-        if (rd <= 30 && chromaDist(r, g, b, s[0], s[1], s[2]) <= 22) return true;
-        if (lum < 75 && rd <= 38) {
+        if (rd <= maxRgbTol && chromaDist(r, g, b, s[0], s[1], s[2]) <= maxChromaTol) return true;
+        if (lum < 85 && rd <= (nearOuterRim ? 46 : 38)) {
           const sLum = 0.299 * s[0] + 0.587 * s[1] + 0.114 * s[2];
-          if (sLum < 80) return true;
+          if (sLum < 92) return true;
+        }
+      }
+      if (nearOuterRim && outsideSides) {
+        const out = outsideSides[e];
+        if (
+          rgbDist(r, g, b, out.medR, out.medG, out.medB) <= 42 &&
+          chromaDist(r, g, b, out.medR, out.medG, out.medB) <= 26
+        ) {
+          return true;
         }
       }
     }
@@ -1546,8 +1559,8 @@ function stripOuterPlasticRim(
 
   // Row/column outer-band check on all 4 edges: catches thin desk slivers without wiping printed edge headers
   if (scanType === 'document') {
-    const bandMaxY = Math.min(maxDepth, 16, Math.round(h * 0.01));
-    const bandMaxX = Math.min(maxDepth, 16, Math.round(w * 0.01));
+    const bandMaxY = Math.min(maxDepth, 22, Math.round(h * 0.015));
+    const bandMaxX = Math.min(maxDepth, 22, Math.round(w * 0.015));
 
     const isOuterBandDirty = (idx: number, x: number, y: number): boolean => {
       if (cleaned[idx] || isCleanPaperPixel(idx)) return false;
@@ -2005,13 +2018,17 @@ function removeDocumentGlitchBlotches(
     const isPaleOrFaintSmudge = isPaleRust || isFaintSmudge;
     const isHollowStampOrGraphic =
       !isPaleOrFaintSmudge && pxCount >= 160 && fillRatio < 0.5 && (boxW >= 28 || boxH >= 28);
+    const isOuterPageFrame =
+      (boxW >= w * 0.45 && boxH >= h * 0.45) ||
+      ((boxW >= w * 0.52 || boxH >= h * 0.52) && pxCount >= 180 && fillRatio < 0.22);
     const isDesign =
-      !touchesOuterRim &&
-      !isPaleOrFaintSmudge &&
-      (isLongThinRule ||
-        (vividRatio >= 0.24 && pxCount >= 14) ||
-        isHollowStampOrGraphic ||
-        ((boxW >= 96 || boxH >= 96) && (darkRatio >= 0.08 || vividRatio >= 0.14)));
+      isOuterPageFrame ||
+      (!touchesOuterRim &&
+        !isPaleOrFaintSmudge &&
+        (isLongThinRule ||
+          (vividRatio >= 0.24 && pxCount >= 14) ||
+          isHollowStampOrGraphic ||
+          ((boxW >= 96 || boxH >= 96) && (darkRatio >= 0.08 || vividRatio >= 0.14))));
 
     // Only real glyph/word-like ink shapes (not tiny dust dots, pale rust, or thick solid round splatters)
     // may seed text-line membership so stray splatter satellite dots never protect a splatter.

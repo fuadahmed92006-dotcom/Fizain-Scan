@@ -305,32 +305,50 @@ async function startServer() {
                 },
               },
               {
-                text: metaOnly
-                  ? 'Quickly inspect this scanned document page (even if sideways or upside-down). Do NOT transcribe the full body text — return extractedText as an empty string. ' +
-                    'Return orientationDegrees (0, 90, 180, or 270 clockwise rotation needed to turn THIS image upright right-side-up). ' +
-                    'If the document contains a Name field in ANY language (ignoring Father/Mother/Guardian fields), put that person\'s exact name in detectedName (empty string if none). ' +
-                    'Set ymin, xmin, ymax, xmax (0-1000) to the full physical paper sheet excluding only outer desk background, fingers, or lamination plastic rim (0,0,1000,1000 if clean paper already fills edge-to-edge). Identify detectedLanguage and a short 3-6 word suggestedTitle (use detectedName if present).'
-                  : 'Transcribe EVERY visible word, number, heading, date, and line from this document image verbatim in its original language(s) (any script: Latin, Bengali, Arabic, Devanagari, CJK, etc.), even if captured sideways or upside-down. ' +
-                    'CRITICAL RULES: Do NOT translate, paraphrase, summarize, fix spelling, or alter any text. Preserve line breaks and paragraph structure faithfully. ' +
-                    'Inspect text baselines and headers carefully to return orientationDegrees (0, 90, 180, or 270 clockwise rotation needed to turn THIS image upright right-side-up: 0 = already upright, 90 = turn 90° CW, 180 = upside-down, 270 = turn 270° CW). ' +
-                    'If the document contains a Name field in ANY language (e.g. Name:, Full Name:, Applicant Name:, নাম:, नाम:, الاسم:, Nombre:, Nom:, Nama:, 姓名:, etc. — ignoring Father/Mother/Guardian fields), put that person\'s exact name in detectedName (empty string if none). ' +
-                    'Look closely at all 4 borders of this image: detect the full physical paper sheet bounding box (ymin, xmin, ymax, xmax from 0 to 1000) INCLUDING all white margins, headers, images, photos, and printed designs — exclude only remaining outer desk background, fingers, or lamination plastic rim (return 0,0,1000,1000 if clean paper already fills the image edge-to-edge). Identify the primary language name, and provide suggestedTitle (use detectedName if present, otherwise a short 3-6 word document title).',
+                text:
+                  (metaOnly
+                    ? 'Act like an observant human assistant reviewing this scanned document page (even if sideways or upside-down). Do NOT transcribe the full body text — return extractedText as an empty string.\n'
+                    : 'Act like an observant human assistant AND high-precision multilingual OCR engine reviewing this scanned document page (even if sideways or upside-down).\n' +
+                      'Transcribe EVERY visible word, number, heading, date, and line verbatim in its original language(s) (Latin, Bengali, Arabic, Devanagari, CJK, etc.) into extractedText. Do NOT translate, paraphrase, summarize, or alter extractedText — preserve line breaks faithfully.\n') +
+                  'Also extract structured human-like document understanding strictly from what is visible on the page (never invent missing facts):\n' +
+                  '1. documentType: Identify the exact document kind cleanly (e.g. "CV / Resume", "Formal Letter", "Application", "Official Notice", "Invoice / Receipt", "Certificate", "Form", "Handwritten Note", "Printed Paper", etc.).\n' +
+                  '2. documentSummary: Write 1 clear, natural human sentence explaining what this document is and who/what it concerns (in plain English).\n' +
+                  '3. keyDetails: Extract up to 8 key human-useful fields as { label, value } pairs tailored to the document type — e.g., for CV/Resume: Name, Role/Headline, Phone, Email, Education, Experience; for Letter/Application: From/Sender, To/Recipient, Subject, Date, Reference; for Invoice/Receipt: Vendor, Customer, Invoice #, Date, Total; for Normal Paper/Forms/Certificates: Heading/Topic, Person/Organization, Date, Key ID/Number, Address, etc. Omit fields not visibly present.\n' +
+                  '4. detectedName: Primary person/applicant/recipient name in ANY language (ignoring Father/Mother/Guardian), or empty string.\n' +
+                  '5. suggestedTitle: Human-friendly 2-6 word document title (e.g. "CV - Arif Hossain", "Leave Letter - Sarah", "Electricity Bill Oct", or person/topic).\n' +
+                  '6. detectedLanguage: Primary language(s) visible (e.g. English, Bengali, Bilingual English & Bengali).\n' +
+                  '7. orientationDegrees: Clockwise rotation (0, 90, 180, or 270) needed to turn THIS image upright.\n' +
+                  '8. ymin, xmin, ymax, xmax (0-1000): Full physical paper sheet bounding box including all margins, borders, headers, and designs (0,0,1000,1000 if clean paper already fills edge-to-edge).',
               },
             ],
           },
           config: {
             systemInstruction: metaOnly
-              ? 'You are a fast document metadata & orientation detector. Return accurate orientationDegrees, detectedName, suggestedTitle, detectedLanguage, and physical paper bounds without transcribing full body text.'
-              : 'You are a high-accuracy multilingual OCR engine. Never alter, translate, or omit source text. Output exact verbatim transcription and full physical paper bounds excluding outer desk background or lamination plastic.',
+              ? 'You are a smart human-like document understanding & orientation assistant. Classify any document (letters, CVs, invoices, certificates, forms, handwritten notes, normal papers), write a clear 1-sentence summary, extract accurate visible key details, and determine exact orientation and paper bounds without inventing facts.'
+              : 'You are a smart human-like document assistant and verbatim multilingual OCR engine. Preserve every visible word verbatim in original script in extractedText while classifying documentType, writing a clear summary, and extracting structured keyDetails without inventing facts.',
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            ...(metaOnly ? { maxOutputTokens: 280 } : {}),
+            ...(metaOnly ? { maxOutputTokens: 760 } : {}),
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
               properties: {
                 detectedLanguage: { type: Type.STRING, description: 'Detected language(s) e.g. English, Bengali, Arabic' },
-                detectedName: { type: Type.STRING, description: 'Person name from any Name field in any language, or empty string' },
-                suggestedTitle: { type: Type.STRING, description: 'detectedName if present, else short 3-6 word title' },
+                documentType: { type: Type.STRING, description: 'Concise category e.g. CV / Resume, Formal Letter, Printed Paper, Invoice / Receipt' },
+                documentSummary: { type: Type.STRING, description: '1-sentence human summary of the document' },
+                keyDetails: {
+                  type: Type.ARRAY,
+                  description: 'Structured key fields extracted from the document',
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      label: { type: Type.STRING },
+                      value: { type: Type.STRING },
+                    },
+                    required: ['label', 'value'],
+                  },
+                },
+                detectedName: { type: Type.STRING, description: 'Primary person name in any language, or empty string' },
+                suggestedTitle: { type: Type.STRING, description: 'Natural 2-6 word human-friendly title' },
                 orientationDegrees: { type: Type.INTEGER, description: '0, 90, 180, or 270 clockwise rotation needed to read upright' },
                 extractedText: { type: Type.STRING, description: metaOnly ? 'Empty string in metaOnly mode' : 'Exact verbatim text preserving line breaks' },
                 ymin: { type: Type.INTEGER, description: 'Document top edge 0-1000' },
@@ -338,7 +356,20 @@ async function startServer() {
                 ymax: { type: Type.INTEGER, description: 'Document bottom edge 0-1000' },
                 xmax: { type: Type.INTEGER, description: 'Document right edge 0-1000' },
               },
-              required: ['detectedLanguage', 'detectedName', 'suggestedTitle', 'orientationDegrees', 'extractedText', 'ymin', 'xmin', 'ymax', 'xmax'],
+              required: [
+                'detectedLanguage',
+                'documentType',
+                'documentSummary',
+                'keyDetails',
+                'detectedName',
+                'suggestedTitle',
+                'orientationDegrees',
+                'extractedText',
+                'ymin',
+                'xmin',
+                'ymax',
+                'xmax',
+              ],
             },
           },
         }),
@@ -346,6 +377,9 @@ async function startServer() {
 
       const parsed = parseGeminiJson(response.text) as {
         detectedLanguage?: string;
+        documentType?: string;
+        documentSummary?: string;
+        keyDetails?: Array<{ label?: unknown; value?: unknown }>;
         detectedName?: string;
         suggestedTitle?: string;
         orientationDegrees?: number;
@@ -362,6 +396,19 @@ async function startServer() {
       const xmax = Math.max(xmin + 50, Math.min(1000, Number(parsed.xmax ?? 1000)));
       const detectedName = typeof parsed.detectedName === 'string' ? parsed.detectedName.trim().slice(0, 100) : '';
       const rawTitle = typeof parsed.suggestedTitle === 'string' ? parsed.suggestedTitle.trim() : '';
+      const documentType =
+        typeof parsed.documentType === 'string' ? parsed.documentType.trim().slice(0, 60) : '';
+      const documentSummary =
+        typeof parsed.documentSummary === 'string' ? parsed.documentSummary.trim().slice(0, 320) : '';
+      const keyDetails = Array.isArray(parsed.keyDetails)
+        ? parsed.keyDetails
+            .map((item) => ({
+              label: typeof item?.label === 'string' ? item.label.trim().slice(0, 48) : '',
+              value: typeof item?.value === 'string' ? item.value.trim().slice(0, 200) : '',
+            }))
+            .filter((item) => item.label.length > 0 && item.value.length > 0)
+            .slice(0, 10)
+        : [];
 
       const rawOrient = Number(parsed.orientationDegrees ?? 0);
       let orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
@@ -380,10 +427,19 @@ async function startServer() {
           ? parsed.detectedLanguage
           : vision?.detectedLanguage || 'Auto-detected';
 
+      const isGenericTitle =
+        !rawTitle || /^(scanned\s*document|document|paper|page)$/i.test(rawTitle);
+      const bestTitle = !isGenericTitle
+        ? rawTitle
+        : detectedName || (documentType && documentType !== 'General Paper' ? documentType : 'Scanned Document');
+
       res.json({
         detectedLanguage: resolvedLanguage,
+        documentType: documentType || 'Document',
+        documentSummary,
+        keyDetails,
         detectedName,
-        suggestedTitle: (detectedName || rawTitle || 'Scanned Document').slice(0, 100),
+        suggestedTitle: bestTitle.slice(0, 100),
         orientationDegrees,
         extractedText: mergedExtractedText,
         boundingBox: { ymin, xmin, ymax, xmax },

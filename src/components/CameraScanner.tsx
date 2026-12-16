@@ -592,7 +592,7 @@ export function CameraScanner({
             if (photoSettingsRef.current === null && typeof ic.getPhotoCapabilities === 'function') {
               const pCaps = await Promise.race([
                 ic.getPhotoCapabilities().catch(() => null),
-                new Promise<null>((r) => window.setTimeout(() => r(null), 180)),
+                new Promise<null>((r) => window.setTimeout(() => r(null), 110)),
               ]);
               if (pCaps?.imageWidth?.max && pCaps?.imageHeight?.max) {
                 photoSettings = {
@@ -604,7 +604,7 @@ export function CameraScanner({
             }
             const blob = await Promise.race<Blob | null>([
               ic.takePhoto(photoSettings),
-              new Promise<null>((r) => window.setTimeout(() => r(null), 700)),
+              new Promise<null>((r) => window.setTimeout(() => r(null), 440)),
             ]);
             if (blob) {
               const url = await blobToDataUrl(blob);
@@ -685,18 +685,14 @@ export function CameraScanner({
           };
 
           let bestScore = grabSharpFrame();
-          // Sample up to 3 rapid frames spaced 30ms apart on manual tap, motion, or borderline sharpness and keep the crispest
-          if (openManualEditor || latestMotionMadRef.current >= 1.8 || bestScore < 14) {
-            let bestData = ctx.getImageData(0, 0, region.sw, region.sh);
-            for (let b = 0; b < 2; b++) {
-              await new Promise((r) => window.setTimeout(r, 30));
-              const nextScore = grabSharpFrame();
-              if (nextScore > bestScore + 0.35) {
-                bestScore = nextScore;
-                bestData = ctx.getImageData(0, 0, region.sw, region.sh);
-              }
+          // Grab at most 1 fast fallback frame only when motion or borderline focus is detected
+          if (latestMotionMadRef.current >= 2.6 || bestScore < 12.5) {
+            const bestData = ctx.getImageData(0, 0, region.sw, region.sh);
+            await new Promise((r) => window.setTimeout(r, 24));
+            const nextScore = grabSharpFrame();
+            if (nextScore <= bestScore + 0.35) {
+              ctx.putImageData(bestData, 0, 0);
             }
-            ctx.putImageData(bestData, 0, 0);
           }
           capturedUrl = canvas.toDataURL('image/jpeg', 0.99);
           canvas.width = 0;
@@ -878,8 +874,8 @@ export function CameraScanner({
       isDetectingRef.current = true;
       try {
         const { sx, sy, sw, sh, cw, ch } = getVisibleSourceRegion(video.videoWidth, video.videoHeight);
-        // Downscaled probe canvas (360-480px range) for smooth real-time contour detection
-        const maxProbe = 400;
+        // Downscaled probe canvas (360px max) for ultra-fast smooth real-time contour detection
+        const maxProbe = 360;
         const pw = cw >= ch ? maxProbe : Math.max(180, Math.round((cw / ch) * maxProbe));
         const ph = ch >= cw ? maxProbe : Math.max(180, Math.round((ch / cw) * maxProbe));
         if (probeCanvas.width !== pw || probeCanvas.height !== ph) {
@@ -967,11 +963,8 @@ export function CameraScanner({
             };
             const probeZones: Array<[number, number]> = [
               [0.5, 0.5],
-              [0.3, 0.34],
-              [0.7, 0.34],
-              [0.3, 0.66],
-              [0.7, 0.66],
-              [0.5, 0.03],
+              [0.32, 0.35],
+              [0.68, 0.65],
             ];
             for (const [zu, zv] of probeZones) {
               const pt = sampleQuadPoint(zu, zv);
@@ -995,7 +988,7 @@ export function CameraScanner({
               ) {
                 nativeSharp = res;
               }
-              if (nativeSharp.edgeCount >= 28 && nativeSharp.score >= 16) break;
+              if (nativeSharp.edgeCount >= 16 && nativeSharp.score >= 12) break;
             }
           }
 
@@ -1052,16 +1045,16 @@ export function CameraScanner({
           let readyToSnap = false;
           if (scanMode === 'nid') {
             readyToSnap =
-              (hasBlackBorder && steadyTicksRef.current >= 2 && holdMs >= 160) ||
-              (localScore >= 66 && steadyTicksRef.current >= 3 && holdMs >= 240);
+              (hasBlackBorder && steadyTicksRef.current >= 2 && holdMs >= 90) ||
+              (localScore >= 66 && steadyTicksRef.current >= 2 && holdMs >= 130);
           } else {
             readyToSnap =
-              (localScore >= 72 &&
-                steadyTicksRef.current >= 3 &&
-                holdMs >= 240 &&
-                motionMad < 4.5 &&
-                (!hasNativeEdges || nativeSharp.score >= 9.0)) ||
-              (localScore >= 62 && steadyTicksRef.current >= 4 && holdMs >= 340);
+              (localScore >= 70 &&
+                steadyTicksRef.current >= 2 &&
+                holdMs >= 115 &&
+                motionMad < 4.8 &&
+                (!hasNativeEdges || nativeSharp.score >= 8.5)) ||
+              (localScore >= 62 && steadyTicksRef.current >= 3 && holdMs >= 180);
           }
 
           if (autoCapture) {
@@ -1103,7 +1096,7 @@ export function CameraScanner({
       } finally {
         isDetectingRef.current = false;
       }
-    }, 90);
+    }, 75);
 
     return () => {
       window.clearInterval(timer);

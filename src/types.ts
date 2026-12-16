@@ -86,10 +86,18 @@ export interface NidAnalyzeResponse {
   detectedName?: string;
 }
 
+export interface DocumentKeyDetail {
+  label: string;
+  value: string;
+}
+
 export interface DocumentExtractResponse {
   detectedLanguage: string;
   suggestedTitle: string;
   detectedName?: string;
+  documentType?: string;
+  documentSummary?: string;
+  keyDetails?: DocumentKeyDetail[];
   extractedText: string;
   boundingBox: BoundingBox;
   orientationDegrees?: 0 | 90 | 180 | 270;

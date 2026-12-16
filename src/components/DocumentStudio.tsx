@@ -24,6 +24,7 @@ import type {
   BoundingBox,
   ColorMode,
   DocumentExtractResponse,
+  DocumentKeyDetail,
   ExportMode,
   PdfPaperFormat,
   ScanFilterMode,
@@ -89,6 +90,9 @@ interface DocumentPageState {
   filterMode?: ScanFilterMode;
   extractedText: string;
   language: string;
+  documentType?: string;
+  documentSummary?: string;
+  keyDetails?: DocumentKeyDetail[];
   contrast: number;
   brightness: number;
   pageScale?: number;
@@ -167,6 +171,7 @@ export function DocumentStudio({
   const [paperFormat, setPaperFormat] = useState<PdfPaperFormat>('a4');
   const [exportMode, setExportMode] = useState<ExportMode>(DEFAULT_EXPORT_MODE);
   const [ocrCopied, setOcrCopied] = useState(false);
+  const [detailsCopied, setDetailsCopied] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -245,6 +250,9 @@ export function DocumentStudio({
             filterMode: p.filterMode ?? (d.colorMode === 'bw' ? 'bw' : 'clean'),
             extractedText: p.extractedText || '',
             language: p.language || 'Auto-detected',
+            documentType: p.documentType,
+            documentSummary: p.documentSummary,
+            keyDetails: Array.isArray(p.keyDetails) ? p.keyDetails : undefined,
             contrast: typeof p.contrast === 'number' ? p.contrast : DEFAULT_DOC_CONTRAST,
             brightness: typeof p.brightness === 'number' ? p.brightness : DEFAULT_DOC_BRIGHTNESS,
             pageScale: p.pageScale ?? 100,
@@ -287,6 +295,9 @@ export function DocumentStudio({
               filterMode: p.filterMode ?? (d.colorMode === 'bw' ? 'bw' : 'clean'),
               extractedText: p.extractedText || '',
               language: p.language || 'Auto-detected',
+              documentType: p.documentType,
+              documentSummary: p.documentSummary,
+              keyDetails: Array.isArray(p.keyDetails) ? p.keyDetails : undefined,
               contrast: typeof p.contrast === 'number' ? p.contrast : DEFAULT_DOC_CONTRAST,
               brightness: typeof p.brightness === 'number' ? p.brightness : DEFAULT_DOC_BRIGHTNESS,
               pageScale: p.pageScale ?? 100,
@@ -670,13 +681,13 @@ export function DocumentStudio({
         draftExpiresAtRef.current = exp;
       });
 
-      // Fast background auto-title & upright orientation check (lightweight payload, no full OCR transcription)
+      // Fast background document understanding, smart naming & upright orientation check
       if (user) {
         void (async () => {
           try {
-            const payloadImage = await compressForCloudSync(enhanced, 180_000, 768);
+            const payloadImage = await compressForCloudSync(enhanced, 240_000, 1024);
             const controller = new AbortController();
-            const timer = window.setTimeout(() => controller.abort(), 7000);
+            const timer = window.setTimeout(() => controller.abort(), 10000);
             const token = await user.getIdToken();
             const mimeMatch = payloadImage.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
             const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
@@ -725,14 +736,14 @@ export function DocumentStudio({
                 }
               }
 
-              const extractedName =
+              const smartTitle =
+                data.suggestedTitle?.trim() ||
                 data.detectedName?.trim() ||
-                extractNameFromText(data.extractedText || '') ||
-                data.suggestedTitle?.trim();
-              if (extractedName && !titleEditedRef.current) {
-                setTitle(extractedName);
+                extractNameFromText(data.extractedText || '');
+              if (smartTitle && !titleEditedRef.current) {
+                setTitle(smartTitle);
                 if (savedIdRef.current) {
-                  void updateScanJobFields(user.uid, savedIdRef.current, { title: extractedName }).catch(() => {});
+                  void updateScanJobFields(user.uid, savedIdRef.current, { title: smartTitle }).catch(() => {});
                 }
               }
 
@@ -755,6 +766,12 @@ export function DocumentStudio({
                       }
                     : {}),
                   language: data.detectedLanguage || curr.language,
+                  documentType: data.documentType || curr.documentType,
+                  documentSummary: data.documentSummary || curr.documentSummary,
+                  keyDetails:
+                    Array.isArray(data.keyDetails) && data.keyDetails.length > 0
+                      ? data.keyDetails
+                      : curr.keyDetails,
                   extractedText: nextText,
                   extracting: false,
                 };
@@ -908,9 +925,9 @@ export function DocumentStudio({
 
       const data = (await res.json()) as DocumentExtractResponse;
       const suggested =
+        data.suggestedTitle?.trim() ||
         data.detectedName?.trim() ||
-        extractNameFromText(data.extractedText || '') ||
-        data.suggestedTitle?.trim();
+        extractNameFromText(data.extractedText || '');
       if (suggested && !titleEditedRef.current) {
         setTitle(suggested);
         if (savedIdRef.current) {
@@ -922,13 +939,19 @@ export function DocumentStudio({
         ...curr,
         extractedText: data.extractedText?.trim() || curr.extractedText,
         language: data.detectedLanguage || curr.language,
+        documentType: data.documentType || curr.documentType,
+        documentSummary: data.documentSummary || curr.documentSummary,
+        keyDetails:
+          Array.isArray(data.keyDetails) && data.keyDetails.length > 0
+            ? data.keyDetails
+            : curr.keyDetails,
         extracting: false,
         loadedSynced: false,
       }));
       setStatusMessage(
         data.extractedText?.trim()
-          ? 'Text extracted cleanly.'
-          : 'No legible text detected on this page.'
+          ? 'Text & document insights extracted cleanly.'
+          : 'Document insights updated.'
       );
     } catch (err) {
       updatePageById(pageId, (curr) => ({ ...curr, extracting: false }));
@@ -942,6 +965,26 @@ export function DocumentStudio({
       await navigator.clipboard.writeText(activePage.extractedText);
       setOcrCopied(true);
       window.setTimeout(() => setOcrCopied(false), 1800);
+    } catch {
+      setErrorMessage('Clipboard access was blocked by the browser.');
+    }
+  };
+
+  const handleCopyActiveInsights = async () => {
+    if (!activePage) return;
+    const lines: string[] = [];
+    if (activePage.documentType) lines.push(`Type: ${activePage.documentType}`);
+    if (activePage.documentSummary) lines.push(`Summary: ${activePage.documentSummary}`);
+    if (activePage.keyDetails && activePage.keyDetails.length > 0) {
+      for (const item of activePage.keyDetails) {
+        lines.push(`${item.label}: ${item.value}`);
+      }
+    }
+    if (lines.length === 0) return;
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      setDetailsCopied(true);
+      window.setTimeout(() => setDetailsCopied(false), 1800);
     } catch {
       setErrorMessage('Clipboard access was blocked by the browser.');
     }
@@ -1865,18 +1908,72 @@ export function DocumentStudio({
           </div>
         </div>
 
-        {/* On-Demand Server OCR & Smart Content Section */}
+        {/* Human-Like Document Understanding & OCR Section */}
         {activePage && (
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3.5 space-y-2.5">
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3.5 space-y-3">
+            {(activePage.documentType ||
+              activePage.documentSummary ||
+              (activePage.keyDetails && activePage.keyDetails.length > 0)) && (
+              <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-xs font-semibold text-blue-700 dark:text-blue-300">
+                      {activePage.documentType || 'Document'}
+                    </span>
+                    {activePage.language && activePage.language !== 'Auto-detected' && (
+                      <span className="text-[11px] text-slate-400 dark:text-slate-500 truncate">
+                        · {activePage.language}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyActiveInsights()}
+                    className="px-2 py-1 text-[11px] font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    {detailsCopied ? (
+                      <Check className="w-3 h-3 text-emerald-500" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    <span>{detailsCopied ? 'Copied' : 'Copy Info'}</span>
+                  </button>
+                </div>
+
+                {activePage.documentSummary && (
+                  <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                    {activePage.documentSummary}
+                  </p>
+                )}
+
+                {activePage.keyDetails && activePage.keyDetails.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-800">
+                    {activePage.keyDetails.map((detail, idx) => (
+                      <div key={`${detail.label}_${idx}`} className="min-w-0 text-[11px] leading-snug">
+                        <span className="font-medium text-slate-500 dark:text-slate-400">
+                          {detail.label}:{' '}
+                        </span>
+                        <span className="text-slate-900 dark:text-slate-100 break-words">
+                          {detail.value}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0">
                 <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  OCR Text & Smart Naming
+                  OCR Text & Smart Understanding
                 </p>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  {activePage.language && activePage.language !== 'Auto-detected'
-                    ? `Detected: ${activePage.language}`
-                    : 'Extract text on demand from this scanned page'}
+                  {activePage.extracting
+                    ? 'Reading document details...'
+                    : activePage.language && activePage.language !== 'Auto-detected'
+                      ? `Detected: ${activePage.language}`
+                      : 'Extract full text & key fields from this page'}
                 </p>
               </div>
 

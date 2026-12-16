@@ -375,14 +375,14 @@ function snapQuadToPeakEdges(
       const by = a.y + (b.y - a.y) * t;
 
       let bestOff = 0;
-      let bestGrad = 14;
-      // Scan from outermost to innermost so a slightly stronger inner printed border never hijacks a strong outer paper edge
+      let bestGrad = 13;
+      // Scan from outermost to innermost so an inner printed border never pulls corners inside the paper
       for (let off = maxOffset; off >= -maxOffset; off--) {
         const px = Math.round(bx * (w - 1) + nx * off);
         const py = Math.round(by * (h - 1) + ny * off);
         if (px >= 1 && px < w - 1 && py >= 1 && py < h - 1) {
           const g = gradVec[py * w + px];
-          const isInwardFromStrongOuter = off < bestOff - 1 && bestGrad >= 36;
+          const isInwardFromStrongOuter = off < bestOff - 1 && bestGrad >= 22;
           if (isInwardFromStrongOuter ? g > bestGrad * 1.45 : g > bestGrad) {
             bestGrad = g;
             bestOff = off;
@@ -455,10 +455,10 @@ function extractQuadsFromBinaryMask(
   const queue = new Int32Array(n);
   const components: number[][] = [];
 
-  for (let gy = 0; gy < 7; gy++) {
-    const py = Math.floor(h * (0.14 + gy * 0.12));
-    for (let gx = 0; gx < 7; gx++) {
-      const px = Math.floor(w * (0.14 + gx * 0.12));
+  for (let gy = 0; gy < 8; gy++) {
+    const py = Math.floor(h * (0.08 + gy * 0.12));
+    for (let gx = 0; gx < 8; gx++) {
+      const px = Math.floor(w * (0.08 + gx * 0.12));
       const seed = py * w + px;
       if (!closed[seed] || visited[seed]) continue;
 
@@ -571,7 +571,7 @@ function extractQuadsFromBinaryMask(
     };
 
     const edges: Array<Array<{ x: number; y: number }>> = [[], [], [], []];
-    const maxEdgeDist = mode === 'document' ? 0.068 : 0.05;
+    const maxEdgeDist = mode === 'document' ? 0.08 : 0.055;
     for (const p of boundary) {
       let bestEdge = 0;
       let bestD = Infinity;
@@ -627,7 +627,7 @@ function extractQuadsFromBinaryMask(
               const bx0 = (a.x + (b.x - a.x) * t) * (w - 1);
               const by0 = (a.y + (b.y - a.y) * t) * (h - 1);
               let hitBorder = false;
-              for (let step = 1; step <= 5; step++) {
+              for (let step = 1; step <= 6; step++) {
                 const px = Math.round(bx0 + nx * step);
                 const py = Math.round(by0 + ny * step);
                 if (px < 0 || px >= w || py < 0 || py >= h) break;
@@ -636,7 +636,7 @@ function extractQuadsFromBinaryMask(
                 const lum = 0.299 * r + 0.587 * g + 0.114 * bl;
                 const sat = Math.max(r, g, bl) - Math.min(r, g, bl);
                 const isNeutralDark = lum < darkMax && sat <= satMax;
-                const isColoredDocBorder = mode === 'document' && lum < 118 && sat > satMax;
+                const isColoredDocBorder = mode === 'document' && lum < 164 && sat > satMax;
                 if (isNeutralDark || isColoredDocBorder) {
                   if (mode === 'nid') {
                     hitBorder = true;
@@ -1127,13 +1127,15 @@ function scoreQuadCandidate(
   const paperMaxChroma = isDoc ? 46 : 32;
   const paperMinLum = isDoc ? 104 : 114;
   const peakMin = 10;
+  // Distinguish real aged/warm-lit paper from saturated amber/brown wooden desks
   const isWarmAgedPaper = (idx: number) =>
     isDoc &&
-    sLum[idx] >= 92 &&
-    chromaArr[idx] <= 98 &&
+    sLum[idx] >= 112 &&
+    chromaArr[idx] <= 66 &&
+    sB[idx] >= sR[idx] * 0.58 &&
     sR[idx] >= sG[idx] - 2 &&
-    sG[idx] >= sB[idx] - 8 &&
-    sR[idx] - sG[idx] <= 52;
+    sG[idx] >= sB[idx] - 6 &&
+    sR[idx] - sG[idx] <= 34;
 
   for (let e = 0; e < 4; e++) {
     const a = quad[e];
@@ -1297,7 +1299,9 @@ function scoreQuadCandidate(
   let interiorSamples = 0;
   let interiorNeutralWhite = 0;
   let interiorTextInk = 0;
+  let interiorSharpDarkInk = 0;
   let interiorTinted = 0;
+  let interiorWoodOrWarmSurface = 0;
   let interiorLumSum = 0;
   const gridN = 11;
   for (let gy = 0; gy < gridN; gy++) {
@@ -1323,8 +1327,14 @@ function scoreQuadCandidate(
       } else if (chr >= (isDoc ? 48 : 30) && lum >= 68) {
         interiorTinted++;
       }
+      if (chr >= 46 && sR[idx] > sG[idx] + 8 && sB[idx] < sR[idx] * 0.62) {
+        interiorWoodOrWarmSurface++;
+      }
 
-      if (grad >= 16 || (lum < 118 && chr < 44)) {
+      if (lum < 112 && chr <= 42) {
+        interiorSharpDarkInk++;
+        interiorTextInk++;
+      } else if (grad >= 18) {
         interiorTextInk++;
       }
     }
@@ -1332,7 +1342,9 @@ function scoreQuadCandidate(
 
   const whiteRatio = interiorNeutralWhite / Math.max(1, interiorSamples);
   const textInkRatio = interiorTextInk / Math.max(1, interiorSamples);
+  const darkInkRatio = interiorSharpDarkInk / Math.max(1, interiorSamples);
   const tintedRatio = interiorTinted / Math.max(1, interiorSamples);
+  const woodRatio = interiorWoodOrWarmSurface / Math.max(1, interiorSamples);
   const interiorMeanLum = interiorLumSum / Math.max(1, interiorSamples);
 
   const contrastRatio = contrastJumps / Math.max(1, totalEdgeSamples);
@@ -1342,6 +1354,10 @@ function scoreQuadCandidate(
     if (outsideWhiteRatio >= 0.45 && interiorMeanLum < outsideMeanLum - 18) {
       return { score: -1, hasBlackBorder: false };
     }
+    // Reject glossy wood desks, laminate tabletops & warm textures mimicking paper glare
+    if (woodRatio >= 0.34 && whiteRatio < 0.28 && darkInkRatio < 0.04) {
+      return { score: -1, hasBlackBorder: false };
+    }
     // Reject empty desks, blank walls, and lens vignetting when there is no physical paper contrast or printed content
     if (Math.abs(insideMeanLum - outsideMeanLum) < 5 && contrastRatio < 0.24 && textInkRatio < 0.02) {
       return { score: -1, hasBlackBorder: false };
@@ -1349,15 +1365,16 @@ function scoreQuadCandidate(
     if (contrastRatio < 0.12 && edgeSupportRatio < 0.38 && !isWhiteOnWhiteCandidate) {
       return { score: -1, hasBlackBorder: false };
     }
-    // Allow warm-lit, sparse, printed, or illustrated paper sheets
+    // Allow warm-lit, sparse, printed, or illustrated paper sheets (require real ink or bright white surface)
     if (
-      whiteRatio < 0.14 &&
-      textInkRatio < 0.035 &&
-      !(insideMeanLum >= outsideMeanLum + 16 && rimWhiteRatio >= 0.3)
+      whiteRatio < 0.16 &&
+      darkInkRatio < 0.03 &&
+      textInkRatio < 0.045 &&
+      !(insideMeanLum >= outsideMeanLum + 18 && rimWhiteRatio >= 0.36)
     ) {
       return { score: -1, hasBlackBorder: false };
     }
-    if (tintedRatio > 0.68 && whiteRatio < 0.2 && textInkRatio < 0.03 && insideMeanLum < outsideMeanLum + 12) {
+    if (tintedRatio > 0.65 && whiteRatio < 0.22 && darkInkRatio < 0.03 && insideMeanLum < outsideMeanLum + 14) {
       return { score: -1, hasBlackBorder: false };
     }
     // Relax colored-rim check for documents so colored headers/banners are never discarded
@@ -2153,31 +2170,40 @@ export function detectDocumentQuadDetailed(
 
   const runWhitePaperPass = () => {
     const whiteTextBase = new Uint8Array(n);
-    const maxChroma = mode === 'nid' ? 36 : 42;
+    const maxChroma = mode === 'nid' ? 38 : 44;
     const maxWarmChroma = mode === 'nid' ? 44 : 56;
-    const minLum = mode === 'nid' ? 104 : 88;
-    const minWs = mode === 'nid' ? 58 : 44;
+    const minLum = mode === 'nid' ? 98 : 82;
+    const minWs = mode === 'nid' ? 52 : 38;
+    const relPaperLum = isLightOrWhiteDesk ? 999 : Math.max(92, Math.round(avgBorderLum + 20));
     for (let i = 0; i < n; i++) {
       const greenTint = mode === 'nid' && sG[i] - Math.max(sR[i], sB[i]) >= 10;
       const isMildWarmWhite =
-        sR[i] >= sG[i] - 2 && sG[i] >= sB[i] - 4 && sR[i] - sG[i] <= 28 && chromaArr[i] <= maxWarmChroma;
-      if (!greenTint && sLum[i] >= minLum && whiteScore[i] >= minWs && (chromaArr[i] <= maxChroma || isMildWarmWhite)) {
+        sR[i] >= sG[i] - 2 && sG[i] >= sB[i] - 4 && sR[i] - sG[i] <= 26 && sB[i] >= sR[i] * 0.58 && chromaArr[i] <= maxWarmChroma;
+      const brightVsDesk = !greenTint && sLum[i] >= relPaperLum && chromaArr[i] <= maxChroma;
+      if (
+        brightVsDesk ||
+        (!greenTint && sLum[i] >= minLum && whiteScore[i] >= minWs && (chromaArr[i] <= maxChroma || isMildWarmWhite))
+      ) {
         whiteTextBase[i] = 1;
       }
     }
     const whiteTextMask = new Uint8Array(whiteTextBase);
-    for (let y = 3; y < h - 3; y++) {
+    for (let y = 5; y < h - 5; y++) {
       const row = y * w;
-      for (let x = 3; x < w - 3; x++) {
+      for (let x = 5; x < w - 5; x++) {
         const i = row + x;
         if (whiteTextBase[i]) continue;
-        // Include dark text, barcodes, stamps & inner borders nested next to neutral white paper pixels
-        if (sLum[i] < 145 && chromaArr[i] < 46) {
+        // Bridge printed borders, dark rules, dense headings, and stamps nested next to neutral paper
+        if (sLum[i] < 164 && chromaArr[i] <= 54) {
           if (
-            whiteTextBase[i - 3] ||
-            whiteTextBase[i + 3] ||
-            whiteTextBase[i - 3 * w] ||
-            whiteTextBase[i + 3 * w]
+            whiteTextBase[i - 2] ||
+            whiteTextBase[i + 2] ||
+            whiteTextBase[i - 5] ||
+            whiteTextBase[i + 5] ||
+            whiteTextBase[i - 2 * w] ||
+            whiteTextBase[i + 2 * w] ||
+            whiteTextBase[i - 5 * w] ||
+            whiteTextBase[i + 5 * w]
           ) {
             whiteTextMask[i] = 1;
           }
@@ -2275,18 +2301,20 @@ export function detectDocumentQuadDetailed(
   // Fast white-paper-first path for instant locking
   if (mode === 'nid') {
     runWhitePaperPass();
-    if (!(bestHasBlackBorder && bestScore >= 96)) {
+    if (!(bestHasBlackBorder && bestScore >= 92)) {
       runNidBlackBorderPass();
     }
   } else {
     runWhitePaperPass();
-    runSurfaceSubtractionPass();
+    if (bestScore < (isLightOrWhiteDesk ? 94 : 84)) {
+      runSurfaceSubtractionPass();
+    }
   }
 
   const fastLocked =
     mode === 'nid'
-      ? (bestHasBlackBorder && bestScore >= 88) || bestScore >= 98
-      : bestScore >= (isLightOrWhiteDesk ? 100 : 88);
+      ? (bestHasBlackBorder && bestScore >= 84) || bestScore >= 92
+      : bestScore >= (isLightOrWhiteDesk ? 94 : 82);
 
   if (!fastLocked) {
     if (mode === 'nid') {
@@ -2706,9 +2734,9 @@ function ensureDocumentOuterBorderIncluded(
       const t = 0.08 + (0.84 * s) / (samples - 1);
       const bx0 = (a.x + (b.x - a.x) * t) * sxScale;
       const by0 = (a.y + (b.y - a.y) * t) * syScale;
-      // Check white paper just inside the edge
+      // Check white/light paper just inside the edge
       let inLum = 0;
-      for (const id of [1, 2, 3]) {
+      for (const id of [1, 2, 3, 4]) {
         const ix = Math.round(bx0 - nx * id);
         const iy = Math.round(by0 - ny * id);
         if (ix >= 0 && ix < w && iy >= 0 && iy < h) {
@@ -2716,9 +2744,9 @@ function ensureDocumentOuterBorderIncluded(
           if (l > inLum) inLum = l;
         }
       }
-      if (inLum < 122) continue;
+      if (inLum < 112) continue;
 
-      for (let od = 0; od <= 10; od++) {
+      for (let od = 0; od <= 14; od++) {
         const ox = Math.round(bx0 + nx * od);
         const oy = Math.round(by0 + ny * od);
         if (ox < 1 || ox >= w - 1 || oy < 1 || oy >= h - 1) break;
@@ -2726,10 +2754,11 @@ function ensureDocumentOuterBorderIncluded(
         const r = rgba[op], g = rgba[op + 1], bl = rgba[op + 2];
         const l = lumRaw[oy * w + ox];
         const sat = Math.max(r, g, bl) - Math.min(r, g, bl);
-        if (l > 142 || inLum - l < 26) continue;
-        // Must be a thin border (brighter white margin or distinctly different desk 3..6px further out)
+        const isDarkOrColoredBorder = (l <= 148 && inLum - l >= 22) || (sat >= 20 && l <= 168 && inLum - l >= 16);
+        if (!isDarkOrColoredBorder) continue;
+        // Must be a printed border (brighter white paper margin OR distinctly different desk 3..8px further out)
         let borderShift = 0;
-        for (const fd of [3, 4, 5, 6]) {
+        for (const fd of [3, 4, 6, 8]) {
           const fx = Math.round(bx0 + nx * (od + fd));
           const fy = Math.round(by0 + ny * (od + fd));
           if (fx < 0 || fx >= w || fy < 0 || fy >= h) break;
@@ -2737,12 +2766,13 @@ function ensureDocumentOuterBorderIncluded(
           const fr = rgba[fp], fg = rgba[fp + 1], fb = rgba[fp + 2];
           const fl = lumRaw[fy * w + fx];
           const fSat = Math.max(fr, fg, fb) - Math.min(fr, fg, fb);
-          const isWhiteBeyond = fl >= 118 && fSat <= 48 && fl - l >= 22;
+          const isWhiteBeyond = fl >= 112 && fSat <= 48 && fl - l >= 18;
           const isDistinctDeskBeyond =
-            (sat <= 40 && fSat >= 28 && fl >= l + 14) ||
-            (l < 68 && sat <= 22 && fl >= l + 10 && fl <= 132 && Math.abs(fr - r) + Math.abs(fg - g) + Math.abs(fb - bl) >= 26);
+            (sat <= 44 && fSat >= 24 && fl >= l + 12) ||
+            (l < 84 && sat <= 26 && fl >= l + 10 && fl <= 142 && Math.abs(fr - r) + Math.abs(fg - g) + Math.abs(fb - bl) >= 24) ||
+            (sat >= 20 && Math.abs(fr - r) + Math.abs(fg - g) + Math.abs(fb - bl) >= 48);
           if (isWhiteBeyond || isDistinctDeskBeyond) {
-            borderShift = od + (isWhiteBeyond ? 2.5 : 1.5);
+            borderShift = od + (isWhiteBeyond ? 3.5 : 2.0);
             break;
           }
         }
@@ -2752,8 +2782,8 @@ function ensureDocumentOuterBorderIncluded(
         }
       }
     }
-    if (outShifts.length >= 9) {
-      const shift = Math.min(11, medianOf(outShifts));
+    if (outShifts.length >= 8) {
+      const shift = Math.min(15, medianOf(outShifts));
       const dxN = (nx * shift) / sxScale;
       const dyN = (ny * shift) / syScale;
       edgeLines.push(lineFromTwoPoints({ x: a.x + dxN, y: a.y + dyN }, { x: b.x + dxN, y: b.y + dyN }));
@@ -2952,7 +2982,7 @@ function trimLaminationPlasticRim(
     const perpSpanPx = Math.hypot((oppMidX - midX) * w, (oppMidY - midY) * h);
     const maxInwardPx =
       mode === 'document'
-        ? Math.max(6, Math.min(18, Math.round(Math.max(w, h) * 0.055), Math.round(perpSpanPx * 0.05)))
+        ? Math.max(5, Math.min(14, Math.round(Math.max(w, h) * 0.04), Math.round(perpSpanPx * 0.04)))
         : Math.max(8, Math.min(Math.round(Math.max(w, h) * 0.3), Math.round(perpSpanPx * 0.24)));
 
     // True pixel-space outward unit normal perpendicular to edge (a -> b)
@@ -3088,22 +3118,33 @@ function trimLaminationPlasticRim(
         };
         glareHidesPlastic = looksPlasticAt(idx5) && looksPlasticAt(idxDeep);
       }
-      // Full-bleed printed headers/banners or shaded white paper edges must NEVER be trimmed away
+      // Never trim printed borders/headers on documents even if dark or colored
+      const isPrintedBorderAt2 =
+        mode === 'document' &&
+        hasDeskSamples &&
+        deskDiff2 >= 18 &&
+        ((lum2 < Math.max(135, paperLum - 26) && lum2 < baseDeskL + 30) || sat2 >= 20) &&
+        (() => {
+          const in5 = sampleAtOffset(t, 6);
+          if (in5 === null) return false;
+          return sLum[in5] >= Math.max(115, paperLum - 36) && chromaDist(sR[in5], sG[in5], sB[in5], paperR, paperG, paperB) <= 22;
+        })();
       const isPrintedBannerAt2 =
         mode === 'document' &&
         hasDeskSamples &&
         (deskDiff2 >= 15 || Math.abs(lum2 - baseDeskL) >= 12 || (gradVec[idx2] >= 12 && (lum2 < paperLum - 32 || sat2 >= 20))) &&
         ((sat2 >= 20 && deskChroma2 >= 10) || lum2 < Math.min(baseDeskL - 6, paperLum - 28));
       const isShadedWhitePaperAt2 =
-        mode === 'document' && pChroma2 <= 18 && lum2 >= Math.max(82, baseDeskL + 16);
+        mode === 'document' && pChroma2 <= 18 && lum2 >= Math.max(82, baseDeskL + 14);
       const startsOnPlasticOrDesk =
         mode === 'document'
           ? (!isAgedVignetteRim &&
+              !isPrintedBorderAt2 &&
               !isPrintedBannerAt2 &&
               !isShadedWhitePaperAt2 &&
-              ((pChroma2 >= 16 && (deskDiff2 <= 32 || deskChroma2 <= 20 || !hasDeskSamples)) ||
-                (deskDiff2 <= 22 && Math.abs(lum2 - baseDeskL) <= 22 && (pRgb2 >= 28 || pChroma2 >= 12)))) ||
-            (!isPrintedBannerAt2 && !isShadedWhitePaperAt2 && glareHidesPlastic)
+              ((pChroma2 >= 18 && (deskDiff2 <= 28 || deskChroma2 <= 18 || !hasDeskSamples)) ||
+                (deskDiff2 <= 20 && Math.abs(lum2 - baseDeskL) <= 20 && (pRgb2 >= 30 || pChroma2 >= 14)))) ||
+            (!isPrintedBorderAt2 && !isPrintedBannerAt2 && !isShadedWhitePaperAt2 && glareHidesPlastic)
           : !isBlackBorderAt2 &&
             (isFrostedNidPlastic(lum2, sat2, isGreenPlastic2, 2) ||
               glareHidesPlastic ||
