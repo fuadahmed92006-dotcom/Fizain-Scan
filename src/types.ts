@@ -109,6 +109,8 @@ export interface LiveVisionResponse {
   angleOk?: boolean;
   placementOk?: boolean;
   hasPlasticSleeve?: boolean;
+  hasColoredEdgeDesign?: boolean;
+  visionConnected?: boolean;
   orientationDegrees?: 0 | 90 | 180 | 270;
   guidance?: string;
   corners: Array<{ x: number; y: number }> | null; // 4 corners [TL, TR, BR, BL] normalized 0..1000

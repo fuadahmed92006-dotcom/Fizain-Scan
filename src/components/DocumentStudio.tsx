@@ -26,6 +26,7 @@ import type {
   DocumentExtractResponse,
   DocumentKeyDetail,
   ExportMode,
+  LiveVisionResponse,
   PdfPaperFormat,
   ScanFilterMode,
   ScanJob,
@@ -40,9 +41,10 @@ import {
   DEFAULT_DOC_CONTRAST,
   detectQuadFromImageUrl,
   processAndEnhanceScan,
+  refineQuadOnImageUrl,
   rotateImageDataUrl,
 } from '../lib/imageProcessor';
-import type { QuadPoints } from '../lib/perspectiveScanner';
+import { orderQuadPoints, quadArea, type QuadPoints } from '../lib/perspectiveScanner';
 import { generateDocumentA4Pdf } from '../lib/pdfGenerator';
 import { notifyScanDevices } from '../lib/webPush';
 import {
@@ -681,14 +683,133 @@ export function DocumentStudio({
         draftExpiresAtRef.current = exp;
       });
 
-      // Fast background document understanding, smart naming & upright orientation check
+      // Fast background hybrid verification:
+      // 1) Verify raw capture outer sheet corners via Gemini + Cloud Vision (preserving colorful edge headers/designs)
+      // 2) Run upright orientation check, smart naming & OCR on the unclipped clean scan
       if (user) {
         void (async () => {
           try {
-            const payloadImage = await compressForCloudSync(enhanced, 240_000, 1024);
+            const token = await user.getIdToken();
+            let activeQuad = resolvedQuad;
+            let activeEnhanced = enhanced;
+
+            // Step A: Raw-photo corner check via /api/scan/live-vision (especially helpful for uploaded photos or colorful headers)
+            try {
+              const rawPayload = await compressForCloudSync(dataUrl, 120_000, 768);
+              const rawMimeMatch = rawPayload.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
+              const rawMime = rawMimeMatch ? rawMimeMatch[1] : 'image/jpeg';
+              const vCtrl = new AbortController();
+              const vTimer = window.setTimeout(() => vCtrl.abort(), 5500);
+              const vRes = await fetch('/api/scan/live-vision', {
+                method: 'POST',
+                signal: vCtrl.signal,
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({ imageBase64: rawPayload, mimeType: rawMime, mode: 'document' }),
+              });
+              window.clearTimeout(vTimer);
+
+              if (vRes.ok) {
+                const vData = (await vRes.json()) as LiveVisionResponse;
+                if (vData.isDocument && Array.isArray(vData.corners) && vData.corners.length === 4) {
+                  const rawPts = vData.corners.map((pt) => ({
+                    x: Math.max(0.005, Math.min(0.995, Number(pt?.x ?? 0) / 1000)),
+                    y: Math.max(0.005, Math.min(0.995, Number(pt?.y ?? 0) / 1000)),
+                  }));
+                  const aiOrdered = orderQuadPoints(rawPts);
+                  let sign = 0;
+                  let convex = true;
+                  for (let i = 0; i < 4; i++) {
+                    const a = aiOrdered[i];
+                    const b = aiOrdered[(i + 1) % 4];
+                    const c = aiOrdered[(i + 2) % 4];
+                    const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+                    if (Math.abs(cross) < 1e-6) {
+                      convex = false;
+                      break;
+                    }
+                    const s = cross > 0 ? 1 : -1;
+                    if (sign === 0) sign = s;
+                    else if (sign !== s) {
+                      convex = false;
+                      break;
+                    }
+                  }
+                  const aiArea = convex ? quadArea(aiOrdered) : 0;
+                  if (convex && aiArea >= 0.06 && aiArea <= 0.97) {
+                    const prevArea = activeQuad ? quadArea(activeQuad) : 0;
+                    let maxDiff = 1;
+                    if (activeQuad) {
+                      maxDiff = 0;
+                      for (let i = 0; i < 4; i++) {
+                        const d = Math.hypot(
+                          activeQuad[i].x - aiOrdered[i].x,
+                          activeQuad[i].y - aiOrdered[i].y
+                        );
+                        if (d > maxDiff) maxDiff = d;
+                      }
+                    }
+                    const shouldUpgradeQuad =
+                      !activeQuad ||
+                      (Boolean(vData.hasColoredEdgeDesign) &&
+                        aiArea > prevArea * 1.04 &&
+                        aiArea <= Math.max(0.96, prevArea * 1.45)) ||
+                      (maxDiff >= 0.045 &&
+                        aiArea <= Math.max(0.95, prevArea * 1.38));
+
+                    if (shouldUpgradeQuad && reprocessSeqRef.current[pageId] === seq) {
+                      const snappedAi = await refineQuadOnImageUrl(
+                        dataUrl,
+                        aiOrdered,
+                        'document',
+                        Boolean(vData.hasColoredEdgeDesign)
+                      );
+                      const liveSnap = liveStateRef.current.pages.find((p) => p.id === pageId);
+                      if (
+                        liveSnap &&
+                        liveSnap.quad === resolvedQuad &&
+                        reprocessSeqRef.current[pageId] === seq
+                      ) {
+                        const upgraded = await processAndEnhanceScan(dataUrl, {
+                          quad: snappedAi,
+                          boundingBox: fullBox,
+                          uprightRotation: initialOrient,
+                          disableAutoTurn: true,
+                          colorMode: colorModeRef.current,
+                          filterMode: initialFilter,
+                          scanType: 'document',
+                          contrast: DEFAULT_DOC_CONTRAST,
+                          brightness: DEFAULT_DOC_BRIGHTNESS,
+                        });
+                        if (reprocessSeqRef.current[pageId] === seq) {
+                          activeQuad = snappedAi;
+                          activeEnhanced = upgraded;
+                          updatePageById(pageId, (curr) =>
+                            curr.quad === resolvedQuad && reprocessSeqRef.current[pageId] === seq
+                              ? {
+                                  ...curr,
+                                  quad: snappedAi,
+                                  enhancedImage: upgraded,
+                                  loadedSynced: false,
+                                }
+                              : curr
+                          );
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            } catch {
+              // Silent fallback to local corners
+            }
+
+            // Step B: Document intelligence, smart title, upright orientation & OCR
+            const payloadImage = await compressForCloudSync(activeEnhanced, 240_000, 1024);
             const controller = new AbortController();
             const timer = window.setTimeout(() => controller.abort(), 10000);
-            const token = await user.getIdToken();
             const mimeMatch = payloadImage.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
             const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
 
@@ -714,21 +835,22 @@ export function DocumentStudio({
                   : 0;
               const totalOrient = ((initialOrient + deltaOrient) % 360) as 0 | 90 | 180 | 270;
 
-              const hasNewBox = !resolvedQuad && Boolean(data.boundingBox);
+              const hasNewBox = !activeQuad && Boolean(data.boundingBox);
               const nextBox = hasNewBox && data.boundingBox ? data.boundingBox : fullBox;
               const needsReprocess = deltaOrient !== 0 || hasNewBox;
 
-              let finalEnhanced = enhanced;
+              let finalEnhanced = activeEnhanced;
               if (needsReprocess && reprocessSeqRef.current[pageId] === seq) {
                 if (!hasNewBox && deltaOrient !== 0) {
-                  finalEnhanced = await rotateImageDataUrl(enhanced, deltaOrient);
+                  finalEnhanced = await rotateImageDataUrl(activeEnhanced, deltaOrient);
                 } else {
                   finalEnhanced = await processAndEnhanceScan(dataUrl, {
-                    quad: resolvedQuad,
+                    quad: activeQuad,
                     boundingBox: nextBox,
                     uprightRotation: totalOrient,
                     disableAutoTurn: true,
                     colorMode: colorModeRef.current,
+                    filterMode: initialFilter,
                     scanType: 'document',
                     contrast: DEFAULT_DOC_CONTRAST,
                     brightness: DEFAULT_DOC_BRIGHTNESS,
@@ -752,7 +874,7 @@ export function DocumentStudio({
               updatePageById(pageId, (curr) => {
                 const canUpdateImage =
                   needsReprocess &&
-                  curr.quad === resolvedQuad &&
+                  curr.quad === activeQuad &&
                   curr.uprightRotation === initialOrient &&
                   reprocessSeqRef.current[pageId] === seq;
                 return {

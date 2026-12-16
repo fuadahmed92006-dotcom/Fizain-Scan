@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowLeft, Camera, Crop, Maximize2, Minimize2, RefreshCw, Upload } from 'lucide-react';
-import type { PassportBgColor, WorkspaceMode } from '../types';
+import type { LiveVisionResponse, PassportBgColor, WorkspaceMode } from '../types';
 import {
   detectQuadFromImageUrl,
   fileToDataUrl,
@@ -15,6 +15,7 @@ import {
   detectDocumentQuadDetailed,
   evaluatePerspectiveQuad,
   orderQuadPoints,
+  quadArea,
   type QuadPoints,
 } from '../lib/perspectiveScanner';
 
@@ -22,6 +23,8 @@ export interface LiveCaptureMeta {
   liveText?: string;
   detectedName?: string;
   objectType?: string;
+  hasColoredEdgeDesign?: boolean;
+  corners?: QuadPoints | null;
   orientationDegrees?: 0 | 90 | 180 | 270;
   orientationAt?: number;
   preferredQuarterTurn?: 90 | 270;
@@ -84,11 +87,37 @@ function maxCornerMove(a: QuadPoints, b: QuadPoints): number {
   return m;
 }
 
+function parseAiVisionQuad(
+  corners: Array<{ x: number; y: number }> | null | undefined
+): QuadPoints | null {
+  if (!Array.isArray(corners) || corners.length !== 4) return null;
+  const normalized = corners.map((pt) => ({
+    x: Math.max(0.005, Math.min(0.995, Number(pt?.x ?? 0) / 1000)),
+    y: Math.max(0.005, Math.min(0.995, Number(pt?.y ?? 0) / 1000)),
+  }));
+  const ordered = orderQuadPoints(normalized);
+  let sign = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = ordered[i];
+    const b = ordered[(i + 1) % 4];
+    const c = ordered[(i + 2) % 4];
+    const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+    if (Math.abs(cross) < 1e-6) return null;
+    const s = cross > 0 ? 1 : -1;
+    if (sign === 0) sign = s;
+    else if (sign !== s) return null;
+  }
+  const area = quadArea(ordered);
+  if (area < 0.05 || area > 0.98) return null;
+  return ordered;
+}
+
 export function CameraScanner({
   mode,
   label,
   onCapture,
   onCancel,
+  getAuthToken,
   disabled,
 }: CameraScannerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -116,6 +145,17 @@ export function CameraScanner({
   const photoSettingsRef = useRef<{ imageWidth?: number; imageHeight?: number } | undefined | null>(null);
   const capturedLockRef = useRef(false);
   const liveMetaRef = useRef<LiveCaptureMeta>({});
+  const aiLiveGuideRef = useRef<{
+    isDocument: boolean;
+    hasColoredEdgeDesign: boolean;
+    hasPlasticSleeve: boolean;
+    orientationDegrees: 0 | 90 | 180 | 270;
+    objectType: string;
+    guidance: string;
+    aiQuad: QuadPoints | null;
+    ts: number;
+  } | null>(null);
+  const aiVisionInFlightRef = useRef(false);
   const preferredQuarterTurnRef = useRef<90 | 270 | null>(null);
 
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
@@ -303,6 +343,8 @@ export function CameraScanner({
       targetQuadRef.current = null;
       prevProbeLumaRef.current = null;
       liveMetaRef.current = {};
+      aiLiveGuideRef.current = null;
+      aiVisionInFlightRef.current = false;
       manualModeRef.current = false;
       setManualMode(false);
       setDraggingCornerIdx(null);
@@ -717,9 +759,21 @@ export function CameraScanner({
         }
 
         const scanTypeMode = mode === 'nid' ? 'nid' : 'document';
+        const recentAi =
+          aiLiveGuideRef.current && Date.now() - aiLiveGuideRef.current.ts < 3500
+            ? aiLiveGuideRef.current
+            : null;
+        const preserveColoredBorders = Boolean(
+          recentAi?.hasColoredEdgeDesign || liveMetaRef.current.hasColoredEdgeDesign
+        );
         if (sensorQuad && !openManualEditor && !skipSnapRefine) {
           // Re-snap live corners pixel-accurately onto the frozen high-res photo's inner paper/card edge
-          sensorQuad = await refineQuadOnImageUrl(capturedUrl, sensorQuad, scanTypeMode);
+          sensorQuad = await refineQuadOnImageUrl(
+            capturedUrl,
+            sensorQuad,
+            scanTypeMode,
+            preserveColoredBorders
+          );
         }
 
         const rawMeta = liveMetaRef.current;
@@ -727,6 +781,14 @@ export function CameraScanner({
           liveText: rawMeta.liveText,
           detectedName: rawMeta.detectedName,
           objectType: rawMeta.objectType,
+          hasColoredEdgeDesign: preserveColoredBorders,
+          corners: rawMeta.corners ?? null,
+          ...(rawMeta.orientationDegrees !== undefined
+            ? {
+                orientationDegrees: rawMeta.orientationDegrees,
+                orientationAt: rawMeta.orientationAt,
+              }
+            : {}),
           ...(preferredQuarterTurnRef.current
             ? { preferredQuarterTurn: preferredQuarterTurnRef.current }
             : {}),
@@ -915,7 +977,35 @@ export function CameraScanner({
         } catch (err) {
           console.error('[CameraScanner] Local CV quad detection error:', err);
         }
-        const detected = localResult?.quad ?? null;
+
+        const aiGuide =
+          aiLiveGuideRef.current && now - aiLiveGuideRef.current.ts <= 2400
+            ? aiLiveGuideRef.current
+            : null;
+
+        let detected = localResult?.quad ?? null;
+        let fusedScore = localResult?.score ?? 0;
+
+        // Suppress false desk glare / table edge locks when Gemini + Cloud Vision sees no paper document
+        if (aiGuide && !aiGuide.isDocument && scanMode === 'document' && fusedScore < 88) {
+          detected = null;
+        } else if (aiGuide && aiGuide.isDocument && aiGuide.aiQuad) {
+          if (!detected) {
+            detected = aiGuide.aiQuad;
+            fusedScore = Math.max(fusedScore, 74);
+          } else {
+            const localArea = quadArea(detected);
+            const aiArea = quadArea(aiGuide.aiQuad);
+            const cornerDrift = maxCornerMove(detected, aiGuide.aiQuad);
+            if (
+              (aiGuide.hasColoredEdgeDesign && aiArea > localArea * 1.08 && aiArea <= 0.96) ||
+              (cornerDrift > 0.085 && aiArea >= 0.14 && aiArea <= 0.96 && fusedScore < 76)
+            ) {
+              detected = aiGuide.aiQuad;
+              fusedScore = Math.max(fusedScore, 74);
+            }
+          }
+        }
 
         if (detected) {
           lowLightWarnedRef.current = false;
@@ -1040,7 +1130,7 @@ export function CameraScanner({
           }
 
           const holdMs = steadySinceRef.current ? now - steadySinceRef.current : 0;
-          const localScore = localResult?.score ?? 0;
+          const localScore = fusedScore;
           const hasBlackBorder = Boolean(localResult?.hasBlackBorder);
           let readyToSnap = false;
           if (scanMode === 'nid') {
@@ -1087,8 +1177,17 @@ export function CameraScanner({
               setSubtitleText('Low light — improve lighting or tap Manual');
             } else {
               lowLightWarnedRef.current = false;
+              const aiNoDoc =
+                aiGuide && !aiGuide.isDocument && aiGuide.guidance
+                  ? aiGuide.guidance
+                  : aiGuide && !aiGuide.isDocument
+                    ? scanMode === 'nid'
+                      ? 'Point camera at ID card...'
+                      : 'Point camera at paper...'
+                    : null;
               setSubtitleText(
-                scanMode === 'nid' ? 'Searching for ID card...' : 'Searching for document...'
+                aiNoDoc ||
+                  (scanMode === 'nid' ? 'Searching for ID card...' : 'Searching for document...')
               );
             }
           }
@@ -1107,6 +1206,108 @@ export function CameraScanner({
       sharpCanvas.height = 0;
     };
   }, [autoCapture, cameraActive, captureHighResPhoto, disabled, getVisibleSourceRegion, mode]);
+
+  // 3) Throttled Gemini + Cloud Vision human-eye verification (~1.05s) fused with local CV
+  useEffect(() => {
+    if (!cameraActive || disabled || !getAuthToken || (mode !== 'document' && mode !== 'nid')) {
+      return;
+    }
+
+    let cancelled = false;
+    const visionCanvas = document.createElement('canvas');
+    const visionCtx = visionCanvas.getContext('2d');
+    if (!visionCtx) return;
+
+    const runVisionCheck = async () => {
+      if (
+        cancelled ||
+        aiVisionInFlightRef.current ||
+        capturedLockRef.current ||
+        manualModeRef.current
+      ) {
+        return;
+      }
+      const video = videoRef.current;
+      if (!video || !video.videoWidth || !video.videoHeight) return;
+
+      aiVisionInFlightRef.current = true;
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 4500);
+      try {
+        const token = await getAuthToken();
+        if (!token || cancelled) return;
+
+        const { sx, sy, sw, sh, cw, ch } = getVisibleSourceRegion(video.videoWidth, video.videoHeight);
+        const maxDim = 480;
+        const vw = cw >= ch ? maxDim : Math.max(180, Math.round((cw / ch) * maxDim));
+        const vh = ch >= cw ? maxDim : Math.max(180, Math.round((ch / cw) * maxDim));
+        if (visionCanvas.width !== vw || visionCanvas.height !== vh) {
+          visionCanvas.width = vw;
+          visionCanvas.height = vh;
+        }
+        visionCtx.drawImage(video, sx, sy, sw, sh, 0, 0, vw, vh);
+        const imageBase64 = visionCanvas.toDataURL('image/jpeg', 0.72);
+
+        const res = await fetch('/api/scan/live-vision', {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ imageBase64, mimeType: 'image/jpeg', mode }),
+        });
+
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as LiveVisionResponse;
+        if (cancelled) return;
+
+        const aiQuad = data.isDocument ? parseAiVisionQuad(data.corners) : null;
+        const orient: 0 | 90 | 180 | 270 =
+          data.orientationDegrees === 90 ||
+          data.orientationDegrees === 180 ||
+          data.orientationDegrees === 270
+            ? data.orientationDegrees
+            : 0;
+
+        aiLiveGuideRef.current = {
+          isDocument: Boolean(data.isDocument),
+          hasColoredEdgeDesign: Boolean(data.hasColoredEdgeDesign),
+          hasPlasticSleeve: Boolean(data.hasPlasticSleeve),
+          orientationDegrees: orient,
+          objectType: data.objectType || '',
+          guidance: data.guidance || '',
+          aiQuad,
+          ts: Date.now(),
+        };
+
+        liveMetaRef.current = {
+          ...liveMetaRef.current,
+          objectType: data.objectType || liveMetaRef.current.objectType,
+          hasColoredEdgeDesign: Boolean(data.hasColoredEdgeDesign),
+          corners: aiQuad,
+          orientationDegrees: orient,
+          orientationAt: Date.now(),
+        };
+      } catch {
+        // Silent background fallback: local CV keeps running at zero lag
+      } finally {
+        window.clearTimeout(timeoutId);
+        aiVisionInFlightRef.current = false;
+      }
+    };
+
+    const initialTimer = window.setTimeout(() => void runVisionCheck(), 260);
+    const intervalTimer = window.setInterval(() => void runVisionCheck(), 1050);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalTimer);
+      visionCanvas.width = 0;
+      visionCanvas.height = 0;
+    };
+  }, [cameraActive, disabled, getAuthToken, getVisibleSourceRegion, mode]);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];

@@ -462,97 +462,109 @@ async function startServer() {
 
     try {
       const ai = getGeminiClient();
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
+      const [vision, interaction] = await Promise.all([
+        mode === 'document' || mode === 'nid'
+          ? analyzeWithCloudVision(
+              validated.imageBase64,
+              ['OBJECT_LOCALIZATION', 'DOCUMENT_TEXT_DETECTION'],
+              resolveCloudVisionApiKey(),
+              950
+            )
+          : Promise.resolve(null),
+        ai.interactions.create({
+          model: 'gemini-4-hydrogen',
+          system_instruction:
+            'You are a human-like document scanner eye. Recognize any real physical paper document (CV, letter, invoice, form, receipt, certificate, book page, handwritten sheet) or ID card against desks/tables/hands. Return ONLY the 4 outer physical corners of the full paper sheet or opaque card — always keep colorful header banners, corner designs, and printed borders intact inside the corners, never shrinking onto inner paragraphs.',
+          input: [
             {
-              inlineData: {
-                mimeType: validated.mimeType,
-                data: validated.imageBase64,
-              },
+              type: 'image',
+              mime_type: validated.mimeType,
+              data: validated.imageBase64,
             },
             {
+              type: 'text',
               text:
-                `Detect the exact 4 outer physical boundary corners of the target in this live camera frame (mode: ${
+                `Inspect this camera frame with human vision (mode: ${
                   mode === 'nid'
                     ? 'NID / National ID Card'
                     : mode === 'passport'
                       ? 'Passport Portrait'
                       : 'Physical Paper Sheet / Document'
-                }).\n\n` +
+                }) and locate the exact 4 outer physical corners.\n\n` +
                 (mode === 'nid'
                   ? 'RULES:\n' +
                     '- isDocument=true ONLY if an official opaque ID/NID/smart/voter/driver/resident card is visible. Reject loose A4 paper, desks, keyboards, hands, or empty sleeves.\n' +
-                    '- hasPlasticSleeve=true if the card is inside a clear, cloudy, or colored lamination plastic pouch or sleeve with an overhanging rim.\n' +
-                    '- corners: Return the 4 outer corners [TL, TR, BR, BL] (0..1000) of the INNER OPAQUE WHITE ID CARD itself — follow its crisp thin printed black rectangular border and include the narrow white paper margin just outside that black border (never cut off the black border). Strictly exclude any protruding clear/colored lamination plastic rim, green/colored desk mat, table, keyboard, or fingers.\n'
+                    '- hasPlasticSleeve=true if an overhanging clear/cloudy/colored lamination pouch surrounds the card.\n' +
+                    '- hasColoredEdgeDesign=true if colored seals, flags, or colored borders sit near the card perimeter.\n' +
+                    '- corners: Return the 4 outer corners [TL, TR, BR, BL] (0..1000) of the INNER OPAQUE WHITE ID CARD following its thin printed black rectangular border + narrow white margin. Exclude protruding plastic sleeves, green/colored mats, tables, or fingers.\n'
                   : mode === 'passport'
                     ? 'RULES:\n' +
-                      '- isDocument=true ONLY if a clear human head-and-shoulders portrait with unobstructed face/eyes is visible. Reject empty walls, paper documents without a person, or extreme blur.\n' +
-                      '- hasPlasticSleeve=false.\n' +
-                      '- corners: Return [].\n'
+                      '- isDocument=true ONLY if a clear human head-and-shoulders portrait with unobstructed face/eyes is visible.\n' +
+                      '- hasPlasticSleeve=false; hasColoredEdgeDesign=false; corners=[].\n'
                     : 'RULES:\n' +
-                      '- isDocument=true ONLY if a real physical paper sheet/document/page/receipt/certificate/book page is present. Strictly return isDocument=false and corners=[] for empty desks, white/blank walls, keyboards, hands alone, floors, or screens/monitors.\n' +
-                      '- CLOSE RANGE & WHITE BACKGROUNDS: Even if the paper is held at close range filling 80-97% of the frame near the borders, OR sits on a white/light table, identify the physical paper sheet by its faint straight seams, thin cast shadows, tint/texture boundary, and printed text layout enclosing the full sheet.\n' +
-                      '- corners: Return the 4 OUTER PHYSICAL PAPER EDGES [TL, TR, BR, BL] (0..1000) of the entire sheet — INCLUDE ALL white margins, blank edges, headers, logos, embedded photos, charts, borders, and colored designs. Exclude the surrounding desk, table, keyboard, floor, hands outside the sheet, and cast shadows.\n' +
-                      '- CRITICAL: NEVER shrink corners inward onto a paragraph, text block, heading, table, barcode, or embedded image inside the page. Use printed text layout as a centering guide to trace outward to the full rectangular sheet edges. Return [] whenever isDocument=false.\n' +
-                      '- hasPlasticSleeve=true only if the sheet is visibly inside a protruding clear/colored plastic sleeve.\n') +
-                (mode === 'nid'
-                  ? '- orientationDegrees: Exact clockwise rotation (0, 90, 180, or 270) needed to read the NID upright. Check portrait head/emblem at TOP for front side, thick striped PDF417 barcode at BOTTOM for back side, and Bengali matra (মাত্রা) horizontal bars on TOP of characters.\n'
-                  : '- orientationDegrees: Exact clockwise rotation (0, 90, 180, or 270) needed to read upright.\n') +
-                '- angleOk: true when camera angle is reasonably flat above the subject (mild tilt is fine).\n' +
-                '- placementOk: true when all 4 corners fit cleanly inside the frame.\n' +
-                '- objectType: Short 1-3 word label (e.g. "Paper document", "ID card", "Desk").\n' +
-                '- guidance: Concise 2-4 word hint (e.g. "Hold steady", "Move slightly back", "Fit all 4 corners", "Point at document").',
+                      '- isDocument=true ONLY if a physical paper sheet/document/letter/CV/receipt/certificate/printed or written page is visible. Return isDocument=false and corners=[] for empty wooden desks, shiny table glare spots without paper, blank walls, keyboards, hands alone, or screens.\n' +
+                      '- COLORFUL BORDERS & HEADERS: Many CVs, letters, certificates, and forms have dark/navy/blue/colorful headers, corner ribbons, or decorative borders printed near or flush with the paper edge. Treat ALL colored headers, corner designs, logos, and edge borders ON the paper as part of the physical paper sheet — NEVER slice them off or mistake them for background!\n' +
+                      '- CLOSE RANGE & LIGHT TABLES: Even if the paper fills 80-97% of the frame OR rests on a light surface, trace the outer physical paper seams, thin cast shadows, and paper-vs-desk contrast.\n' +
+                      '- corners: 4 outer physical corners [TL, TR, BR, BL] (0..1000) of the ENTIRE sheet — INCLUDE all white margins, colorful top/side headers, edge artwork, and borders. Strictly EXCLUDE the surrounding desk/table/fingers.\n' +
+                      '- hasPlasticSleeve=true only if an overhanging clear/colored plastic sleeve extends outside the paper.\n' +
+                      '- hasColoredEdgeDesign=true if colored banners, corner graphics, or dark/colored printed borders sit near any outer edge of the paper.\n') +
+                '- orientationDegrees: Exact clockwise rotation (0, 90, 180, or 270) needed to read upright.\n' +
+                '- angleOk: true when camera angle is reasonably flat above the subject.\n' +
+                '- placementOk: true when all 4 physical corners fit cleanly inside the frame.\n' +
+                '- objectType: Short 1-3 word label (e.g. "CV document", "Printed letter", "Empty desk").\n' +
+                '- guidance: Short 2-4 word hint (e.g. "Hold steady", "Fit all 4 corners", "Point at document").',
             },
           ],
-        },
-        config: {
-          systemInstruction:
-            'You are a fast, precise document corner detector like a mobile document scanner. Identify physical paper sheets and opaque ID cards (even on white or light tables via faint shadows, straight seams, tint shifts, and enclosed text layout), and return ONLY the 4 outer physical corners of the full paper sheet or opaque ID card — never text blocks or inner content boxes.',
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              objectType: { type: Type.STRING, description: 'Short 1-3 word label of the primary subject' },
-              isDocument: { type: Type.BOOLEAN, description: 'True only if a valid target for the active scan mode is visible' },
-              hasPlasticSleeve: { type: Type.BOOLEAN, description: 'True if an overhanging lamination plastic pouch or sleeve surrounds the card/sheet' },
-              orientationDegrees: { type: Type.INTEGER, description: 'Clockwise rotation (0, 90, 180, or 270) needed to read upright' },
-              angleOk: { type: Type.BOOLEAN, description: 'True when camera angle is reasonably flat above the subject' },
-              placementOk: { type: Type.BOOLEAN, description: 'True when all 4 outer physical corners fit inside the frame' },
-              guidance: { type: Type.STRING, description: 'Short 2-4 word camera hint' },
-              corners: {
-                type: Type.ARRAY,
-                description: '4 outer physical corners [TL, TR, BR, BL] normalized 0-1000 of the full sheet or opaque card, or [] if none',
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    x: { type: Type.INTEGER },
-                    y: { type: Type.INTEGER },
+          generation_config: { thinking_level: 'low' },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                objectType: { type: 'string', description: 'Short 1-3 word label of subject' },
+                isDocument: { type: 'boolean', description: 'True only if a valid target is visible' },
+                hasPlasticSleeve: { type: 'boolean', description: 'True if overhanging plastic pouch surrounds target' },
+                hasColoredEdgeDesign: { type: 'boolean', description: 'True if colored headers, banners, or borders touch/near outer paper edges' },
+                orientationDegrees: { type: 'integer', description: 'Clockwise rotation (0, 90, 180, or 270) needed to read upright' },
+                angleOk: { type: 'boolean', description: 'True when camera angle is flat enough' },
+                placementOk: { type: 'boolean', description: 'True when all 4 corners fit inside frame' },
+                guidance: { type: 'string', description: 'Short 2-4 word hint' },
+                corners: {
+                  type: 'array',
+                  description: '4 outer corners [TL, TR, BR, BL] in 0..1000 coordinates, or [] if none',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      x: { type: 'integer' },
+                      y: { type: 'integer' },
+                    },
+                    required: ['x', 'y'],
                   },
-                  required: ['x', 'y'],
                 },
               },
+              required: [
+                'objectType',
+                'isDocument',
+                'hasPlasticSleeve',
+                'hasColoredEdgeDesign',
+                'orientationDegrees',
+                'angleOk',
+                'placementOk',
+                'guidance',
+                'corners',
+              ],
             },
-            required: [
-              'objectType',
-              'isDocument',
-              'hasPlasticSleeve',
-              'orientationDegrees',
-              'angleOk',
-              'placementOk',
-              'guidance',
-              'corners',
-            ],
           },
-        },
-      });
+        }),
+      ]);
 
-      const parsed = parseGeminiJson(response.text) as {
+      const parsed = parseGeminiJson(interaction.output_text) as {
         objectType?: string;
         isDocument?: boolean;
         hasPlasticSleeve?: boolean;
+        hasColoredEdgeDesign?: boolean;
         orientationDegrees?: number;
         angleOk?: boolean;
         placementOk?: boolean;
@@ -564,23 +576,33 @@ async function startServer() {
       let corners: Array<{ x: number; y: number }> | null = null;
       if (isDocument && Array.isArray(parsed.corners) && parsed.corners.length === 4) {
         corners = parsed.corners.map((pt) => ({
-          x: Math.max(8, Math.min(992, Number(pt?.x ?? 500))),
-          y: Math.max(8, Math.min(992, Number(pt?.y ?? 500))),
+          x: Math.max(4, Math.min(996, Number(pt?.x ?? 500))),
+          y: Math.max(4, Math.min(996, Number(pt?.y ?? 500))),
         }));
       }
 
       const rawOrient = Number(parsed.orientationDegrees ?? 0);
-      const orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+      let orientationDegrees = ([0, 90, 180, 270].includes(rawOrient) ? rawOrient : 0) as 0 | 90 | 180 | 270;
+      if (
+        orientationDegrees === 0 &&
+        vision?.textOrientationDegrees !== null &&
+        vision?.textOrientationDegrees !== undefined &&
+        vision.textOrientationConfidence >= 0.88
+      ) {
+        orientationDegrees = vision.textOrientationDegrees;
+      }
 
       res.json({
         objectType: typeof parsed.objectType === 'string' && parsed.objectType ? parsed.objectType.slice(0, 60) : 'Scanning',
         isDocument,
         hasPlasticSleeve: Boolean(parsed.hasPlasticSleeve),
+        hasColoredEdgeDesign: Boolean(parsed.hasColoredEdgeDesign),
         orientationDegrees,
         angleOk: parsed.angleOk !== undefined ? Boolean(parsed.angleOk) : isDocument,
         placementOk: parsed.placementOk !== undefined ? Boolean(parsed.placementOk) : isDocument,
         guidance: typeof parsed.guidance === 'string' ? parsed.guidance.trim().slice(0, 80) : '',
         corners,
+        visionConnected: Boolean(vision?.used),
       });
     } catch (err) {
       const formatted = formatGeminiError(err);

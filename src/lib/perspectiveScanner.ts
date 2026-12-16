@@ -2872,7 +2872,8 @@ export function snapQuadToDocumentEdges(
   w: number,
   h: number,
   seedQuad: QuadPoints,
-  mode: 'nid' | 'document' = 'document'
+  mode: 'nid' | 'document' = 'document',
+  preserveColoredBorders = false
 ): QuadPoints {
   const n = w * h;
   const sR = new Uint8Array(n);
@@ -2931,7 +2932,18 @@ export function snapQuadToDocumentEdges(
       ? expandQuadAcrossPrintedBands(seedQuad, gradVec, sR, sG, sB, sLum, chromaArr, w, h)
       : seedQuad;
   const snapped = snapQuadToPeakEdges(expandedSeed, gradVec, w, h, mode === 'nid' ? 3 : 4);
-  const rawTrimmed = trimLaminationPlasticRim(snapped, gradVec, sR, sG, sB, sLum, w, h, mode);
+  const rawTrimmed = trimLaminationPlasticRim(
+    snapped,
+    gradVec,
+    sR,
+    sG,
+    sB,
+    sLum,
+    w,
+    h,
+    mode,
+    preserveColoredBorders
+  );
   const trimmed =
     mode === 'nid'
       ? tightenNidQuadAroundBlackBorder(rawTrimmed, rgba, lumRaw, w, h)
@@ -2960,7 +2972,8 @@ function trimLaminationPlasticRim(
   sLum: Uint8Array,
   w: number,
   h: number,
-  mode: 'nid' | 'document'
+  mode: 'nid' | 'document',
+  preserveColoredBorders = false
 ): QuadPoints {
   const clampPt = (pt: Point2D): Point2D => ({
     x: Math.max(0.008, Math.min(0.992, pt.x)),
@@ -3186,20 +3199,30 @@ function trimLaminationPlasticRim(
         })();
       const isPrintedBannerAt2 =
         mode === 'document' &&
-        hasDeskSamples &&
-        (deskDiff2 >= 15 || Math.abs(lum2 - baseDeskL) >= 12 || (gradVec[idx2] >= 12 && (lum2 < paperLum - 32 || sat2 >= 20))) &&
-        ((sat2 >= 20 && deskChroma2 >= 10) || lum2 < Math.min(baseDeskL - 6, paperLum - 28));
+        (preserveColoredBorders
+          ? sat2 >= 16 || lum2 < paperLum - 26
+          : hasDeskSamples &&
+            (deskDiff2 >= 15 || Math.abs(lum2 - baseDeskL) >= 12 || (gradVec[idx2] >= 12 && (lum2 < paperLum - 32 || sat2 >= 20))) &&
+            ((sat2 >= 18 && deskChroma2 >= 10) || lum2 < Math.min(baseDeskL - 6, paperLum - 28)));
       const isShadedWhitePaperAt2 =
         mode === 'document' && pChroma2 <= 18 && lum2 >= Math.max(82, baseDeskL + 14);
+      const docMatchesDeskRim = hasDeskSamples
+        ? deskDiff2 <= 22 && Math.abs(lum2 - baseDeskL) <= 22 && (pRgb2 >= 28 || pChroma2 >= 14)
+        : !preserveColoredBorders && sat2 < 24 && pChroma2 >= 18;
       const startsOnPlasticOrDesk =
         mode === 'document'
           ? (!isAgedVignetteRim &&
               !isPrintedBorderAt2 &&
               !isPrintedBannerAt2 &&
               !isShadedWhitePaperAt2 &&
-              ((pChroma2 >= 18 && (deskDiff2 <= 28 || deskChroma2 <= 18 || !hasDeskSamples)) ||
-                (deskDiff2 <= 20 && Math.abs(lum2 - baseDeskL) <= 20 && (pRgb2 >= 30 || pChroma2 >= 14)))) ||
-            (!isPrintedBorderAt2 && !isPrintedBannerAt2 && !isShadedWhitePaperAt2 && glareHidesPlastic)
+              docMatchesDeskRim) ||
+            (!preserveColoredBorders &&
+              !isPrintedBorderAt2 &&
+              !isPrintedBannerAt2 &&
+              !isShadedWhitePaperAt2 &&
+              hasDeskSamples &&
+              deskDiff2 <= 28 &&
+              glareHidesPlastic)
           : !isBlackBorderAt2 &&
             (isFrostedNidPlastic(lum2, sat2, isGreenPlastic2, 2) ||
               glareHidesPlastic ||
@@ -3465,6 +3488,7 @@ function trimLaminationPlasticRim(
         (mode !== 'nid' || medDeskDiff <= medPaperDiff + 2);
 
       const isTintedPlasticToWhiteCard =
+        (mode === 'nid' || (midLooksLikeDesk && medDeskDiff <= 24)) &&
         midSat >= 22 &&
         insideSat <= 32 &&
         (mode === 'nid' || midSat - insideSat >= 8) &&

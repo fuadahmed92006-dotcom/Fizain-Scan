@@ -736,7 +736,8 @@ export async function detectQuadFromImageUrl(
 export async function refineQuadOnImageUrl(
   sourceDataUrl: string,
   seedQuad: QuadPoints,
-  mode: ScanType = 'document'
+  mode: ScanType = 'document',
+  preserveColoredBorders = false
 ): Promise<QuadPoints> {
   const img = await loadImageElement(sourceDataUrl);
   const w = mode === 'nid' ? 512 : 440;
@@ -748,7 +749,14 @@ export async function refineQuadOnImageUrl(
   if (!ctx) return seedQuad;
   ctx.drawImage(img, 0, 0, w, h);
   const rgba = ctx.getImageData(0, 0, w, h).data;
-  return snapQuadToDocumentEdges(rgba, w, h, seedQuad, mode === 'nid' ? 'nid' : 'document');
+  return snapQuadToDocumentEdges(
+    rgba,
+    w,
+    h,
+    seedQuad,
+    mode === 'nid' ? 'nid' : 'document',
+    preserveColoredBorders
+  );
 }
 
 interface OutsideSideSamples {
@@ -1180,45 +1188,49 @@ function stripOuterPlasticRim(
     }
   }
 
-  // Protect true full-bleed dark or colored printed headers/banners that differ from BOTH paper and outside desk
-  if (scanType === 'document' && preIllum && outsideSides) {
+  // Protect printed dark or colored headers/banners near any side (even if inset by a few px or partial-width)
+  if (scanType === 'document' && preIllum) {
     const checkSideBanner = (e: 0 | 1 | 2 | 3) => {
-      if (distinctOutside[e].length < 2) return false;
-      const rim = sideRims[e];
-      const out = outsideSides[e];
-      const rimPaperC = chromaDist(rim.r, rim.g, rim.b, paperR, paperG, paperB);
-      const rimPaperRgb = rgbDist(rim.r, rim.g, rim.b, paperR, paperG, paperB);
-      if (rimPaperC < 24 && rimPaperRgb < 42) return false;
-      if (
-        rgbDist(rim.r, rim.g, rim.b, out.medR, out.medG, out.medB) < 28 &&
-        chromaDist(rim.r, rim.g, rim.b, out.medR, out.medG, out.medB) < 18
-      ) {
-        return false;
-      }
-      for (const probeD of [6, 12, Math.min(maxDepth, 20)]) {
-        let edgeDistinctCnt = 0;
-        let deepMatchCnt = 0;
+      const out = outsideSides ? outsideSides[e] : null;
+      const baseDepths = [0, 3, 7, 12];
+      for (const baseD of baseDepths) {
+        let bannerPts = 0;
+        let sustainedPts = 0;
         let total = 0;
-        for (let s = 0; s < 32; s++) {
-          const t = 0.08 + (0.84 * s) / 31;
-          const ex = e === 0 || e === 2 ? Math.round(t * (w - 1)) : e === 1 ? w - 1 : 0;
-          const ey = e === 1 || e === 3 ? Math.round(t * (h - 1)) : e === 2 ? h - 1 : 0;
-          const dx = e === 1 ? ex - probeD : e === 3 ? ex + probeD : ex;
-          const dy = e === 2 ? ey - probeD : e === 0 ? ey + probeD : ey;
-          const ep = (ey * w + ex) * 4;
-          const dp = (dy * w + dx) * 4;
-          if (
-            chromaDist(data[ep], data[ep + 1], data[ep + 2], paperR, paperG, paperB) >= 20 ||
-            rgbDist(data[ep], data[ep + 1], data[ep + 2], paperR, paperG, paperB) >= 36
-          ) {
-            edgeDistinctCnt++;
-          }
-          if (rgbDist(data[dp], data[dp + 1], data[dp + 2], rim.r, rim.g, rim.b) <= 34) {
-            deepMatchCnt++;
+        for (let s = 0; s < 36; s++) {
+          const t = 0.06 + (0.88 * s) / 35;
+          const bx = e === 0 || e === 2 ? Math.round(t * (w - 1)) : e === 1 ? Math.max(0, w - 1 - baseD) : Math.min(w - 1, baseD);
+          const by = e === 1 || e === 3 ? Math.round(t * (h - 1)) : e === 2 ? Math.max(0, h - 1 - baseD) : Math.min(h - 1, baseD);
+          const ep = (by * w + bx) * 4;
+          const r = data[ep];
+          const g = data[ep + 1];
+          const b = data[ep + 2];
+          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+          const sat = Math.max(r, g, b) - Math.min(r, g, b);
+          const isPaperLike =
+            chromaDist(r, g, b, paperR, paperG, paperB) < 16 &&
+            rgbDist(r, g, b, paperR, paperG, paperB) < 32;
+          const matchesOut =
+            out &&
+            distinctOutside[e].length > 0 &&
+            ((rgbDist(r, g, b, out.medR, out.medG, out.medB) <= 32 &&
+              chromaDist(r, g, b, out.medR, out.medG, out.medB) <= 22) ||
+              distinctOutside[e].some(
+                (o) => rgbDist(r, g, b, o[0], o[1], o[2]) <= 30 && chromaDist(r, g, b, o[0], o[1], o[2]) <= 20
+              ));
+          const isColoredOrDarkDesign = !isPaperLike && !matchesOut && (sat >= 20 || lum < Math.max(138, paperRefLum - 40));
+          if (isColoredOrDarkDesign) {
+            bannerPts++;
+            const dx = e === 1 ? Math.max(0, bx - 8) : e === 3 ? Math.min(w - 1, bx + 8) : bx;
+            const dy = e === 2 ? Math.max(0, by - 8) : e === 0 ? Math.min(h - 1, by + 8) : by;
+            const dp = (dy * w + dx) * 4;
+            if (rgbDist(data[dp], data[dp + 1], data[dp + 2], r, g, b) <= 38) {
+              sustainedPts++;
+            }
           }
           total++;
         }
-        if (total > 0 && edgeDistinctCnt / total >= 0.64 && deepMatchCnt / total >= 0.56) {
+        if (total > 0 && bannerPts / total >= 0.34 && sustainedPts / total >= 0.26) {
           return true;
         }
       }
@@ -1444,21 +1456,17 @@ function stripOuterPlasticRim(
     if (preIllum) {
       if (isOutMatch) return true;
       const hsvSat = maxC > 0 ? sat / maxC : 0;
-      if (fromEdgeSeed && (pChroma >= 20 || hsvSat >= 0.28)) return true;
-      // Never erase dark or colored printed headers/designs that do not match outside desk samples
-      const isDarkOrColoredDesign = lum < Math.max(138, paperRefLum - 38) || sat > 20;
+      // Protect printed colored headers, logos, ribbons, and dark ink designs that do NOT match exterior desk samples
+      const isDarkOrColoredDesign =
+        lum < Math.max(138, paperRefLum - 38) || sat >= 20 || hsvSat >= 0.22;
       if (isDarkOrColoredDesign) {
-        if (!hasOutSamples && edgeDist <= 2 && lum < paperRefLum - 22) return true;
-        return (
-          parentDist <= 22 &&
-          (pChroma >= 24 || hsvSat >= 0.30) &&
-          (distFromRim <= 32 || matchesOutsideBg(pr, pg, pb, x, y))
-        );
+        if (!hasOutSamples && edgeDist <= 1 && lum < paperRefLum - 26 && sat < 24) return true;
+        return false;
       }
       if (edgeDist <= 2 && (lum < paperRefLum - 18 || pChroma >= 16)) return true;
       if (fromEdgeSeed && (lum < paperRefLum - 28 || pChroma >= 20)) return true;
       if (
-        (lum < paperRefLum - 30 || pChroma >= 20 || hsvSat >= 0.26) &&
+        (lum < paperRefLum - 30 || pChroma >= 20) &&
         (parentDist <= 30 || (distFromRim <= 22 && lum >= 140))
       ) {
         return true;
@@ -1719,7 +1727,7 @@ function stripOuterPlasticRim(
           scanType === 'document'
             ? !protectedBannerSides[side] &&
               !isCleanPaperPixel(idx) &&
-              (matchesOutsideBg(r, g, b, x, y) || hsvSat >= 0.28 || (lum >= 140 && lum < 210 && sat <= 20))
+              (matchesOutsideBg(r, g, b, x, y) || (lum >= 140 && lum < 210 && sat <= 18))
             : sat > 24 && lum >= 115;
         if (shouldClean) {
           data[p] = 255;
@@ -2060,8 +2068,13 @@ function removeDocumentGlitchBlotches(
     const isOuterPageFrame =
       (boxW >= w * 0.45 && boxH >= h * 0.45) ||
       ((boxW >= w * 0.52 || boxH >= h * 0.52) && pxCount >= 180 && fillRatio < 0.22);
+    const isColoredOrDarkRimBanner =
+      touchesOuterRim &&
+      !isPaleOrFaintSmudge &&
+      (vividRatio >= 0.16 || (darkRatio >= 0.28 && minDim >= 6 && (boxW >= 24 || boxH >= 24)));
     const isDesign =
       isOuterPageFrame ||
+      isColoredOrDarkRimBanner ||
       (!touchesOuterRim &&
         !isPaleOrFaintSmudge &&
         (isLongThinRule ||
@@ -2253,11 +2266,14 @@ function removeDocumentGlitchBlotches(
     const touchesEdgeStrip = c.touchesOuterRim || c.touchesCleaned;
     if (touchesEdgeStrip) {
       const isNarrowEdgeSliver =
+        !c.isDesign &&
+        c.vividRatio < 0.16 &&
         Math.min(c.boxW, c.boxH) <= maxSliverThick &&
         c.pxCount <= n * 0.008 &&
         c.pxCount >= 8 &&
         (c.touchesOuterRim || c.darkRatio < 0.42);
       const isNeutralEdgeBlob =
+        !c.isDesign &&
         c.touchesOuterRim &&
         c.boxW < w * 0.16 &&
         c.boxH < h * 0.16 &&
