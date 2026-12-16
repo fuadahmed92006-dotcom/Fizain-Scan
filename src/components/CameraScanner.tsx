@@ -311,7 +311,7 @@ export function CameraScanner({
 
       try {
         const targetRatio = 9 / 16;
-        const stream = await navigator.mediaDevices.getUserMedia({
+        let stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: requestedFacing },
             width: { ideal: 1080 },
@@ -321,22 +321,67 @@ export function CameraScanner({
           audio: false,
         });
 
-        const videoTrack = stream.getVideoTracks()[0];
-        if (videoTrack && typeof videoTrack.getSettings === 'function' && typeof videoTrack.applyConstraints === 'function') {
-          const curSet = videoTrack.getSettings();
-          if (curSet.width && curSet.height) {
-            const curRatio = curSet.width / curSet.height;
-            if (Math.abs(curRatio - targetRatio) > 0.08) {
-              await videoTrack
-                .applyConstraints({
-                  aspectRatio: { ideal: targetRatio },
-                  width: { ideal: 1080 },
-                  height: { ideal: 1920 },
-                })
-                .catch(() => {});
+        let videoTrack = stream.getVideoTracks()[0];
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play();
+
+          const isPortraitViewport = window.innerHeight >= window.innerWidth;
+          const initialW = videoRef.current.videoWidth;
+          const initialH = videoRef.current.videoHeight;
+
+          // On some Android Chrome devices, passing portrait width<height + aspectRatio 9/16 causes
+          // the HAL to return a landscape 16:9 stream; release and retry sensor-native dimensions so Android rotates to 9:16 portrait.
+          if (isPortraitViewport && initialW > initialH && initialW > 0 && initialH > 0) {
+            const fallbackConstraints: MediaTrackConstraints[] = [
+              {
+                facingMode: { ideal: requestedFacing },
+                width: { ideal: 1920 },
+                height: { ideal: 1080 },
+              },
+              {
+                facingMode: { ideal: requestedFacing },
+                aspectRatio: { ideal: targetRatio },
+              },
+            ];
+            for (const candidate of fallbackConstraints) {
+              for (const t of stream.getTracks()) t.stop();
+              try {
+                const altStream = await navigator.mediaDevices.getUserMedia({
+                  video: candidate,
+                  audio: false,
+                });
+                stream = altStream;
+                videoTrack = altStream.getVideoTracks()[0];
+                videoRef.current.srcObject = altStream;
+                await videoRef.current.play();
+                if (videoRef.current.videoHeight > videoRef.current.videoWidth) {
+                  break;
+                }
+              } catch {
+                // Continue to next fallback or safe default
+              }
+            }
+            if (!stream.getVideoTracks().some((t) => t.readyState === 'live')) {
+              const safeStream = await navigator.mediaDevices.getUserMedia({
+                video: { facingMode: { ideal: requestedFacing } },
+                audio: false,
+              });
+              stream = safeStream;
+              videoTrack = safeStream.getVideoTracks()[0];
+              videoRef.current.srcObject = safeStream;
+              await videoRef.current.play();
             }
           }
+
+          if (videoRef.current.videoWidth && videoRef.current.videoHeight) {
+            setVideoDims({
+              w: videoRef.current.videoWidth,
+              h: videoRef.current.videoHeight,
+            });
+          }
         }
+
         if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
           try {
             const caps = videoTrack.getCapabilities() as MediaTrackCapabilities & {
@@ -411,16 +456,6 @@ export function CameraScanner({
             } catch {
               photoSettingsRef.current = undefined;
             }
-          }
-        }
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          await videoRef.current.play();
-          if (videoRef.current.videoWidth && videoRef.current.videoHeight) {
-            setVideoDims({
-              w: videoRef.current.videoWidth,
-              h: videoRef.current.videoHeight,
-            });
           }
         }
         setCameraActive(true);
