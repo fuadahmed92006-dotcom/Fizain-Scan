@@ -202,7 +202,9 @@ function buildRgbPaperBackgroundMap(
         if (!valid[i]) continue;
         const cw = rGrid[i] - bGrid[i];
         const cl = 0.299 * rGrid[i] + 0.587 * gGrid[i] + 0.114 * bGrid[i];
-        if (cw - baseWarm >= 10 || (cw >= 16 && cl < baseLum - 12)) warmPatchCount++;
+        if (cw - baseWarm >= 12 || (cw >= baseWarm + 6 && cw >= 28 && cl < baseLum - 16)) {
+          warmPatchCount++;
+        }
       }
     }
   }
@@ -212,7 +214,8 @@ function buildRgbPaperBackgroundMap(
     validCount >= 8 &&
     globalR >= globalG - 2 &&
     globalG >= globalB - 6 &&
-    (warmCast >= 14 || (warmCast >= 8 && warmPatchCount / validCount >= 0.12));
+    ((warmCast >= 38 && globalR - globalG >= 10 && globalG - globalB >= 14) ||
+      (warmCast >= 26 && warmPatchCount / validCount >= 0.18));
 
   // Luminance-guided dilation over valid paper cells so bold headings never pull background dark
   const dilR = new Float32Array(rGrid);
@@ -770,33 +773,46 @@ interface NidBorderBounds {
 }
 
 /**
- * Locates the exact continuous thin printed black rectangular border inside the outer band
- * of a perspective-warped NID card so edge cleanup never erases it and post-processing keeps it crisp.
+ * Locates the exact continuous thin printed rectangular border inside the outer band
+ * of a perspective-warped NID card or bordered document so edge cleanup never erases it
+ * while safely removing any plastic/desk rim strictly outside the border.
  */
 function detectNidInnerBlackBorder(
   data: Uint8ClampedArray,
   w: number,
   h: number,
-  paperRefLum = 225
+  paperRefLum = 225,
+  scanType: 'nid' | 'document' = 'nid',
+  outsideSides?: FourOutsideSides
 ): NidBorderBounds {
-  const maxY = Math.max(12, Math.round(h * 0.085));
-  const maxX = Math.max(14, Math.round(w * 0.085));
-  const darkCap = Math.min(188, Math.max(118, paperRefLum - 22));
+  const isDoc = scanType === 'document';
+  const maxY = Math.max(12, Math.round(h * (isDoc ? 0.065 : 0.085)));
+  const maxX = Math.max(14, Math.round(w * (isDoc ? 0.065 : 0.085)));
+  const darkCap = Math.min(isDoc ? 176 : 188, Math.max(118, paperRefLum - 22));
   const brightFloor = Math.max(122, paperRefLum - 46);
   const samples = 44;
 
   const pickMedian = (arr: number[]): number | null => {
-    if (arr.length < 18) return null;
+    if (arr.length < (isDoc ? 22 : 18)) return null;
     arr.sort((a, b) => a - b);
     const med = arr[arr.length >> 1];
     let inliers = 0;
     for (let i = 0; i < arr.length; i++) {
-      if (Math.abs(arr[i] - med) <= 5) inliers++;
+      if (Math.abs(arr[i] - med) <= (isDoc ? 4 : 5)) inliers++;
     }
-    return inliers >= 16 ? med : null;
+    return inliers >= (isDoc ? 20 : 16) ? med : null;
   };
 
   const scanSide = (side: 'top' | 'bottom' | 'left' | 'right'): number | null => {
+    const sideIdx = side === 'top' ? 0 : side === 'right' ? 1 : side === 'bottom' ? 2 : 3;
+    const outSample = outsideSides ? outsideSides[sideIdx] : undefined;
+    const outSideLum = outSample
+      ? 0.299 * outSample.medR + 0.587 * outSample.medG + 0.114 * outSample.medB
+      : -1;
+    const outSideSat = outSample
+      ? Math.max(outSample.medR, outSample.medG, outSample.medB) -
+        Math.min(outSample.medR, outSample.medG, outSample.medB)
+      : 0;
     const thinHits: number[] = [];
     const flushHits: number[] = [];
     const maxD = side === 'top' || side === 'bottom' ? maxY : maxX;
@@ -814,9 +830,10 @@ function detectNidInnerBlackBorder(
         const b = data[p + 2];
         const sat = Math.max(r, g, b) - Math.min(r, g, b);
         const green = g - Math.max(r, b);
-        if (sat > 52 || green >= 16) continue;
+        if (!isDoc && (sat > 52 || green >= 16)) continue;
         let lum = 0.299 * r + 0.587 * g + 0.114 * b;
         if (lum > darkCap) continue;
+        if (isDoc && sat > 62 && lum > 132) continue;
 
         // Track darkest center across a thin 1..7px border stroke
         let bestD = d;
@@ -835,7 +852,7 @@ function detectNidInnerBlackBorder(
             bestSat = Math.max(nr, ng, nb) - Math.min(nr, ng, nb);
           }
         }
-        if (bestSat > 46) continue;
+        if (!isDoc && bestSat > 46) continue;
 
         // Confirm neutral bright white paper sits shortly inward (3..28px)
         let brightIn = false;
@@ -871,7 +888,7 @@ function detectNidInnerBlackBorder(
             const ob = data[op + 2];
             const oLum = 0.299 * or + 0.587 * og + 0.114 * ob;
             const oSat = Math.max(or, og, ob) - Math.min(or, og, ob);
-            if (oLum - lum >= 16) {
+            if (oLum - lum >= 14) {
               brightOut = true;
               if (oLum >= Math.max(108, paperRefLum - 64) && oSat <= 56) {
                 brightOutNeutral = true;
@@ -894,7 +911,25 @@ function detectNidInnerBlackBorder(
           thinHits.push(coord);
           break;
         }
-        if (!recordedFlush && ((brightOut && bestD >= 2) || (bestD <= 2 && lum <= 118 && bestSat <= 24))) {
+        if (
+          !isDoc &&
+          !recordedFlush &&
+          ((brightOut && bestD >= 2) || (bestD <= 2 && lum <= 118 && bestSat <= 24))
+        ) {
+          flushHits.push(coord);
+          recordedFlush = true;
+        }
+        if (
+          isDoc &&
+          !recordedFlush &&
+          lum <= 118 &&
+          ((brightOut && bestD >= 2) ||
+            (bestD <= 6 &&
+              lum <= 58 &&
+              bestSat <= 20 &&
+              outSideLum >= 0 &&
+              (outSideLum - lum >= 10 || outSideSat >= 24)))
+        ) {
           flushHits.push(coord);
           recordedFlush = true;
         }
@@ -1129,7 +1164,7 @@ function stripOuterPlasticRim(
 
   // Preserve thin black printed borders separated from the outer frame (never protect flush dark desks!)
   const isPrintedBlackBorder = (idx: number, x: number, y: number, edgeDist: number): boolean => {
-    if (scanType === 'nid' && nidBorder) {
+    if (nidBorder) {
       if (
         (nidBorder.top !== null && y >= nidBorder.top - 5) &&
         (nidBorder.bottom !== null ? y <= nidBorder.bottom + 5 : true) &&
@@ -1147,7 +1182,7 @@ function stripOuterPlasticRim(
         return true;
       }
     }
-    if (edgeDist <= (scanType === 'nid' ? 1 : 4)) return false;
+    if (edgeDist <= (scanType === 'nid' ? 1 : 3)) return false;
     const p = idx * 4;
     const r = data[p];
     const g = data[p + 1];
@@ -1155,11 +1190,11 @@ function stripOuterPlasticRim(
     if (scanType === 'document' && matchesOutsideBg(r, g, b, x, y)) return false;
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
     const sat = Math.max(r, g, b) - Math.min(r, g, b);
-    if (lum >= (scanType === 'nid' ? 156 : 78) || sat > (scanType === 'nid' ? 48 : 24)) return false;
+    if (lum >= (scanType === 'nid' ? 156 : 136) || sat > (scanType === 'nid' ? 48 : 44)) return false;
 
     const dx = x < w * 0.5 ? 1 : -1;
     const dy = y < h * 0.5 ? 1 : -1;
-    const maxStep = scanType === 'nid' ? 30 : 8;
+    const maxStep = scanType === 'nid' ? 30 : 16;
     const inc = scanType === 'nid' ? 2 : 1;
     for (let step = inc; step <= maxStep; step += inc) {
       const nx = x + dx * step;
@@ -1256,9 +1291,19 @@ function stripOuterPlasticRim(
       return (edgeDist <= 2 && (lum < 232 || sat >= 18)) || (sat >= 22 && lum < 236);
     }
 
+    if (nidBorder) {
+      if (
+        (nidBorder.top !== null && side === 0 && y >= nidBorder.top - 3) ||
+        (nidBorder.right !== null && side === 1 && x <= nidBorder.right + 3) ||
+        (nidBorder.bottom !== null && side === 2 && y <= nidBorder.bottom + 3) ||
+        (nidBorder.left !== null && side === 3 && x >= nidBorder.left - 3)
+      ) {
+        return false;
+      }
+    }
     const isOutMatch = matchesOutsideBg(r, g, b, x, y);
     if (protectedBannerSides[side] && !isOutMatch && distFromRim <= 34) return false;
-    if (lum < 82 && sat <= 26 && isPrintedBlackBorder(idx, x, y, edgeDist)) return false;
+    if (lum < 138 && sat <= 46 && isPrintedBlackBorder(idx, x, y, edgeDist)) return false;
 
     const pChroma = preIllum ? chromaDist(r, g, b, paperR, paperG, paperB) : sat;
     const parentDist = rgbDist(r, g, b, pr, pg, pb);
@@ -1482,16 +1527,20 @@ function stripOuterPlasticRim(
     };
 
     if (!protectedBannerSides[0]) {
-      for (let y = 0; y < bandMaxY; y++) if (!sweepRow(y)) break;
+      const limT = nidBorder?.top !== null && nidBorder?.top !== undefined ? Math.min(bandMaxY, Math.max(0, nidBorder.top - 6)) : bandMaxY;
+      for (let y = 0; y < limT; y++) if (!sweepRow(y)) break;
     }
     if (!protectedBannerSides[2]) {
-      for (let y = h - 1; y >= h - bandMaxY; y--) if (!sweepRow(y)) break;
+      const limB = nidBorder?.bottom !== null && nidBorder?.bottom !== undefined ? Math.min(bandMaxY, Math.max(0, h - 1 - nidBorder.bottom - 6)) : bandMaxY;
+      for (let y = h - 1; y >= h - limB; y--) if (!sweepRow(y)) break;
     }
     if (!protectedBannerSides[3]) {
-      for (let x = 0; x < bandMaxX; x++) if (!sweepCol(x)) break;
+      const limL = nidBorder?.left !== null && nidBorder?.left !== undefined ? Math.min(bandMaxX, Math.max(0, nidBorder.left - 6)) : bandMaxX;
+      for (let x = 0; x < limL; x++) if (!sweepCol(x)) break;
     }
     if (!protectedBannerSides[1]) {
-      for (let x = w - 1; x >= w - bandMaxX; x--) if (!sweepCol(x)) break;
+      const limR = nidBorder?.right !== null && nidBorder?.right !== undefined ? Math.min(bandMaxX, Math.max(0, w - 1 - nidBorder.right - 6)) : bandMaxX;
+      for (let x = w - 1; x >= w - limR; x--) if (!sweepCol(x)) break;
     }
   }
 
@@ -1503,7 +1552,7 @@ function stripOuterPlasticRim(
         const idx = y * w + x;
         if (cleaned[idx]) continue;
         const side = getNearestSideIndex(x, y);
-        if (scanType === 'nid' && nidBorder) {
+        if (nidBorder) {
           if (
             (nidBorder.top !== null && side === 0 && y >= nidBorder.top - 4) ||
             (nidBorder.right !== null && side === 1 && x <= nidBorder.right + 4) ||
@@ -1563,7 +1612,14 @@ function cropFullyCleanedBorder(
       if (cleaned[row + x]) hit++;
       total++;
     }
-    return total > 0 && hit / total >= (nidBorder ? 0.92 : 0.88);
+    const hasBorder = Boolean(
+      nidBorder &&
+        (nidBorder.top !== null ||
+          nidBorder.right !== null ||
+          nidBorder.bottom !== null ||
+          nidBorder.left !== null)
+    );
+    return total > 0 && hit / total >= (hasBorder ? 0.92 : 0.88);
   };
   const colAllCleaned = (x: number) => {
     let hit = 0;
@@ -1572,7 +1628,14 @@ function cropFullyCleanedBorder(
       if (cleaned[y * w + x]) hit++;
       total++;
     }
-    return total > 0 && hit / total >= (nidBorder ? 0.92 : 0.88);
+    const hasBorder = Boolean(
+      nidBorder &&
+        (nidBorder.top !== null ||
+          nidBorder.right !== null ||
+          nidBorder.bottom !== null ||
+          nidBorder.left !== null)
+    );
+    return total > 0 && hit / total >= (hasBorder ? 0.92 : 0.88);
   };
 
   let top = 0;
@@ -1688,7 +1751,7 @@ function removeDocumentGlitchBlotches(
     isPaleOrFaintSmudge: boolean;
     isDesign: boolean;
     canSeedTextLine: boolean;
-    inTextLine: boolean;
+    lineAxis: number; // bitmask: 1 = horizontal line, 2 = vertical line
     onProtectedBanner: boolean;
   }
 
@@ -1698,7 +1761,7 @@ function removeDocumentGlitchBlotches(
   const gridH = Math.max(1, Math.ceil(h / cellSize));
   const gridBuckets: Array<number[] | undefined> = new Array(gridW * gridH);
 
-  const faintLumFloor = isAgedPaper ? 156 : 184;
+  const faintLumFloor = isAgedPaper ? 186 : 206;
 
   for (let start = 0; start < n; start++) {
     if (!fg[start] || visited[start]) continue;
@@ -1714,6 +1777,7 @@ function removeDocumentGlitchBlotches(
     let minY = h;
     let maxY = 0;
     let sumLum = 0;
+    let minLum = 255;
     let darkInkCount = 0;
     let deepCoreCount = 0;
     let rustCount = 0;
@@ -1750,6 +1814,7 @@ function removeDocumentGlitchBlotches(
       const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
       const sat = maxC - minC;
       sumLum += lum;
+      if (lum < minLum) minLum = lum;
       if (lum < 120) {
         darkInkCount++;
         if (lum < 95 && x > 0 && x < w - 1 && y > 0 && y < h - 1) {
@@ -1768,10 +1833,17 @@ function removeDocumentGlitchBlotches(
         }
       }
       const isRustPx =
-        r > g && g >= b - 4 && r - g <= 54 && sat >= 10 && sat <= 104 && lum >= 74 && lum < 238;
+        r > g &&
+        g >= b - 4 &&
+        r - g <= 64 &&
+        r - b >= 22 &&
+        sat >= 22 &&
+        sat <= 122 &&
+        lum >= 112 &&
+        lum < 238;
       if (isRustPx) {
         rustCount++;
-      } else if (sat >= (isAgedPaper ? 56 : 38) && lum < 228) {
+      } else if (sat >= (lum >= 205 ? 74 : isAgedPaper ? 56 : 38) && lum < 226) {
         vividColorCount++;
       }
 
@@ -1807,15 +1879,27 @@ function removeDocumentGlitchBlotches(
     const touchesOuterRim = minX <= 4 || minY <= 4 || maxX >= w - 5 || maxY >= h - 5;
     const isLongThinRule =
       (boxW > w * 0.06 && boxH <= 18) || (boxH > h * 0.06 && boxW <= 18);
+    const isPaleRustRing =
+      rustRatio >= 0.45 && darkRatio === 0 && vividRatio < 0.1 && meanLum >= 165 && maxDim <= 110 && fillRatio >= 0.04;
     const isPaleRust =
-      rustRatio >= 0.42 && darkRatio < 0.22 && vividRatio < 0.14 && meanLum >= 88;
+      isPaleRustRing ||
+      (rustRatio >= 0.55 && darkRatio < 0.14 && vividRatio < 0.14 && meanLum >= 122 && fillRatio >= 0.36);
+    const isUltraPaleGhost =
+      darkRatio === 0 &&
+      vividRatio < 0.08 &&
+      minLum >= (isAgedPaper ? 178 : 204) &&
+      meanLum >= (isAgedPaper ? 208 : 226) &&
+      maxDim <= 110 &&
+      pxCount <= 3000;
     const isFaintSmudge =
-      vividRatio < 0.14 &&
-      meanLum >= faintLumFloor &&
-      darkRatio < 0.05 &&
-      fillRatio >= 0.36 &&
-      pxCount >= 16 &&
-      pxCount <= 8000;
+      isUltraPaleGhost ||
+      (vividRatio < 0.14 &&
+        meanLum >= faintLumFloor &&
+        darkRatio < 0.04 &&
+        fillRatio >= 0.54 &&
+        aspect <= 2.8 &&
+        pxCount >= 20 &&
+        pxCount <= 8000);
     const isPaleOrFaintSmudge = isPaleRust || isFaintSmudge;
     const isHollowStampOrGraphic =
       !isPaleOrFaintSmudge && pxCount >= 160 && fillRatio < 0.5 && (boxW >= 28 || boxH >= 28);
@@ -1827,22 +1911,29 @@ function removeDocumentGlitchBlotches(
         isHollowStampOrGraphic ||
         ((boxW >= 96 || boxH >= 96) && (darkRatio >= 0.08 || vividRatio >= 0.14)));
 
-    // Only real glyph/word-like ink shapes (not tiny dust dots, pale smudges, or thick solid round splatters)
-    // may seed horizontal text-line membership so stray splatter satellite dots never protect a splatter.
-    const isTinyDustLike = maxDim <= (isAgedPaper ? 15 : 10) && (fillRatio >= 0.42 || meanLum >= 135);
+    // Only real glyph/word-like ink shapes (not tiny dust dots, pale rust, or thick solid round splatters)
+    // may seed text-line membership so stray splatter satellite dots never protect a splatter.
+    // Supports small 8pt letters, faint/pencil text, long joined Indic/Bengali words, and 90°-rotated text.
+    const isTinyDustLike =
+      maxDim <= 5 ||
+      (maxDim <= 7 && (fillRatio >= 0.56 || meanLum >= 175)) ||
+      (isAgedPaper && maxDim <= 9 && fillRatio >= 0.64 && meanLum >= 145 && aspect <= 1.7);
     const isHeavySolidDrop =
-      fillRatio >= 0.62 && deepCoreRatio >= 0.38 && aspect <= 2.1 && minDim >= 10 && maxDim <= 92;
+      fillRatio >= 0.66 && deepCoreRatio >= 0.42 && aspect <= 1.95 && minDim >= 10 && maxDim <= 92;
+    const maxHorizWord = Math.max(220, Math.round(w * 0.48));
+    const maxVertWord = Math.max(220, Math.round(h * 0.48));
+    const canSeedHoriz = boxH >= 7 && boxH <= 84 && boxW >= 3 && boxW <= maxHorizWord;
+    const canSeedVert = boxW >= 7 && boxW <= 84 && boxH >= 3 && boxH <= maxVertWord;
     const canSeedTextLine =
       !touchesOuterRim &&
+      !isLongThinRule &&
       !isPaleRust &&
+      !isFaintSmudge &&
       !isTinyDustLike &&
       !isHeavySolidDrop &&
-      boxH >= 9 &&
-      boxH <= 76 &&
-      boxW >= 4 &&
-      boxW <= 180 &&
-      pxCount >= 18 &&
-      (darkRatio >= 0.14 || vividRatio >= 0.24 || (meanLum < 210 && boxW >= 18 && boxH >= 14));
+      (canSeedHoriz || canSeedVert) &&
+      pxCount >= 10 &&
+      (darkRatio >= 0.1 || vividRatio >= 0.22 || meanLum < 226);
 
     const onProtectedBanner =
       (minY <= 8 && protectedBannerSides[0]) ||
@@ -1874,7 +1965,7 @@ function removeDocumentGlitchBlotches(
       isPaleOrFaintSmudge,
       isDesign,
       canSeedTextLine,
-      inTextLine: false,
+      lineAxis: 0,
       onProtectedBanner,
     });
 
@@ -1910,10 +2001,12 @@ function removeDocumentGlitchBlotches(
   const boxGap = (a0: number, a1: number, b0: number, b1: number) =>
     a1 < b0 ? b0 - a1 : b1 < a0 ? a0 - b1 : 0;
 
-  // Phase 1b: Identify horizontal text lines (chains of >= 2 aligned glyph/word-like components)
-  // so real words, low-contrast upscaled text, slashes, quotes, and em-dashes are never erased.
-  const lineReachX = Math.max(88, Math.round(w * 0.068));
+  // Phase 1b: Identify horizontal & vertical text lines (chains of >= 2 aligned glyph/word components)
+  // so small fine print, faint photocopies, joined words, slashes, quotes, and 90°-rotated text stay intact.
+  const lineReachX = Math.max(108, Math.round(w * 0.085));
+  const lineReachY = Math.max(108, Math.round(h * 0.065));
   const lineCellSpanX = Math.ceil(lineReachX / cellSize);
+  const lineCellSpanY = Math.ceil(lineReachY / cellSize);
   const seenStamp = new Int32Array(comps.length);
   let stamp = 0;
 
@@ -1924,13 +2017,15 @@ function removeDocumentGlitchBlotches(
     seenStamp[i] = stamp;
     const gx0 = Math.max(0, ((c.minX / cellSize) | 0) - lineCellSpanX);
     const gx1 = Math.min(gridW - 1, ((c.maxX / cellSize) | 0) + lineCellSpanX);
-    const gy0 = Math.max(0, ((c.minY / cellSize) | 0) - 1);
-    const gy1 = Math.min(gridH - 1, ((c.maxY / cellSize) | 0) + 1);
+    const gy0 = Math.max(0, ((c.minY / cellSize) | 0) - lineCellSpanY);
+    const gy1 = Math.min(gridH - 1, ((c.maxY / cellSize) | 0) + lineCellSpanY);
     const maxCyDiff = Math.max(8, c.boxH * 0.62);
-    let linePeers = 0;
-    for (let gy = gy0; gy <= gy1 && linePeers < 2; gy++) {
+    const maxCxDiff = Math.max(8, c.boxW * 0.62);
+    let hPeers = 0;
+    let vPeers = 0;
+    for (let gy = gy0; gy <= gy1 && (hPeers < 2 || vPeers < 2); gy++) {
       const gRow = gy * gridW;
-      for (let gx = gx0; gx <= gx1 && linePeers < 2; gx++) {
+      for (let gx = gx0; gx <= gx1 && (hPeers < 2 || vPeers < 2); gx++) {
         const bucket = gridBuckets[gRow + gx];
         if (!bucket) continue;
         for (let b = 0; b < bucket.length; b++) {
@@ -1938,23 +2033,43 @@ function removeDocumentGlitchBlotches(
           if (seenStamp[j] === stamp) continue;
           seenStamp[j] = stamp;
           const o = comps[j];
-          if (!o.canSeedTextLine && !(o.isDesign && o.boxH <= 76 && !o.isLongThinRule)) continue;
-          const dx = boxGap(c.minX, c.maxX, o.minX, o.maxX);
-          if (dx > lineReachX) continue;
-          const overlapY = Math.min(c.maxY, o.maxY) - Math.max(c.minY, o.minY);
-          const cyDiff = Math.abs(c.cy - o.cy);
-          const hRatio =
-            Math.max(c.boxH, o.boxH) / Math.max(1, Math.min(c.boxH, o.boxH));
-          if (hRatio <= 3.0 && (overlapY >= Math.min(c.boxH, o.boxH) * 0.32 || cyDiff <= maxCyDiff)) {
-            linePeers++;
-            if (linePeers >= 2) break;
+          if (
+            !o.canSeedTextLine &&
+            !(o.isDesign && !o.isLongThinRule && (o.boxH <= 84 || o.boxW <= 84))
+          ) {
+            continue;
+          }
+          if (hPeers < 2) {
+            const dx = boxGap(c.minX, c.maxX, o.minX, o.maxX);
+            if (dx <= lineReachX) {
+              const overlapY = Math.min(c.maxY, o.maxY) - Math.max(c.minY, o.minY);
+              const cyDiff = Math.abs(c.cy - o.cy);
+              const hRatio = Math.max(c.boxH, o.boxH) / Math.max(1, Math.min(c.boxH, o.boxH));
+              if (hRatio <= 3.0 && (overlapY >= Math.min(c.boxH, o.boxH) * 0.32 || cyDiff <= maxCyDiff)) {
+                hPeers++;
+              }
+            }
+          }
+          if (vPeers < 2) {
+            const dy = boxGap(c.minY, c.maxY, o.minY, o.maxY);
+            if (dy <= lineReachY) {
+              const overlapX = Math.min(c.maxX, o.maxX) - Math.max(c.minX, o.minX);
+              const cxDiff = Math.abs(c.cx - o.cx);
+              const wRatio = Math.max(c.boxW, o.boxW) / Math.max(1, Math.min(c.boxW, o.boxW));
+              if (wRatio <= 3.0 && (overlapX >= Math.min(c.boxW, o.boxW) * 0.32 || cxDiff <= maxCxDiff)) {
+                vPeers++;
+              }
+            }
           }
         }
       }
     }
-    if (linePeers >= 2 || (linePeers >= 1 && c.darkRatio >= 0.25 && c.boxW >= 18)) {
-      c.inTextLine = true;
-    }
+    const cMaxDim = c.boxW > c.boxH ? c.boxW : c.boxH;
+    const isSubstantialWord = (c.darkRatio >= 0.2 || c.meanLum < 165) && cMaxDim >= 12;
+    let axis = 0;
+    if (hPeers >= 2 || (hPeers >= 1 && isSubstantialWord && c.boxW >= 10)) axis |= 1;
+    if (vPeers >= 2 || (vPeers >= 1 && isSubstantialWord && c.boxH >= 10)) axis |= 2;
+    c.lineAxis = axis;
   }
 
   const wipeComp = (c: CompInfo) => {
@@ -1969,12 +2084,12 @@ function removeDocumentGlitchBlotches(
 
   const maxSliverThick = Math.max(14, Math.round(Math.min(w, h) * 0.022));
   const maxRustArea = Math.round(n * 0.008);
-  const dustMaxPx = isAgedPaper ? 165 : 52;
-  const dustMaxDim = isAgedPaper ? 16 : 10;
+  const dustMaxPx = isAgedPaper ? 82 : 30;
+  const dustMaxDim = isAgedPaper ? 10 : 7;
 
   for (let i = 0; i < comps.length; i++) {
     const c = comps[i];
-    if (c.onProtectedBanner || c.isLongThinRule || c.inTextLine) continue;
+    if (c.onProtectedBanner || c.isLongThinRule || c.lineAxis !== 0) continue;
 
     // 1. Leftover outer desk/mat/shadow slivers & neutral edge blobs
     const touchesEdgeStrip = c.touchesOuterRim || c.touchesCleaned;
@@ -2007,23 +2122,54 @@ function removeDocumentGlitchBlotches(
 
     const isRustCandidate =
       c.pxCount <= maxRustArea &&
-      c.rustRatio >= 0.42 &&
-      c.meanLum >= 88 &&
-      c.darkRatio < 0.22 &&
-      c.vividRatio < 0.14;
+      c.vividRatio < 0.14 &&
+      ((c.rustRatio >= 0.55 && c.meanLum >= 122 && c.darkRatio < 0.14 && c.fillRatio >= 0.36) ||
+        (c.rustRatio >= 0.45 && c.meanLum >= 165 && c.darkRatio === 0 && maxDim <= 110 && c.fillRatio >= 0.04));
+    const isAgedRoundBlob =
+      isAgedPaper &&
+      c.pxCount <= 190 &&
+      maxDim <= 16 &&
+      c.fillRatio >= 0.62 &&
+      aspect <= 1.75 &&
+      (c.meanLum >= 138 || c.deepCoreRatio >= 0.34);
     const isDustCandidate =
-      (c.pxCount <= dustMaxPx && maxDim <= dustMaxDim && (isAgedPaper || c.meanLum >= 132 || c.fillRatio >= 0.5)) ||
+      (c.pxCount <= dustMaxPx &&
+        maxDim <= dustMaxDim &&
+        (c.meanLum >= 145 || c.fillRatio >= 0.56 || maxDim <= 5)) ||
+      isAgedRoundBlob ||
       (c.pxCount <= 5 && maxDim <= 4 && c.meanLum >= 165 && c.darkRatio === 0);
     const isFaintSmudgeCandidate = c.isPaleOrFaintSmudge && !isRustCandidate;
-    const isSolidSplatterCandidate =
-      c.pxCount >= 22 &&
+    let isSolidSplatterCandidate =
+      c.pxCount >= 36 &&
       c.pxCount <= 4800 &&
-      c.fillRatio >= 0.56 &&
-      c.darkRatio >= 0.4 &&
-      minDim >= 6 &&
+      c.fillRatio >= 0.7 &&
+      c.darkRatio >= 0.54 &&
+      minDim >= 12 &&
       maxDim <= 96 &&
-      aspect <= 2.3 &&
-      (maxDim <= 15 || c.deepCoreRatio >= 0.34);
+      aspect <= 1.9 &&
+      (maxDim <= 14 || c.deepCoreRatio >= 0.48);
+    // Keep isolated hollow bold glyphs/digits (e.g. 8, 0, B, O, 6, 9, @) which contain bright paper inside their core
+    if (isSolidSplatterCandidate && maxDim <= 38) {
+      const cx0 = c.minX + Math.max(2, Math.floor(c.boxW * 0.24));
+      const cx1 = c.maxX - Math.max(2, Math.floor(c.boxW * 0.24));
+      const cy0 = c.minY + Math.max(2, Math.floor(c.boxH * 0.2));
+      const cy1 = c.maxY - Math.max(2, Math.floor(c.boxH * 0.2));
+      let coreTotal = 0;
+      let coreBright = 0;
+      for (let yy = cy0; yy <= cy1; yy++) {
+        const row = yy * w;
+        for (let xx = cx0; xx <= cx1; xx++) {
+          coreTotal++;
+          const pp = (row + xx) * 4;
+          if (0.299 * data[pp] + 0.587 * data[pp + 1] + 0.114 * data[pp + 2] >= 188) {
+            coreBright++;
+          }
+        }
+      }
+      if (coreTotal >= 4 && coreBright / coreTotal >= 0.08) {
+        isSolidSplatterCandidate = false;
+      }
+    }
 
     if (!isRustCandidate && !isDustCandidate && !isFaintSmudgeCandidate && !isSolidSplatterCandidate) {
       continue;
@@ -2061,10 +2207,19 @@ function removeDocumentGlitchBlotches(
             nearDesign = true;
             break;
           }
-          if (o.inTextLine) {
+          if (o.lineAxis !== 0) {
             // Same text band (punctuation, slashes, hyphens, em-dashes, bullets, short isolated letters)
-            // or diacritic directly above/below (i/j dots, Bengali nukta/chandrabindu)
-            if ((dx <= textHorizReach && dy <= 10) || (dx <= 12 && dy <= 22)) {
+            // or diacritic directly beside/above/below (i/j dots, Bengali nukta/chandrabindu)
+            if (
+              (o.lineAxis & 1) !== 0 &&
+              ((dx <= textHorizReach && dy <= 10) || (dx <= 12 && dy <= 22))
+            ) {
+              nearTextLine = true;
+            }
+            if (
+              (o.lineAxis & 2) !== 0 &&
+              ((dy <= textHorizReach && dx <= 10) || (dy <= 12 && dx <= 22))
+            ) {
               nearTextLine = true;
             }
           }
@@ -2095,10 +2250,9 @@ function removeDocumentGlitchBlotches(
     const isCollinearMotif = exactHorizDots >= 2 || tightHorizDots >= 3 || tightVertBullets >= 2;
 
     if (isRustCandidate) {
-      if (!isCollinearMotif && (!nearTextLine || c.darkRatio < 0.08)) wipeComp(c);
+      if (!nearTextLine && !isCollinearMotif) wipeComp(c);
     } else if (isDustCandidate) {
-      const isMicroFaint = c.pxCount <= 5 && maxDim <= 4 && c.meanLum >= 165 && c.darkRatio === 0;
-      if (!nearTextLine && (isMicroFaint || !isCollinearMotif)) {
+      if (!nearTextLine && !isCollinearMotif) {
         wipeComp(c);
       }
     } else if (isFaintSmudgeCandidate) {
@@ -2342,7 +2496,7 @@ export async function processAndEnhanceScan(
   const rimType: 'nid' | 'document' = options.scanType === 'nid' ? 'nid' : 'document';
   const protectedBannerSides: [boolean, boolean, boolean, boolean] = [false, false, false, false];
   let nidBorder: NidBorderBounds | null = null;
-  if (options.scanType === 'nid') {
+  if (options.scanType === 'nid' || options.scanType === 'document') {
     const lums: number[] = [];
     const sy0 = Math.round(outH * 0.14);
     const sx0 = Math.round(outW * 0.14);
@@ -2354,7 +2508,10 @@ export async function processAndEnhanceScan(
         const r = data[p];
         const g = data[p + 1];
         const b = data[p + 2];
-        if (Math.max(r, g, b) - Math.min(r, g, b) <= 64) {
+        const sat = Math.max(r, g, b) - Math.min(r, g, b);
+        const isWarmDoc =
+          options.scanType === 'document' && r >= g - 2 && g >= b - 8 && r - b <= 98 && r - g <= 52 && sat <= 98;
+        if (sat <= 64 || isWarmDoc) {
           const l = 0.299 * r + 0.587 * g + 0.114 * b;
           if (l >= 90) lums.push(l);
         }
@@ -2362,7 +2519,22 @@ export async function processAndEnhanceScan(
     }
     lums.sort((a, b) => a - b);
     const estPaperLum = lums.length > 0 ? lums[Math.floor(lums.length * 0.72)] : 210;
-    nidBorder = detectNidInnerBlackBorder(data, outW, outH, Math.max(150, Math.min(238, estPaperLum)));
+    const detected = detectNidInnerBlackBorder(
+      data,
+      outW,
+      outH,
+      Math.max(150, Math.min(238, estPaperLum)),
+      rimType,
+      outsideSides
+    );
+    const count =
+      (detected.top !== null ? 1 : 0) +
+      (detected.right !== null ? 1 : 0) +
+      (detected.bottom !== null ? 1 : 0) +
+      (detected.left !== null ? 1 : 0);
+    if (options.scanType === 'nid' || count >= 2) {
+      nidBorder = detected;
+    }
   }
   let skipMask: Uint8Array | null = stripOuterPlasticRim(
     data,
@@ -2457,10 +2629,12 @@ export async function processAndEnhanceScan(
   const invWbBlend = 0.01;
 
   const baseWhite = isDoc
-    ? Math.max(196, Math.min(244, 224 - brightness * 0.55))
+    ? Math.max(206, Math.min(246, 229 - brightness * 0.5))
     : Math.max(196, Math.min(244, 224 - brightness * 0.5));
   const baseBlack = Math.max(-10, Math.min(54, (contrast - 1.0) * 62));
-  const gammaBase = Math.max(0.75, Math.min(1.62, Math.pow(contrast, 0.78)));
+  const gammaBase = isDoc
+    ? Math.max(0.75, Math.min(1.88, Math.pow(contrast, 0.92)))
+    : Math.max(0.75, Math.min(1.62, Math.pow(contrast, 0.78)));
   const photoContrast = 1 + (contrast - 1) * (isNid ? 0.18 : 0.22);
   const photoBright = brightness * (isNid ? 0.18 : 0.22);
 
@@ -2485,6 +2659,16 @@ export async function processAndEnhanceScan(
       nidInkLut[v] = Math.pow(1 - v / 182, 0.85) * 0.34;
     }
   }
+  // Gently deepen neutral & slightly warm gray/faded document ink while leaving near-white paper untouched
+  const docInkLut = isDoc ? new Float32Array(211) : null;
+  if (docInkLut) {
+    const inkScale = Math.max(0.25, Math.min(1.0, (contrast - 0.85) / 0.75));
+    for (let v = 0; v <= 210; v++) {
+      const fadeOut = 1 - smoothstep(145, 210, v);
+      const coreBoost = 0.34 + 0.14 * (1 - v / 210);
+      docInkLut[v] = coreBoost * fadeOut * inkScale;
+    }
+  }
 
   const bgW = bgGrid.gw;
   const bgH = bgGrid.gh;
@@ -2494,15 +2678,15 @@ export async function processAndEnhanceScan(
   const scaleX = (bgW - 1) / Math.max(1, outW);
   const scaleY = (bgH - 1) / Math.max(1, outH);
   const isBw = options.colorMode === 'bw';
-  const whiteSnapLo = isAgedPaper ? 212 : 216;
-  const whiteSnapSpan = 1 / ((isNid ? 236 : 238) - whiteSnapLo);
-  const rustLumLo = isAgedPaper ? 98 : 148;
-  const rustLumHi = isAgedPaper ? 164 : 206;
-  const rustMinLo = isAgedPaper ? 58 : 108;
-  const rustMinHi = isAgedPaper ? 124 : 164;
-  const rustSatHi0 = isAgedPaper ? 74 : 58;
-  const rustSatHi1 = isAgedPaper ? 114 : 88;
-  const rustLiftScale = isAgedPaper ? 0.94 : 0.72;
+  const whiteSnapLo = isNid ? 216 : isAgedPaper ? 220 : 222;
+  const whiteSnapSpan = 1 / ((isNid ? 236 : 240) - whiteSnapLo);
+  const rustLumLo = isAgedPaper ? 166 : 196;
+  const rustLumHi = isAgedPaper ? 214 : 232;
+  const rustMinLo = isAgedPaper ? 118 : 158;
+  const rustMinHi = isAgedPaper ? 172 : 210;
+  const rustSatHi0 = isAgedPaper ? 82 : 64;
+  const rustSatHi1 = isAgedPaper ? 124 : 96;
+  const rustLiftScale = isAgedPaper ? 0.85 : 0.45;
 
   const bgColR = new Float32Array(bgW);
   const bgColG = new Float32Array(bgW);
@@ -2609,16 +2793,24 @@ export async function processAndEnhanceScan(
             colorProtect *= 1 - pastelBg * 0.94;
           }
         }
-      } else if (isDoc && pm < 0.25 && nSat > 6 && nR > nG && nG >= nB - 4 && nR - nG <= 52) {
-        // Gently neutralize warm brownish-yellowish rust/foxing stains while keeping vivid stamps & dark ink
+      } else if (
+        isDoc &&
+        pm < 0.25 &&
+        nSat >= 24 &&
+        nR > nG &&
+        nG >= nB - 4 &&
+        nR - nB >= 24 &&
+        nR - nG <= 68
+      ) {
+        // Lift only genuinely pale, strongly warm yellow/amber rust & foxing stains without fading ink
         const nLum = 0.299 * nR + 0.587 * nG + 0.114 * nB;
         if (nLum > rustLumLo && nMin > rustMinLo && nSat < rustSatHi1) {
           const rustStrength =
             smoothstep(rustLumLo, rustLumHi, nLum) *
             smoothstep(rustMinLo, rustMinHi, nMin) *
-            smoothstep(6, 22, nSat) *
+            smoothstep(24, 48, nSat) *
             (1 - smoothstep(rustSatHi0, rustSatHi1, nSat)) *
-            (1 - smoothstep(36, 52, nR - nG)) *
+            (1 - smoothstep(46, 68, nR - nG)) *
             (pm > 0.05 ? 1 - smoothstep(0.05, 0.25, pm) : 1);
           if (rustStrength > 0.001) {
             const lift = rustStrength * rustLiftScale;
@@ -2653,6 +2845,12 @@ export async function processAndEnhanceScan(
         cR *= scaleInk;
         cG *= scaleInk;
         cB *= scaleInk;
+      } else if (docInkLut && mLum < 210 && colorProtect < 0.38) {
+        const inkStrength = docInkLut[(mLum + 0.5) | 0] * (1 - colorProtect * (1 / 0.38));
+        const scaleInk = 1 - inkStrength;
+        cR *= scaleInk;
+        cG *= scaleInk;
+        cB *= scaleInk;
       }
 
       if (pm > 0.001) {
@@ -2682,7 +2880,7 @@ export async function processAndEnhanceScan(
     }
   }
 
-  applySharpen(data, outW, outH, isNid ? 0.26 : 0.18, photoMask);
+  applySharpen(data, outW, outH, isNid ? 0.32 : 0.26, photoMask);
   const allCleanedMask = stripOuterPlasticRim(
     data,
     outW,

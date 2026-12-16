@@ -10,6 +10,7 @@ import {
 } from '../lib/imageProcessor';
 import { CornerAdjustModal } from './CornerAdjustModal';
 import {
+  computeNativeSharpnessScore,
   computeSharpnessScore,
   detectDocumentQuadDetailed,
   evaluatePerspectiveQuad,
@@ -105,6 +106,10 @@ export function CameraScanner({
   const outlierTicksRef = useRef(0);
   const steadyTicksRef = useRef(0);
   const prevLockedQuadRef = useRef<QuadPoints | null>(null);
+  const lastVideoTimeRef = useRef(-1);
+  const staleTimeTicksRef = useRef(0);
+  const peakNativeSharpRef = useRef(0);
+  const latestMotionMadRef = useRef(0);
   const missedFramesRef = useRef(0);
   const capturedLockRef = useRef(false);
   const aiCornersRef = useRef<{ quad: QuadPoints; at: number } | null>(null);
@@ -268,6 +273,10 @@ export function CameraScanner({
       capturedLockRef.current = false;
       steadyTicksRef.current = 0;
       prevLockedQuadRef.current = null;
+      lastVideoTimeRef.current = -1;
+      staleTimeTicksRef.current = 0;
+      peakNativeSharpRef.current = 0;
+      latestMotionMadRef.current = 0;
       missedFramesRef.current = 0;
       outlierTicksRef.current = 0;
       smoothQuadRef.current = null;
@@ -304,11 +313,19 @@ export function CameraScanner({
           try {
             const caps = videoTrack.getCapabilities() as MediaTrackCapabilities & {
               focusMode?: string[];
+              exposureMode?: string[];
+              whiteBalanceMode?: string[];
               zoom?: { min?: number; max?: number; step?: number };
             };
             const advanced: Array<Record<string, unknown>> = [];
             if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
               advanced.push({ focusMode: 'continuous' });
+            }
+            if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes('continuous')) {
+              advanced.push({ exposureMode: 'continuous' });
+            }
+            if (Array.isArray(caps.whiteBalanceMode) && caps.whiteBalanceMode.includes('continuous')) {
+              advanced.push({ whiteBalanceMode: 'continuous' });
             }
             if (caps.zoom && typeof caps.zoom.min === 'number') {
               setHardwareMinZoom(caps.zoom.min);
@@ -367,22 +384,12 @@ export function CameraScanner({
     };
   }, [facingMode, startCamera, stopStream]);
 
+  // Always display the full uncropped camera sensor frame (object-contain) so all 4 page corners remain visible
   const videoDisplayLayout = useMemo(() => {
     const cw = Math.max(100, viewportSize.w);
     const ch = Math.max(100, viewportSize.h);
     if (!videoDims || !videoDims.w || !videoDims.h) {
-      return { w: cw, h: ch, isCover: true };
-    }
-    const isPortraitViewport = ch >= cw;
-    const sameOrientation = (videoDims.h >= videoDims.w) === isPortraitViewport;
-    if (sameOrientation) {
-      const coverScale = Math.max(cw / videoDims.w, ch / videoDims.h);
-      const containScale = Math.min(cw / videoDims.w, ch / videoDims.h);
-      const cropZoomRatio = coverScale / Math.max(1e-4, containScale);
-      // Fill viewfinder edge-to-edge cleanly without excessive digital zoom
-      if (cropZoomRatio <= 1.55) {
-        return { w: cw, h: ch, isCover: true };
-      }
+      return { w: cw, h: ch, isCover: false };
     }
     const containScale = Math.min(cw / videoDims.w, ch / videoDims.h);
     return {
@@ -452,7 +459,7 @@ export function CameraScanner({
         let photoW = vW;
         let photoH = vH;
 
-        const streamIsHighRes = Math.max(vW, vH) >= 1200;
+        const streamIsHighRes = Math.max(vW, vH) >= 1600;
 
         const ImageCaptureCtor = (window as unknown as { ImageCapture?: new (t: MediaStreamTrack) => ImageCaptureLike })
           .ImageCapture;
@@ -473,7 +480,7 @@ export function CameraScanner({
             }
             const blob = await Promise.race<Blob | null>([
               ic.takePhoto(photoSettings),
-              new Promise<null>((r) => window.setTimeout(() => r(null), 500)),
+              new Promise<null>((r) => window.setTimeout(() => r(null), 600)),
             ]);
             if (blob) {
               const url = await blobToDataUrl(blob);
@@ -498,9 +505,30 @@ export function CameraScanner({
           const canvas = document.createElement('canvas');
           canvas.width = vW;
           canvas.height = vH;
-          const ctx = canvas.getContext('2d');
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
           if (!ctx) return;
-          ctx.drawImage(video, 0, 0, vW, vH);
+
+          const grabSharpFrame = () => {
+            ctx.drawImage(video, 0, 0, vW, vH);
+            const pw = Math.min(240, vW);
+            const ph = Math.min(160, vH);
+            const px = Math.max(0, Math.round((vW - pw) * 0.5));
+            const py = Math.max(0, Math.round((vH - ph) * 0.5));
+            return computeNativeSharpnessScore(ctx.getImageData(px, py, pw, ph).data, pw, ph).score;
+          };
+
+          let bestScore = grabSharpFrame();
+          // On manual tap or slight recent motion, check one extra fresh frame (<= 55ms) and keep the sharper shot
+          if (openManualEditor || latestMotionMadRef.current >= 4.5) {
+            const prevData = ctx.getImageData(0, 0, vW, vH);
+            await new Promise((r) => window.setTimeout(r, 48));
+            const nextScore = grabSharpFrame();
+            if (bestScore > nextScore + 1.5) {
+              ctx.putImageData(prevData, 0, 0);
+            } else {
+              bestScore = nextScore;
+            }
+          }
           capturedUrl = canvas.toDataURL('image/jpeg', 0.96);
           photoW = vW;
           photoH = vH;
@@ -592,13 +620,18 @@ export function CameraScanner({
     return () => window.cancelAnimationFrame(rafId);
   }, [cameraActive, disabled]);
 
-  // 2) Ultra-fast 25ms perspective + sharpness + 1-second auto-capture loop
+  // 2) Fast 50ms perspective + 1:1 native sharpness + steady-frame auto-capture loop
   useEffect(() => {
     if (!cameraActive || disabled) return;
 
     const probeCanvas = document.createElement('canvas');
     const probeCtx = probeCanvas.getContext('2d', { willReadFrequently: true });
     if (!probeCtx) return;
+
+    const sharpCanvas = document.createElement('canvas');
+    sharpCanvas.width = 240;
+    sharpCanvas.height = 160;
+    const sharpCtx = sharpCanvas.getContext('2d', { willReadFrequently: true });
 
     const scanMode = mode === 'nid' ? 'nid' : 'document';
 
@@ -607,10 +640,18 @@ export function CameraScanner({
       const video = videoRef.current;
       if (!video || !video.videoWidth || !video.videoHeight) return;
 
+      // Skip duplicate video frames so motion & steady-hold counts only measure genuine fresh camera frames
+      if (video.currentTime === lastVideoTimeRef.current && staleTimeTicksRef.current < 3) {
+        staleTimeTicksRef.current += 1;
+        return;
+      }
+      lastVideoTimeRef.current = video.currentTime;
+      staleTimeTicksRef.current = 0;
+
       const { sx, sy, sw, sh, cw, ch } = getVisibleSourceRegion(video.videoWidth, video.videoHeight);
-      const maxProbe = scanMode === 'nid' ? 300 : 260;
-      const pw = cw >= ch ? maxProbe : Math.max(160, Math.round((cw / ch) * maxProbe));
-      const ph = ch >= cw ? maxProbe : Math.max(160, Math.round((ch / cw) * maxProbe));
+      const maxProbe = scanMode === 'nid' ? 320 : 288;
+      const pw = cw >= ch ? maxProbe : Math.max(168, Math.round((cw / ch) * maxProbe));
+      const ph = ch >= cw ? maxProbe : Math.max(168, Math.round((ch / cw) * maxProbe));
       if (probeCanvas.width !== pw || probeCanvas.height !== ph) {
         probeCanvas.width = pw;
         probeCanvas.height = ph;
@@ -635,6 +676,7 @@ export function CameraScanner({
         li++;
       }
       const motionMad = prevLuma && li > 0 ? motionSum / li : 0;
+      latestMotionMadRef.current = motionMad;
       prevProbeLumaRef.current = lumaGrid;
 
       const now = Date.now();
@@ -718,15 +760,13 @@ export function CameraScanner({
         targetQuadRef.current = detected;
 
         const persp = evaluatePerspectiveQuad(detected, scanMode, pw, ph);
-        const sharpness = computeSharpnessScore(rgba, pw, ph, detected);
-        const minSharp = scanMode === 'nid' ? 10 : 8.5;
-        const isFrameClear = sharpness >= minSharp && motionMad < 26;
         const aiFreshForGate = freshAiStatus && now - freshAiStatus.at < 850;
         const aiAngleBad = aiFreshForGate && !localStrong ? !freshAiStatus.angleOk : false;
         const aiPlaceBad = aiFreshForGate && !localStrong ? !freshAiStatus.placementOk : false;
 
         if (!persp.ok) {
           steadyTicksRef.current = 0;
+          peakNativeSharpRef.current = 0;
           prevLockedQuadRef.current = null;
           setAlignState('aligning');
           setSubtitleText(persp.subtitle);
@@ -735,28 +775,65 @@ export function CameraScanner({
 
         if (aiAngleBad || aiPlaceBad) {
           steadyTicksRef.current = 0;
+          peakNativeSharpRef.current = 0;
           prevLockedQuadRef.current = null;
           setAlignState('aligning');
           setSubtitleText(
             freshAiStatus?.guidance ||
-              (aiAngleBad ? 'Hold camera flatter above page' : 'Fit all 4 corners inside view')
+              (aiAngleBad ? 'Hold camera flatter above page' : 'Move back — show full page')
           );
           return;
         }
 
+        // Measure 1:1 native optical focus inside the quad center (catches lens defocus hidden by probe downscaling)
+        const sharpness = computeSharpnessScore(rgba, pw, ph, detected);
+        let nativeSharp = { score: 0, edgeCount: 0 };
+        if (sharpCtx && sw >= 320 && sh >= 240) {
+          const qCx = (detected[0].x + detected[1].x + detected[2].x + detected[3].x) * 0.25;
+          const qCy = (detected[0].y + detected[1].y + detected[2].y + detected[3].y) * 0.25;
+          const patchW = 240;
+          const patchH = 160;
+          const cropX = Math.max(0, Math.min(video.videoWidth - patchW, Math.round(sx + qCx * sw - patchW * 0.5)));
+          const cropY = Math.max(0, Math.min(video.videoHeight - patchH, Math.round(sy + qCy * sh - patchH * 0.5)));
+          sharpCtx.drawImage(video, cropX, cropY, patchW, patchH, 0, 0, patchW, patchH);
+          nativeSharp = computeNativeSharpnessScore(
+            sharpCtx.getImageData(0, 0, patchW, patchH).data,
+            patchW,
+            patchH
+          );
+        }
+
+        const isStill = motionMad < 6.5;
+        const minNativeSharp = scanMode === 'nid' ? 13 : 12;
+        const hasNativeEdges = nativeSharp.edgeCount >= 18;
+        const focusStable =
+          !hasNativeEdges ||
+          peakNativeSharpRef.current < minNativeSharp ||
+          nativeSharp.score >= peakNativeSharpRef.current * 0.84;
+        const isOpticallySharp = hasNativeEdges
+          ? nativeSharp.score >= minNativeSharp && sharpness >= 7.0 && focusStable
+          : sharpness >= 8.0 || motionMad < 3.0;
+        const isFrameClear = isStill && isOpticallySharp;
+
         if (!isFrameClear) {
           steadyTicksRef.current = 0;
+          if (!isStill) peakNativeSharpRef.current = 0;
           prevLockedQuadRef.current = null;
           setAlignState('blurry');
-          setSubtitleText(motionMad >= 26 ? 'Hold steady...' : 'Focusing...');
+          setSubtitleText(!isStill ? 'Hold steady...' : 'Focusing...');
           return;
         }
 
-        const steadyTol = scanMode === 'nid' ? 0.026 : 0.024;
+        if (hasNativeEdges && nativeSharp.score > peakNativeSharpRef.current) {
+          peakNativeSharpRef.current = nativeSharp.score;
+        }
+
+        const steadyTol = scanMode === 'nid' ? 0.016 : 0.015;
         if (prevLockedQuadRef.current && maxCornerMove(prevLockedQuadRef.current, detected) < steadyTol) {
           steadyTicksRef.current += 1;
         } else {
           steadyTicksRef.current = 1;
+          peakNativeSharpRef.current = hasNativeEdges ? nativeSharp.score : 0;
         }
         prevLockedQuadRef.current = detected;
 
@@ -766,14 +843,19 @@ export function CameraScanner({
         let readyToSnap = false;
         if (scanMode === 'nid') {
           readyToSnap =
-            (hasBlackBorder && (steadyTicksRef.current >= 2 || (motionMad < 10 && sharpness >= 12))) ||
-            ((aiConfirmed || localScore >= 78) && steadyTicksRef.current >= 2) ||
-            (Boolean(localQuad) && !freshAiStatus?.hasPlasticSleeve && steadyTicksRef.current >= 3);
+            (hasBlackBorder &&
+              ((steadyTicksRef.current >= 3 && motionMad < 3.2 && (!hasNativeEdges || nativeSharp.score >= 18)) ||
+                steadyTicksRef.current >= 4)) ||
+            ((aiConfirmed || localScore >= 78) && steadyTicksRef.current >= 4) ||
+            (Boolean(localQuad) && !freshAiStatus?.hasPlasticSleeve && steadyTicksRef.current >= 5);
         } else {
           readyToSnap =
-            (localScore >= 88 && motionMad < 8 && sharpness >= 11) ||
-            ((aiConfirmed || localScore >= 74) && steadyTicksRef.current >= 2) ||
-            (Boolean(localQuad) && steadyTicksRef.current >= 3);
+            (localScore >= 86 &&
+              steadyTicksRef.current >= 3 &&
+              motionMad < 3.0 &&
+              (!hasNativeEdges || nativeSharp.score >= 17)) ||
+            ((aiConfirmed || localScore >= 74) && steadyTicksRef.current >= 4) ||
+            (Boolean(localQuad) && steadyTicksRef.current >= 5);
         }
 
         if (autoCapture) {
@@ -783,7 +865,7 @@ export function CameraScanner({
             void captureHighResPhoto(targetQuadRef.current ?? smoothQuadRef.current ?? detected, false);
           } else {
             setAlignState('locked');
-            setSubtitleText(scanMode === 'nid' ? 'Card locked · Hold steady...' : 'Hold steady...');
+            setSubtitleText(scanMode === 'nid' ? 'Card locked · Hold steady...' : 'Page locked · Hold steady...');
           }
         } else {
           setAlignState('locked');
@@ -794,6 +876,7 @@ export function CameraScanner({
         if (missedFramesRef.current > 3) {
           targetQuadRef.current = null;
           steadyTicksRef.current = 0;
+          peakNativeSharpRef.current = 0;
           prevLockedQuadRef.current = null;
           setAlignState('searching');
           setSubtitleText(
@@ -802,7 +885,7 @@ export function CameraScanner({
           );
         }
       }
-    }, 25);
+    }, 50);
 
     return () => window.clearInterval(timer);
   }, [autoCapture, cameraActive, captureHighResPhoto, disabled, getAuthToken, getVisibleSourceRegion, mode]);
@@ -1013,17 +1096,17 @@ export function CameraScanner({
       <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4 sm:p-6">
         {mode === 'nid' ? (
           isLandscapeViewport || isWideViewfinder ? (
-            <div className="h-[78%] max-w-[78%] aspect-[1.586/1] border-2 border-dashed border-sky-300/80 rounded-xl flex items-center justify-center bg-sky-500/5">
+            <div className="h-[72%] max-w-[74%] aspect-[1.586/1] border-2 border-dashed border-sky-300/80 rounded-xl flex items-center justify-center bg-sky-500/5">
               <span className="px-3 py-1 rounded-md bg-black/55 text-xs font-medium text-sky-100">
-                Align NID Card Here
+                Align Full NID Card Here
               </span>
             </div>
           ) : (
             <div
               className={`${
                 physicalHorizontal
-                  ? 'h-[62%] max-w-[82%] aspect-[1/1.586]'
-                  : 'w-[84%] max-w-[440px] aspect-[1.586/1]'
+                  ? 'h-[60%] max-w-[80%] aspect-[1/1.586]'
+                  : 'w-[80%] max-w-[420px] aspect-[1.586/1]'
               } border-2 border-dashed border-sky-300/80 rounded-xl flex items-center justify-center bg-sky-500/5 transition-all duration-200`}
             >
               <span
@@ -1031,18 +1114,22 @@ export function CameraScanner({
                   physicalHorizontal ? '-rotate-90' : ''
                 }`}
               >
-                {physicalHorizontal ? 'NID Area (Horizontal)' : 'NID Area · Rotate Phone Sideways'}
+                {physicalHorizontal ? 'Full NID Area (Horizontal)' : 'Fit Full NID · Rotate Sideways'}
               </span>
             </div>
           )
         ) : isWideViewfinder ? (
-          <div className="h-[82%] max-w-[82%] aspect-[297/210] border border-dashed border-white/55 rounded-md flex items-end justify-center pb-2">
+          <div className="h-[76%] max-w-[80%] aspect-[297/210] border border-dashed border-white/55 rounded-md flex items-end justify-center pb-2">
             <span className="px-2.5 py-0.5 rounded bg-black/50 text-[11px] text-slate-200">
-              Document Paper Area
+              Fit Full Page Inside Frame
             </span>
           </div>
         ) : (
-          <div className="h-[88%] max-w-[92%] aspect-[210/297] border border-dashed border-white/55 rounded-md" />
+          <div className="h-[80%] max-w-[84%] aspect-[210/297] border border-dashed border-white/55 rounded-md flex items-end justify-center pb-2">
+            <span className="px-2.5 py-0.5 rounded bg-black/50 text-[11px] text-slate-200">
+              Fit Full Page Inside Frame
+            </span>
+          </div>
         )}
       </div>
     ) : null;
