@@ -10,6 +10,7 @@ import {
 import { loadJobPageScales } from '../lib/localDraftStore';
 import { generateDocumentA4Pdf, generateNidA4Pdf } from '../lib/pdfGenerator';
 import { notifyScanDevices } from '../lib/webPush';
+import { ScanImage } from './ScanImage';
 
 interface SyncQueuePanelProps {
   uid: string;
@@ -273,13 +274,13 @@ export function SyncQueuePanel({
               key={job.id}
               className="p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors"
             >
-              <div className="flex items-start gap-4 min-w-0">
-                <img
+              <div className="flex items-start gap-3 sm:gap-4 min-w-0">
+                <ScanImage
                   src={job.frontImageData}
+                  fallbackSrc={job.backImageData}
                   alt={job.title}
-                  crossOrigin="anonymous"
-                  referrerPolicy="no-referrer"
-                  className="w-14 h-18 object-cover rounded-lg border border-slate-200 dark:border-slate-700 bg-white shrink-0"
+                  fallbackKind={job.scanType === 'nid' ? 'nid' : 'document'}
+                  className="w-14 h-[72px] sm:w-16 sm:h-[82px] object-contain rounded-lg border border-slate-200 dark:border-slate-700 bg-white shrink-0 p-0.5"
                 />
                 <div className="min-w-0 space-y-1">
                   <div className="flex items-center gap-2">
@@ -328,7 +329,7 @@ export function SyncQueuePanel({
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 min-w-0 md:shrink-0">
                 <button
                   type="button"
                   disabled={busyId === job.id}

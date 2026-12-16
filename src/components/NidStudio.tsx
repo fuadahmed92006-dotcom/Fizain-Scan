@@ -15,6 +15,7 @@ import {
 import type { BoundingBox, ColorMode, NidAnalyzeResponse, ScanJob } from '../types';
 import { CameraScanner, type LiveCaptureMeta } from './CameraScanner';
 import { CornerAdjustModal } from './CornerAdjustModal';
+import { ScanImage } from './ScanImage';
 import { ScanReviewModal } from './ScanReviewModal';
 import {
   compressForCloudSync,
@@ -1421,11 +1422,10 @@ export function NidStudio({
                           : 'w-full h-[47.1%] bg-white flex items-center justify-center overflow-hidden'
                       }
                     >
-                      <img
+                      <ScanImage
                         src={front.enhanced}
                         alt="NID Front"
-                        crossOrigin="anonymous"
-                        referrerPolicy="no-referrer"
+                        fallbackKind="nid"
                         className="w-full h-full object-contain bg-white"
                       />
                     </div>
@@ -1451,11 +1451,10 @@ export function NidStudio({
                           : 'w-full h-[47.1%] bg-white flex items-center justify-center overflow-hidden'
                       }
                     >
-                      <img
+                      <ScanImage
                         src={back.enhanced}
                         alt="NID Back"
-                        crossOrigin="anonymous"
-                        referrerPolicy="no-referrer"
+                        fallbackKind="nid"
                         className="w-full h-full object-contain bg-white"
                       />
                     </div>

@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, X } from 'lucide-react';
 import { orderQuadPoints, type Point2D, type QuadPoints } from '../lib/perspectiveScanner';
+import { ScanImage } from './ScanImage';
 
 interface CornerAdjustModalProps {
   rawImageUrl: string;
@@ -83,12 +84,11 @@ export function CornerAdjustModal({
         onPointerCancel={handlePointerUp}
       >
         <div ref={stageRef} className="relative inline-flex max-h-full max-w-full touch-none">
-          <img
+          <ScanImage
             src={rawImageUrl}
             alt="Original capture for corner adjustment"
-            crossOrigin="anonymous"
-            referrerPolicy="no-referrer"
-            className="max-h-full max-w-full w-auto h-auto object-contain block pointer-events-none"
+            pointerEventsNone
+            className="max-h-full max-w-full w-auto h-auto object-contain block"
           />
           <svg
             viewBox="0 0 100 100"

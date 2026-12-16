@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ColorMode } from '../types';
+import { ScanImage } from './ScanImage';
 
 interface ScanReviewModalProps {
   side: 'front' | 'back';
@@ -97,11 +98,9 @@ export function ScanReviewModal({
         }`}
       >
         <div className="relative w-full h-full flex items-center justify-center min-w-0 min-h-0">
-          <img
+          <ScanImage
             src={imageUrl}
             alt={sideTitle}
-            crossOrigin="anonymous"
-            referrerPolicy="no-referrer"
             className={`max-h-full max-w-full w-auto h-auto object-contain bg-white rounded-md shadow-2xl border border-white/15 transition-opacity ${
               busy ? 'opacity-65' : 'opacity-100'
             }`}

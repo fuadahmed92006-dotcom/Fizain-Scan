@@ -52,6 +52,21 @@ import {
   sweepExpiredFromR2,
   uploadScanImageToR2,
 } from './r2Storage';
+import { compressForCloudSync } from './imageProcessor';
+
+async function ensureFirestoreSafeImage(src: string): Promise<string> {
+  if (!src) return '';
+  if (!src.startsWith('data:')) {
+    return truncateUtf8(src, 340000);
+  }
+  if (src.length <= 320000) return src;
+  try {
+    const compressed = await compressForCloudSync(src, 300000, 1400);
+    return compressed.length <= 340000 ? compressed : '';
+  } catch {
+    return '';
+  }
+}
 
 function canUseWebStorage(): boolean {
   try {
@@ -412,6 +427,9 @@ export async function createScanJob(job: Omit<ScanJob, 'createdAt' | 'updatedAt'
     r2Back = uBack || r2Back;
   }
 
+  r2Front = await ensureFirestoreSafeImage(r2Front);
+  r2Back = await ensureFirestoreSafeImage(r2Back);
+
   const buildPayload = (expiresAtMs: number) => ({
     id: safeId,
     ownerId: safeOwnerId,
@@ -427,8 +445,8 @@ export async function createScanJob(job: Omit<ScanJob, 'createdAt' | 'updatedAt'
     fontSize: Math.max(8, Math.min(24, Number(job.fontSize))),
     lineHeight: Math.max(1.0, Math.min(2.5, Number(job.lineHeight))),
     textAlign: job.textAlign,
-    frontImageData: truncateUtf8(r2Front, 340000),
-    backImageData: truncateUtf8(r2Back, 340000),
+    frontImageData: r2Front,
+    backImageData: r2Back,
     pageCount: Math.max(1, Math.min(30, Math.round(job.pageCount ?? 1))),
     printStatus: 'ready' as const,
     expiresAtMs,
@@ -573,8 +591,10 @@ async function runUpsertProjectJob(
     r2Back = uploadedBack || r2Back;
   }
 
-  const safeFront = truncateUtf8(r2Front, 340000);
-  const safeBack = truncateUtf8(r2Back, 340000);
+  const [safeFront, safeBack] = await Promise.all([
+    ensureFirestoreSafeImage(r2Front),
+    ensureFirestoreSafeImage(r2Back),
+  ]);
   const boundedJob: Omit<ScanJob, 'createdAt' | 'updatedAt'> = {
     ...job,
     id: safeId,

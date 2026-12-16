@@ -437,8 +437,9 @@ async function startServer() {
                       '- corners: Return [].\n'
                     : 'RULES:\n' +
                       '- isDocument=true ONLY if a real physical paper sheet/document/page/receipt/certificate/book page with visible physical edges is present. Reject empty desks, keyboards, hands alone, walls, screens/monitors showing text, or extreme close-ups of text with no visible paper edges.\n' +
+                      '- WHITE OR LIGHT BACKGROUNDS: Even if the table or background behind white paper is also white or bright, detect the physical paper object by tracing its faint straight seams, thin cast shadows, paper-vs-background tint or texture contrast, and rectangular paper shape enclosing all printed text lines, headers, and blank margins.\n' +
                       '- corners: Return the 4 OUTER PHYSICAL PAPER EDGES [TL, TR, BR, BL] (0..1000) of the entire sheet — INCLUDE ALL white margins, blank edges, headers, logos, embedded photos, charts, borders, and colored designs. Exclude the surrounding desk, table, keyboard, floor, hands outside the sheet, and cast shadows.\n' +
-                      '- CRITICAL: NEVER shrink corners inward onto a paragraph, text block, heading, table, barcode, or embedded image inside the page. NEVER place corners around loose text without visible physical paper borders. Return [] if isDocument=false or if the physical paper edges cannot be seen.\n' +
+                      '- CRITICAL: NEVER shrink corners inward onto a paragraph, text block, heading, table, barcode, or embedded image inside the page. Use printed text layout as a centering guide to trace outward to the full rectangular sheet edges. Return [] if isDocument=false or if the physical paper edges cannot be seen.\n' +
                       '- hasPlasticSleeve=true only if the sheet is visibly inside a protruding clear/colored plastic sleeve.\n') +
                 (mode === 'nid'
                   ? '- orientationDegrees: Exact clockwise rotation (0, 90, 180, or 270) needed to read the NID upright. Check portrait head/emblem at TOP for front side, thick striped PDF417 barcode at BOTTOM for back side, and Bengali matra (মাত্রা) horizontal bars on TOP of characters.\n'
@@ -452,7 +453,7 @@ async function startServer() {
         },
         config: {
           systemInstruction:
-            'You are a fast, precise document corner detector like a mobile document scanner. Return ONLY the 4 outer physical corners of the full paper sheet or opaque ID card, never text blocks or inner content boxes.',
+            'You are a fast, precise document corner detector like a mobile document scanner. Identify physical paper sheets and opaque ID cards (even on white or light tables via faint shadows, straight seams, tint shifts, and enclosed text layout), and return ONLY the 4 outer physical corners of the full paper sheet or opaque ID card — never text blocks or inner content boxes.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {

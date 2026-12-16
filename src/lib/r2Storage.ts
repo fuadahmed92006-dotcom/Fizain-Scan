@@ -38,7 +38,7 @@ export function extractR2Key(src: string): string | null {
 
 /**
  * Converts a direct R2 public URL into the Worker's CORS-guaranteed /files/<key> URL
- * as a clean fallback for canvas pixel processing or PDF embedding.
+ * as a reliable read path for previews, canvas pixel processing, and PDF embedding.
  */
 export function toWorkerReadUrl(src: string): string {
   const key = extractR2Key(src);
@@ -48,6 +48,39 @@ export function toWorkerReadUrl(src: string): string {
     .map((part) => encodeURIComponent(part))
     .join('/');
   return `${R2_WORKER_URL}/files/${encoded}`;
+}
+
+/**
+ * Converts a Worker /files/ or /objects/ URL into its direct R2 public dev URL fallback.
+ */
+export function toPublicR2Url(src: string): string {
+  const key = extractR2Key(src);
+  if (!key) return src;
+  const encoded = key
+    .split('/')
+    .map((part) => encodeURIComponent(part))
+    .join('/');
+  return `${R2_PUBLIC_DEV_URL}/${encoded}`;
+}
+
+/**
+ * Returns deduplicated image URL candidates (Worker proxy first, then public R2 fallback)
+ * so previews always render reliably even if R2.dev public CORS is disabled or propagating.
+ */
+export function getReadableScanImageUrls(src: string | null | undefined): string[] {
+  if (!src) return [];
+  const trimmed = src.trim();
+  if (!trimmed) return [];
+  if (!isR2Url(trimmed)) return [trimmed];
+
+  const ordered = [toWorkerReadUrl(trimmed), trimmed, toPublicR2Url(trimmed)];
+  const unique: string[] = [];
+  for (const item of ordered) {
+    if (item && !unique.includes(item)) {
+      unique.push(item);
+    }
+  }
+  return unique;
 }
 
 async function getBearerHeaders(extra: Record<string, string> = {}): Promise<Record<string, string>> {
@@ -91,7 +124,7 @@ async function sourceToUploadBlob(src: string): Promise<{ blob: Blob; contentTyp
 /**
  * Uploads an image (data URL, blob URL, or already-hosted image) to Cloudflare R2
  * under `scans/{uid}/{scanId}/{slot}.{ext}` with a strict 1-hour expiry.
- * Returns the Worker-proxied or Public R2 URL (if already hosted in this same scan slot, reuses it).
+ * Returns the Worker-proxied read URL (if already hosted in this same scan slot, normalizes to Worker URL).
  */
 export async function uploadScanImageToR2(params: {
   uid: string;
@@ -105,7 +138,7 @@ export async function uploadScanImageToR2(params: {
 
   const existingKey = extractR2Key(imageSource);
   if (existingKey && existingKey.startsWith(`scans/${uid}/${scanId}/`)) {
-    return imageSource;
+    return toWorkerReadUrl(imageSource);
   }
 
   const { blob, contentType, ext } = await sourceToUploadBlob(imageSource);
@@ -131,8 +164,7 @@ export async function uploadScanImageToR2(params: {
   }
 
   const data = (await res.json()) as { workerUrl?: string; publicUrl?: string };
-  // Prefer the public R2 dev URL when returned; loadImageElement cleanly handles CORS fallback to /files/
-  return data.publicUrl || data.workerUrl || `${R2_PUBLIC_DEV_URL}/${encodeObjectPath(key)}`;
+  return data.workerUrl || `${R2_WORKER_URL}/files/${encodeObjectPath(key)}`;
 }
 
 /**

@@ -105,6 +105,7 @@ export function CameraScanner({
   const prevProbeLumaRef = useRef<Uint8Array | null>(null);
   const outlierTicksRef = useRef(0);
   const steadyTicksRef = useRef(0);
+  const steadySinceRef = useRef(0);
   const prevLockedQuadRef = useRef<QuadPoints | null>(null);
   const lastVideoTimeRef = useRef(-1);
   const staleTimeTicksRef = useRef(0);
@@ -272,6 +273,7 @@ export function CameraScanner({
       stopStream();
       capturedLockRef.current = false;
       steadyTicksRef.current = 0;
+      steadySinceRef.current = 0;
       prevLockedQuadRef.current = null;
       lastVideoTimeRef.current = -1;
       staleTimeTicksRef.current = 0;
@@ -518,12 +520,12 @@ export function CameraScanner({
           };
 
           let bestScore = grabSharpFrame();
-          // On manual tap or slight recent motion, check one extra fresh frame (<= 55ms) and keep the sharper shot
-          if (openManualEditor || latestMotionMadRef.current >= 4.5) {
+          // Compare a second rapid frame whenever manual tap or slight camera movement occurs, keeping the sharper shot
+          if (openManualEditor || latestMotionMadRef.current >= 2.2) {
             const prevData = ctx.getImageData(0, 0, vW, vH);
-            await new Promise((r) => window.setTimeout(r, 48));
+            await new Promise((r) => window.setTimeout(r, 42));
             const nextScore = grabSharpFrame();
-            if (bestScore > nextScore + 1.5) {
+            if (bestScore > nextScore + 1.0) {
               ctx.putImageData(prevData, 0, 0);
             } else {
               bestScore = nextScore;
@@ -695,12 +697,13 @@ export function CameraScanner({
       if (
         freshAiStatus &&
         !freshAiStatus.isDocument &&
-        now - freshAiStatus.at < 650 &&
+        now - freshAiStatus.at < 700 &&
         motionMad < 6 &&
         !localStrong
       ) {
         targetQuadRef.current = null;
         steadyTicksRef.current = 0;
+        steadySinceRef.current = 0;
         prevLockedQuadRef.current = null;
         setAlignState('searching');
         setSubtitleText(
@@ -711,7 +714,7 @@ export function CameraScanner({
       }
 
       const freshAi =
-        aiCornersRef.current && now - aiCornersRef.current.at < 750
+        aiCornersRef.current && now - aiCornersRef.current.at < 1100
           ? aiCornersRef.current.quad
           : null;
 
@@ -722,14 +725,17 @@ export function CameraScanner({
           Boolean(freshAiStatus?.hasPlasticSleeve) &&
           !localResult?.hasBlackBorder &&
           quadArea(freshAi) < quadArea(localQuad) * 0.92;
+        const aiIsFullSize = quadArea(freshAi) >= quadArea(localQuad) * 0.72;
         if (localResult?.hasBlackBorder) {
-          detected = diverge <= 0.05 ? lerpQuad(localQuad, freshAi, 0.25) : localQuad;
-        } else if (aiTighterSleeve) {
+          detected = diverge <= 0.045 ? lerpQuad(localQuad, freshAi, 0.2) : localQuad;
+        } else if (aiTighterSleeve && quadArea(freshAi) >= 0.08) {
           detected = freshAi;
-        } else if (diverge <= 0.07) {
-          detected = lerpQuad(localQuad, freshAi, 0.35);
+        } else if (aiIsFullSize && diverge <= 0.06) {
+          // Keep blending subtle once steady so AI expiry does not cause a corner jump
+          const blendAlpha = steadyTicksRef.current >= 1 ? 0.16 : 0.28;
+          detected = lerpQuad(localQuad, freshAi, blendAlpha);
         } else {
-          detected = localStrong ? localQuad : freshAi;
+          detected = localStrong || !aiIsFullSize ? localQuad : freshAi;
         }
       } else if (localQuad) {
         detected =
@@ -737,6 +743,7 @@ export function CameraScanner({
           !localResult?.hasBlackBorder &&
           aiCornersRef.current &&
           now - aiCornersRef.current.at < 1300 &&
+          quadArea(aiCornersRef.current.quad) >= 0.08 &&
           quadArea(localQuad) > quadArea(aiCornersRef.current.quad) * 1.18
             ? aiCornersRef.current.quad
             : localQuad;
@@ -760,12 +767,14 @@ export function CameraScanner({
         targetQuadRef.current = detected;
 
         const persp = evaluatePerspectiveQuad(detected, scanMode, pw, ph);
-        const aiFreshForGate = freshAiStatus && now - freshAiStatus.at < 850;
-        const aiAngleBad = aiFreshForGate && !localStrong ? !freshAiStatus.angleOk : false;
-        const aiPlaceBad = aiFreshForGate && !localStrong ? !freshAiStatus.placementOk : false;
+        const aiFreshForGate = freshAiStatus && now - freshAiStatus.at < 950;
+        const localConfident = localStrong || (localResult?.score ?? 0) >= 76;
+        const aiAngleBad = aiFreshForGate && !localConfident ? !freshAiStatus.angleOk : false;
+        const aiPlaceBad = aiFreshForGate && !localConfident ? !freshAiStatus.placementOk : false;
 
         if (!persp.ok) {
           steadyTicksRef.current = 0;
+          steadySinceRef.current = 0;
           peakNativeSharpRef.current = 0;
           prevLockedQuadRef.current = null;
           setAlignState('aligning');
@@ -775,6 +784,7 @@ export function CameraScanner({
 
         if (aiAngleBad || aiPlaceBad) {
           steadyTicksRef.current = 0;
+          steadySinceRef.current = 0;
           peakNativeSharpRef.current = 0;
           prevLockedQuadRef.current = null;
           setAlignState('aligning');
@@ -804,8 +814,10 @@ export function CameraScanner({
           };
           const probeZones: Array<[number, number]> = [
             [0.5, 0.5],
-            [0.28, 0.36],
-            [0.72, 0.64],
+            [0.3, 0.34],
+            [0.7, 0.34],
+            [0.3, 0.66],
+            [0.7, 0.66],
             [0.5, 0.03],
           ];
           for (const [zu, zv] of probeZones) {
@@ -824,27 +836,28 @@ export function CameraScanner({
               patchW,
               patchH
             );
-            if (res.edgeCount > nativeSharp.edgeCount) {
+            if (res.score > nativeSharp.score || (res.score >= nativeSharp.score - 1 && res.edgeCount > nativeSharp.edgeCount)) {
               nativeSharp = res;
             }
-            if (nativeSharp.edgeCount >= 32 && nativeSharp.score >= 16) break;
+            if (nativeSharp.edgeCount >= 28 && nativeSharp.score >= 16) break;
           }
         }
 
-        const isStill = motionMad < (scanMode === 'nid' ? 4.2 : 4.8);
-        const minNativeSharp = scanMode === 'nid' ? 15 : 13;
-        const hasNativeEdges = nativeSharp.edgeCount >= 12;
+        const isStill = motionMad < (scanMode === 'nid' ? 3.8 : 4.2);
+        const minNativeSharp = scanMode === 'nid' ? 14.5 : 12.5;
+        const hasNativeEdges = nativeSharp.edgeCount >= 10;
         const focusStable =
           !hasNativeEdges ||
           peakNativeSharpRef.current < minNativeSharp ||
           nativeSharp.score >= peakNativeSharpRef.current * 0.85;
         const isOpticallySharp = hasNativeEdges
-          ? nativeSharp.score >= minNativeSharp && sharpness >= 7.5 && focusStable
-          : sharpness >= 11.5;
+          ? nativeSharp.score >= minNativeSharp && sharpness >= 7.2 && focusStable
+          : sharpness >= 10.5;
         const isFrameClear = isStill && isOpticallySharp;
 
         if (!isFrameClear) {
           steadyTicksRef.current = 0;
+          steadySinceRef.current = 0;
           if (!isStill) peakNativeSharpRef.current = 0;
           prevLockedQuadRef.current = null;
           setAlignState('blurry');
@@ -856,39 +869,39 @@ export function CameraScanner({
           peakNativeSharpRef.current = nativeSharp.score;
         }
 
-        const steadyTol = scanMode === 'nid' ? 0.022 : 0.018;
+        const steadyTol = scanMode === 'nid' ? 0.026 : 0.024;
         if (prevLockedQuadRef.current && maxCornerMove(prevLockedQuadRef.current, detected) < steadyTol) {
           steadyTicksRef.current += 1;
+          if (!steadySinceRef.current) steadySinceRef.current = now;
+          prevLockedQuadRef.current = lerpQuad(prevLockedQuadRef.current, detected, 0.45);
         } else {
           steadyTicksRef.current = 1;
+          steadySinceRef.current = now;
           peakNativeSharpRef.current = hasNativeEdges ? nativeSharp.score : 0;
+          prevLockedQuadRef.current = detected;
         }
-        prevLockedQuadRef.current = detected;
 
+        const holdMs = steadySinceRef.current ? now - steadySinceRef.current : 0;
         const aiConfirmed = Boolean(freshAiStatus?.isDocument);
         const localScore = localResult?.score ?? 0;
         const hasBlackBorder = Boolean(localResult?.hasBlackBorder);
         let readyToSnap = false;
         if (scanMode === 'nid') {
-          // Capture immediately once NID has flat/perfect perspective, sharp focus, and is still
-          const veryCrispAndStill =
-            motionMad < 2.6 && (!hasNativeEdges || nativeSharp.score >= 18);
+          // Capture swiftly within ~0.2-0.8s once NID has flat angle, sharp focus, and steady hold
           readyToSnap =
-            (hasBlackBorder &&
-              ((steadyTicksRef.current >= 1 && veryCrispAndStill) ||
-                steadyTicksRef.current >= 2)) ||
-            ((aiConfirmed || localScore >= 72) &&
-              ((steadyTicksRef.current >= 1 && veryCrispAndStill) ||
-                steadyTicksRef.current >= 2)) ||
-            (Boolean(localQuad) && !freshAiStatus?.hasPlasticSleeve && steadyTicksRef.current >= 3);
+            (hasBlackBorder && steadyTicksRef.current >= 2 && holdMs >= 160) ||
+            ((aiConfirmed || localScore >= 72) && steadyTicksRef.current >= 2 && holdMs >= 220) ||
+            (Boolean(localQuad) && !freshAiStatus?.hasPlasticSleeve && steadyTicksRef.current >= 3 && holdMs >= 320);
         } else {
+          // Capture full document cleanly within 0.25-0.9s (fits easily in a 1s steady hold and well under 5s)
           readyToSnap =
-            (localScore >= 84 &&
+            (localScore >= 80 &&
               steadyTicksRef.current >= 2 &&
-              motionMad < 3.2 &&
-              (!hasNativeEdges || nativeSharp.score >= 16)) ||
-            ((aiConfirmed || localScore >= 72) && steadyTicksRef.current >= 3) ||
-            (Boolean(localQuad) && steadyTicksRef.current >= 4);
+              holdMs >= 220 &&
+              motionMad < 3.0 &&
+              (!hasNativeEdges || nativeSharp.score >= 14.5)) ||
+            ((aiConfirmed || localScore >= 68) && steadyTicksRef.current >= 3 && holdMs >= 360) ||
+            (Boolean(localQuad) && steadyTicksRef.current >= 4 && holdMs >= 480);
         }
 
         if (autoCapture) {
@@ -909,6 +922,7 @@ export function CameraScanner({
         if (missedFramesRef.current > 3) {
           targetQuadRef.current = null;
           steadyTicksRef.current = 0;
+          steadySinceRef.current = 0;
           peakNativeSharpRef.current = 0;
           prevLockedQuadRef.current = null;
           setAlignState('searching');
@@ -1472,8 +1486,8 @@ export function CameraScanner({
               {!liveQuad && cameraActive
                 ? 'Tap Capture to set corners'
                 : mode === 'nid'
-                  ? 'Fit full card inside guide · Hold phone steady above'
-                  : 'Fit all 4 paper corners inside view'}
+                  ? 'Fit the full card inside the frame · Hold camera flat above'
+                  : 'Fit all 4 paper corners inside the view'}
             </p>
             <div className="grid grid-cols-3 items-center gap-2 max-w-md w-full mx-auto">
               <button

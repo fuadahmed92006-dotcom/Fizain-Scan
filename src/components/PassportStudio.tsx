@@ -21,6 +21,7 @@ import type {
   ScanJob,
 } from '../types';
 import { CameraScanner } from './CameraScanner';
+import { ScanImage } from './ScanImage';
 import { compressForCloudSync } from '../lib/imageProcessor';
 import {
   A4_DPI,
@@ -822,11 +823,9 @@ export function PassportStudio({
           {previewTab === 'a4' ? (
             <div className="w-full max-w-[380px] aspect-[210/297] bg-white rounded-md shadow-sm border border-slate-200 overflow-hidden flex items-center justify-center">
               {a4SheetImage ? (
-                <img
+                <ScanImage
                   src={a4SheetImage}
                   alt="A4 top-left aligned passport sheet"
-                  crossOrigin="anonymous"
-                  referrerPolicy="no-referrer"
                   className="w-full h-full object-contain"
                 />
               ) : (
@@ -840,11 +839,9 @@ export function PassportStudio({
               }`}
             >
               {singlePhoto ? (
-                <img
+                <ScanImage
                   src={singlePhoto}
                   alt="Single clean studio passport portrait"
-                  crossOrigin="anonymous"
-                  referrerPolicy="no-referrer"
                   className="w-full h-full object-cover"
                 />
               ) : (

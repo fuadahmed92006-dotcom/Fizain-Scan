@@ -737,8 +737,10 @@ function scoreQuadCandidate(
   const cy = (quad[0].y + quad[1].y + quad[2].y + quad[3].y) * 0.25;
 
   let supportedSamples = 0;
+  let faintEdgeSamples = 0;
   let totalEdgeSamples = 0;
   let sideSupports = 0;
+  let faintSideSupports = 0;
   let contrastJumps = 0;
 
   let rimSamples = 0;
@@ -769,6 +771,7 @@ function scoreQuadCandidate(
     const { nx, ny } = pixelEdgeOutwardNormal(a, b, cx, cy, w, h);
 
     let edgeHits = 0;
+    let faintHits = 0;
     let sideBlackHits = 0;
     const samples = 18;
     for (let s = 2; s < samples - 1; s++) {
@@ -788,6 +791,10 @@ function scoreQuadCandidate(
       if (localPeak >= peakMin) {
         edgeHits++;
         supportedSamples++;
+      }
+      if (localPeak >= 5) {
+        faintHits++;
+        faintEdgeSamples++;
       }
       totalEdgeSamples++;
 
@@ -872,27 +879,41 @@ function scoreQuadCandidate(
       }
     }
     if (edgeHits >= 4 || (!isDoc && sideBlackHits >= 5)) sideSupports++;
+    if (faintHits >= 6) faintSideSupports++;
     if (!isDoc && sideBlackHits >= 6) blackBorderSides++;
   }
 
-  // Strictly require all 4 edges & corners to have real physical boundary support
-  if (sideSupports < 4) return { score: -1, hasBlackBorder: false };
   const edgeSupportRatio = supportedSamples / Math.max(1, totalEdgeSamples);
-  const minScoreRectFill = isDoc ? 0.6 : 0.7;
-  if (rectFill < minScoreRectFill) return { score: -1, hasBlackBorder: false };
-
+  const faintSupportRatio = faintEdgeSamples / Math.max(1, totalEdgeSamples);
   const insideMeanLum = ioSamples > 0 ? insideLumSum / ioSamples : 128;
   const outsideMeanLum = ioSamples > 0 ? outsideLumSum / ioSamples : 128;
   const outsideWhiteRatio = ioSamples > 0 ? outsideWhiteHits / ioSamples : 0;
   const rimWhiteRatio = rimNeutralWhite / Math.max(1, rimSamples);
   const rimPlasticRatio = rimTintedPlastic / Math.max(1, rimSamples);
 
+  const isWhiteOnWhiteCandidate =
+    isDoc &&
+    outsideWhiteRatio >= 0.45 &&
+    insideMeanLum >= outsideMeanLum - 10 &&
+    faintSideSupports >= 4 &&
+    faintSupportRatio >= 0.56;
+
+  // Strictly require all 4 edges & corners to have real physical boundary support
+  if (sideSupports < 4 && !isWhiteOnWhiteCandidate) return { score: -1, hasBlackBorder: false };
+  const minScoreRectFill = isDoc ? 0.6 : 0.7;
+  if (rectFill < minScoreRectFill) return { score: -1, hasBlackBorder: false };
+
   // Reject darker regions surrounded by bright white paper (text blocks, paragraphs, tables, embedded photos)
   if (isDoc && outsideWhiteRatio >= 0.45) {
     if (insideMeanLum < outsideMeanLum - 12 && rimWhiteRatio < 0.78) return { score: -1, hasBlackBorder: false };
-    if (insideMeanLum < outsideMeanLum - 24) return { score: -1, hasBlackBorder: false };
-    // White-on-white seams require strong continuous edges and high rectangularity
-    if (outsideWhiteRatio >= 0.55 && (edgeSupportRatio < 0.62 || rectFill < 0.72)) {
+    if (insideMeanLum < outsideMeanLum - 22) return { score: -1, hasBlackBorder: false };
+    // White-on-white seams require continuous straight shape & edge support (strong OR faint seam)
+    if (
+      outsideWhiteRatio >= 0.55 &&
+      rectFill < 0.7 &&
+      edgeSupportRatio < 0.56 &&
+      faintSupportRatio < 0.66
+    ) {
       return { score: -1, hasBlackBorder: false };
     }
   }
@@ -966,7 +987,10 @@ function scoreQuadCandidate(
     }
   }
 
-  const edgeSupportScore = edgeSupportRatio * 46;
+  const effectiveEdgeRatio = isWhiteOnWhiteCandidate
+    ? Math.max(edgeSupportRatio, faintSupportRatio * 0.85)
+    : edgeSupportRatio;
+  const edgeSupportScore = effectiveEdgeRatio * 46;
   const contrastScore = (contrastJumps / Math.max(1, totalEdgeSamples)) * 16;
   const rectScore = Math.min(1, rectFill / 0.88) * 14;
   const whitePaperScore = Math.min(1, whiteRatio / 0.58) * (isDoc ? 20 : 24);
@@ -980,11 +1004,12 @@ function scoreQuadCandidate(
   let surfaceBonus = 0;
   let cleanRimBonus = 0;
   if (isDoc) {
-    // Favor the full outer paper sheet (larger area, brighter than surrounding desk) over inner text boxes
+    // Favor the full outer paper sheet (larger area, encloses text cleanly, brighter than surrounding desk) over inner text boxes
     const areaScore = Math.min(1, area / 0.62) * 28;
     const brighterBonus = Math.max(-20, Math.min(18, (insideMeanLum - outsideMeanLum) * 0.42));
-    const innerBoxPenalty = outsideWhiteRatio >= 0.55 ? -16 : 0;
-    surfaceBonus = areaScore + brighterBonus + innerBoxPenalty;
+    const textPresenceBonus = textInkRatio >= 0.015 ? Math.min(10, textInkRatio * 80) : 0;
+    const innerBoxPenalty = outsideWhiteRatio >= 0.55 && insideMeanLum < outsideMeanLum + 2 ? -8 : 0;
+    surfaceBonus = areaScore + brighterBonus + textPresenceBonus + innerBoxPenalty;
     cleanRimBonus = rimWhiteRatio >= 0.52 ? 12 : 0;
   } else {
     const textInkScore = Math.min(1, textInkRatio / 0.14) * 16;
@@ -1055,7 +1080,7 @@ export function evaluatePerspectiveQuad(
   const sizeOk = area >= minArea && area <= maxArea;
 
   // Keep stricter margin than clampPt (0.008..0.992) so partially cut-off edges or NID borders never pass
-  const edgeMargin = mode === 'nid' ? 0.02 : 0.016;
+  const edgeMargin = mode === 'nid' ? 0.016 : 0.014;
   const placementOk = quad.every(
     (p) => p.x >= edgeMargin && p.x <= 1 - edgeMargin && p.y >= edgeMargin && p.y <= 1 - edgeMargin
   );
@@ -1091,8 +1116,8 @@ export function evaluatePerspectiveQuad(
     if (c > maxCos) maxCos = c;
   }
 
-  const maxAllowedCos = mode === 'nid' ? 0.4 : 0.56;
-  const minSym = mode === 'nid' ? 0.66 : 0.48;
+  const maxAllowedCos = mode === 'nid' ? 0.44 : 0.54;
+  const minSym = mode === 'nid' ? 0.62 : 0.5;
   const angleOk = maxCos <= maxAllowedCos && widthSym >= minSym && heightSym >= minSym;
 
   if (!placementOk) {
@@ -1893,6 +1918,250 @@ export function detectDocumentQuadDetailed(
           }
         }
         collect(chromaMask);
+      }
+
+      // Strategy 6: White-on-White Paper Object & Text-Enclosed Rectangular Seam Detector
+      if ((isLightOrWhiteDesk || bestScore < 88) && mode === 'document') {
+        // 6A. Locate interior printed text/content cluster
+        const inkXs: number[] = [];
+        const inkYs: number[] = [];
+        const padX = Math.max(4, Math.round(w * 0.05));
+        const padY = Math.max(4, Math.round(h * 0.05));
+        for (let y = padY; y < h - padY; y += 2) {
+          const row = y * w;
+          for (let x = padX; x < w - padX; x += 2) {
+            const i = row + x;
+            if (gradVec[i] >= 16 || (sLum[i] < 142 && chromaArr[i] < 54)) {
+              inkXs.push(x);
+              inkYs.push(y);
+            }
+          }
+        }
+
+        let hasTextBox = false;
+        let tx0 = Math.round(w * 0.2);
+        let ty0 = Math.round(h * 0.2);
+        let tx1 = Math.round(w * 0.8);
+        let ty1 = Math.round(h * 0.8);
+        if (inkXs.length >= 16) {
+          inkXs.sort((a, b) => a - b);
+          inkYs.sort((a, b) => a - b);
+          const qLo = Math.floor(inkXs.length * 0.03);
+          const qHi = Math.min(inkXs.length - 1, Math.floor(inkXs.length * 0.97));
+          tx0 = inkXs[qLo];
+          tx1 = inkXs[qHi];
+          ty0 = inkYs[qLo];
+          ty1 = inkYs[qHi];
+          if (tx1 - tx0 >= w * 0.08 && ty1 - ty0 >= h * 0.08) {
+            hasTextBox = true;
+          }
+        }
+
+        // 6B. Fine seam + color-temperature contrast flood-fill anchored around text cluster
+        const fineEdge = new Uint8Array(n);
+        for (let y = 2; y < h - 2; y++) {
+          const row = y * w;
+          for (let x = 2; x < w - 2; x++) {
+            const i = row + x;
+            const lumStepH = Math.abs(sLum[i + 2] - sLum[i - 2]);
+            const lumStepV = Math.abs(sLum[i + 2 * w] - sLum[i - 2 * w]);
+            const tintH = Math.abs((sR[i + 2] - sB[i + 2]) - (sR[i - 2] - sB[i - 2]));
+            const tintV = Math.abs((sR[i + 2 * w] - sB[i + 2 * w]) - (sR[i - 2 * w] - sB[i - 2 * w]));
+            const val = Math.max(gradVec[i], Math.round(Math.max(lumStepH, lumStepV) * 0.9 + Math.max(tintH, tintV) * 0.7));
+            fineEdge[i] = val > 255 ? 255 : val;
+          }
+        }
+
+        const fineBarrier = new Uint8Array(n);
+        for (let y = 2; y < h - 2; y++) {
+          const row = y * w;
+          for (let x = 2; x < w - 2; x++) {
+            const i = row + x;
+            if (fineEdge[i] >= 7) {
+              fineBarrier[i] = 1;
+            }
+          }
+        }
+        // Bridge 1-2px gaps along straight white-paper seams
+        const bridged = new Uint8Array(fineBarrier);
+        for (let y = 2; y < h - 2; y++) {
+          const row = y * w;
+          for (let x = 2; x < w - 2; x++) {
+            const i = row + x;
+            if (bridged[i]) continue;
+            if (
+              (fineBarrier[i - 1] && (fineBarrier[i + 1] || fineBarrier[i + 2])) ||
+              (fineBarrier[i - w] && (fineBarrier[i + w] || fineBarrier[i + 2 * w])) ||
+              (fineBarrier[i - w - 1] && fineBarrier[i + w + 1]) ||
+              (fineBarrier[i - w + 1] && fineBarrier[i + w - 1])
+            ) {
+              bridged[i] = 1;
+            }
+          }
+        }
+
+        const extW = new Uint8Array(n);
+        const wQueue = new Int32Array(n);
+        let wHead = 0;
+        let wTail = 0;
+        const canStepWhite = (fromIdx: number, nextIdx: number) => {
+          if (extW[nextIdx] || bridged[nextIdx]) return;
+          const nx = nextIdx % w;
+          const ny = (nextIdx - nx) / w;
+          // Do not flood straight through the printed text interior
+          if (hasTextBox && nx >= tx0 + 2 && nx <= tx1 - 2 && ny >= ty0 + 2 && ny <= ty1 - 2) {
+            return;
+          }
+          const dLum = Math.abs(sLum[nextIdx] - sLum[fromIdx]);
+          const dTint = Math.abs((sR[nextIdx] - sB[nextIdx]) - (sR[fromIdx] - sB[fromIdx]));
+          if (dLum <= 7 && dTint <= 6) {
+            extW[nextIdx] = 1;
+            wQueue[wTail++] = nextIdx;
+          }
+        };
+
+        for (let x = 0; x < w; x++) {
+          if (!bridged[x] && !extW[x]) { extW[x] = 1; wQueue[wTail++] = x; }
+          const bi = (h - 1) * w + x;
+          if (!bridged[bi] && !extW[bi]) { extW[bi] = 1; wQueue[wTail++] = bi; }
+        }
+        for (let y = 1; y < h - 1; y++) {
+          const li = y * w;
+          if (!bridged[li] && !extW[li]) { extW[li] = 1; wQueue[wTail++] = li; }
+          const ri = y * w + (w - 1);
+          if (!bridged[ri] && !extW[ri]) { extW[ri] = 1; wQueue[wTail++] = ri; }
+        }
+        while (wHead < wTail) {
+          const curr = wQueue[wHead++];
+          const cx = curr % w;
+          const cy = (curr - cx) / w;
+          if (cx > 0) canStepWhite(curr, curr - 1);
+          if (cx < w - 1) canStepWhite(curr, curr + 1);
+          if (cy > 0) canStepWhite(curr, curr - w);
+          if (cy < h - 1) canStepWhite(curr, curr + w);
+        }
+
+        const whiteObjMask = new Uint8Array(n);
+        for (let i = 0; i < n; i++) whiteObjMask[i] = extW[i] ? 0 : 1;
+        collect(whiteObjMask);
+
+        // 6C. Text-guided outward ray-projection RANSAC seam finder
+        if (hasTextBox) {
+          const fitOuterEdgeFromText = (
+            side: 'top' | 'bottom' | 'left' | 'right'
+          ): { a: number; b: number; c: number } | null => {
+            const pts: Array<{ x: number; y: number; weight: number }> = [];
+            const numRays = 20;
+            const spanStart = side === 'top' || side === 'bottom' ? Math.max(4, tx0) : Math.max(4, ty0);
+            const spanEnd =
+              side === 'top' || side === 'bottom'
+                ? Math.min(w - 5, tx1)
+                : Math.min(h - 5, ty1);
+            if (spanEnd - spanStart < 12) return null;
+
+            for (let r = 0; r < numRays; r++) {
+              const coord = Math.round(spanStart + ((spanEnd - spanStart) * r) / (numRays - 1));
+              let bestPos = -1;
+              let bestVal = 5;
+              if (side === 'top') {
+                const startY = Math.max(3, ty0 - 2);
+                const endY = Math.max(2, Math.round(h * 0.015));
+                for (let y = startY; y >= endY; y--) {
+                  const v = fineEdge[y * w + coord];
+                  if (v > bestVal) {
+                    bestVal = v;
+                    bestPos = y;
+                  }
+                }
+                if (bestPos >= 0) pts.push({ x: coord / w, y: bestPos / h, weight: bestVal });
+              } else if (side === 'bottom') {
+                const startY = Math.min(h - 4, ty1 + 2);
+                const endY = Math.min(h - 3, Math.round(h * 0.985));
+                for (let y = startY; y <= endY; y++) {
+                  const v = fineEdge[y * w + coord];
+                  if (v > bestVal) {
+                    bestVal = v;
+                    bestPos = y;
+                  }
+                }
+                if (bestPos >= 0) pts.push({ x: coord / w, y: bestPos / h, weight: bestVal });
+              } else if (side === 'left') {
+                const startX = Math.max(3, tx0 - 2);
+                const endX = Math.max(2, Math.round(w * 0.015));
+                for (let x = startX; x >= endX; x--) {
+                  const v = fineEdge[coord * w + x];
+                  if (v > bestVal) {
+                    bestVal = v;
+                    bestPos = x;
+                  }
+                }
+                if (bestPos >= 0) pts.push({ x: bestPos / w, y: coord / h, weight: bestVal });
+              } else {
+                const startX = Math.min(w - 4, tx1 + 2);
+                const endX = Math.min(w - 3, Math.round(w * 0.985));
+                for (let x = startX; x <= endX; x++) {
+                  const v = fineEdge[coord * w + x];
+                  if (v > bestVal) {
+                    bestVal = v;
+                    bestPos = x;
+                  }
+                }
+                if (bestPos >= 0) pts.push({ x: bestPos / w, y: coord / h, weight: bestVal });
+              }
+            }
+
+            if (pts.length < 7) return null;
+            const tol = 0.022;
+            let bestInliers: typeof pts = [];
+            for (let i = 0; i < pts.length; i++) {
+              for (let j = i + 1; j < pts.length; j++) {
+                const dx = pts[j].x - pts[i].x;
+                const dy = pts[j].y - pts[i].y;
+                const len = Math.hypot(dx, dy);
+                if (len < 0.08) continue;
+                const a = -dy / len;
+                const b = dx / len;
+                // Keep fitted side aligned with expected horizontal/vertical edge (within ~25°)
+                if ((side === 'top' || side === 'bottom') && Math.abs(b) < 0.9) continue;
+                if ((side === 'left' || side === 'right') && Math.abs(a) < 0.9) continue;
+                const c = -(a * pts[i].x + b * pts[i].y);
+                const inliers = pts.filter((p) => Math.abs(a * p.x + b * p.y + c) <= tol);
+                if (inliers.length > bestInliers.length) {
+                  bestInliers = inliers;
+                }
+              }
+            }
+            if (bestInliers.length < 7) return null;
+            return fitLine(bestInliers);
+          };
+
+          const lT = fitOuterEdgeFromText('top');
+          const lB = fitOuterEdgeFromText('bottom');
+          const lL = fitOuterEdgeFromText('left');
+          const lR = fitOuterEdgeFromText('right');
+          if (lT && lB && lL && lR) {
+            const cTL = intersectLines(lL, lT);
+            const cTR = intersectLines(lT, lR);
+            const cBR = intersectLines(lR, lB);
+            const cBL = intersectLines(lB, lL);
+            if (cTL && cTR && cBR && cBL) {
+              const clampPt = (pt: Point2D): Point2D => ({
+                x: Math.max(0.008, Math.min(0.992, pt.x)),
+                y: Math.max(0.008, Math.min(0.992, pt.y)),
+              });
+              const candQuad: QuadPoints = [clampPt(cTL), clampPt(cTR), clampPt(cBR), clampPt(cBL)];
+              const candArea = quadArea(candQuad);
+              if (
+                isConvexQuad(candQuad) &&
+                hasValidCornerAngles(candQuad, w, h) &&
+                candArea >= 0.08 &&
+                candArea <= 0.95
+              ) {
+                evaluateCandidates([{ quad: candQuad, rectFill: 0.94 }]);
+              }
+            }
+          }
+        }
       }
     }
   }

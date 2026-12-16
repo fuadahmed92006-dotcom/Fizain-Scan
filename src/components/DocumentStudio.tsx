@@ -27,6 +27,7 @@ import type {
 } from '../types';
 import { CameraScanner, type LiveCaptureMeta } from './CameraScanner';
 import { CornerAdjustModal } from './CornerAdjustModal';
+import { ScanImage } from './ScanImage';
 import {
   compressForCloudSync,
   DEFAULT_DOC_BRIGHTNESS,
@@ -1374,11 +1375,9 @@ export function DocumentStudio({
                   height: `${activePage?.pageScale ?? 100}%`,
                 }}
               >
-                <img
+                <ScanImage
                   src={activeSheetImage}
                   alt={`Enhanced scanned document page ${activePageIndex + 1}`}
-                  crossOrigin="anonymous"
-                  referrerPolicy="no-referrer"
                   className="w-full h-full object-contain"
                 />
               </div>
@@ -1405,11 +1404,9 @@ export function DocumentStudio({
                 }`}
               >
                 {thumbSrc ? (
-                  <img
+                  <ScanImage
                     src={thumbSrc}
                     alt={`Page ${idx + 1}`}
-                    crossOrigin="anonymous"
-                    referrerPolicy="no-referrer"
                     className="w-full h-full object-cover"
                   />
                 ) : (
